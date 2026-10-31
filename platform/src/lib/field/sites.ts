@@ -211,6 +211,14 @@ export function statusPinColor(status: SiteStatus): string {
   return status === 'ACTIVE' ? '#16a34a' /* green */ : '#9ca3af' /* gray */;
 }
 
+/**
+ * Pin/legend colours for the Nearby-map category filters. Shared by the map markers AND the page
+ * legend so a filtered map and its legend never drift. "Recce to do" borrows the amber the My Work
+ * screen uses for a pending/awaiting state; "Ready to install" borrows its ready-green.
+ */
+export const RECCE_TODO_PIN_COLOR = '#d97706'; /* amber — outlet still owes a recce */
+export const READY_INSTALL_PIN_COLOR = '#16a34a'; /* green — HO-approved recce, ready to install */
+
 /** A bare geographic coordinate (device fix or outlet geotag). */
 export interface LatLng {
   lat: number;

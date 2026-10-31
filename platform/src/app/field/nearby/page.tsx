@@ -6,11 +6,19 @@
  * is loaded client-side only (`ssr:false`) since Leaflet needs `window`.
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import dynamic from 'next/dynamic';
-import { LocateFixed, Loader2 } from 'lucide-react';
+import { LocateFixed, Loader2, AlertCircle, RefreshCw } from 'lucide-react';
 import { SiteSheet } from '@/components/field/site-sheet';
-import { fetchSites, siteCoords, type Site } from '@/lib/field/sites';
+import {
+  fetchAllSites,
+  siteCoords,
+  RECCE_TODO_PIN_COLOR,
+  READY_INSTALL_PIN_COLOR,
+  type Site,
+} from '@/lib/field/sites';
+import { fetchAllMyRecces } from '@/lib/field/recce-api';
+import { filterNearbySites, readyToInstallSiteIds, type NearbyFilter } from '@/lib/field/nearby-filter';
 
 const NearbyMap = dynamic(() => import('@/components/field/nearby-map'), {
   ssr: false,
@@ -23,6 +31,16 @@ const NearbyMap = dynamic(() => import('@/components/field/nearby-map'), {
 
 type GeoState = 'idle' | 'locating' | 'ok' | 'denied' | 'unsupported';
 
+/** The three map filters, with their segmented-control labels. */
+const FILTER_OPTIONS: { key: NearbyFilter; label: string }[] = [
+  { key: 'all', label: 'All' },
+  { key: 'recce', label: 'Recce to do' },
+  { key: 'install', label: 'Install' },
+];
+
+/** Stable empty id set — a not-yet-loaded/failed work set resolves to this (keeps the memo stable). */
+const EMPTY_IDS: ReadonlySet<string> = new Set();
+
 export default function NearbyPage() {
   const [sites, setSites] = useState<Site[]>([]);
   const [selected, setSelected] = useState<Site | null>(null);
@@ -31,12 +49,37 @@ export default function NearbyPage() {
   // Bumped on each successful fix so the map recentres on a fresh locate, but not on a plain
   // re-render (e.g. selecting a pin), which would otherwise yank the map back.
   const [fixNonce, setFixNonce] = useState(0);
+  // The active category filter + the two work sets it draws on (site ids). A set is null until its
+  // fetch SUCCEEDS — so a failed load reads as "couldn't load", never a silent "0 need a recce".
+  const [filter, setFilter] = useState<NearbyFilter>('all');
+  const [recceToDoIds, setRecceToDoIds] = useState<ReadonlySet<string> | null>(null);
+  const [installIds, setInstallIds] = useState<ReadonlySet<string> | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [baseError, setBaseError] = useState<string | null>(null);
+
+  // The Nearby map is INTENTIONALLY fleet-wide — it is NOT gated by the per-device RS/Beat filter the
+  // way /field/sites + /field/work are, so these sets use the SAME classification as those screens but
+  // across the whole fleet (membership/counts will therefore differ from those beat-scoped screens).
+  // All pages are drained (not a single 200 window) so no outlet is silently cut and the work-status
+  // sets can't be bounded by the base page size.
+  const load = useCallback(async () => {
+    setLoading(true);
+    setBaseError(null);
+    const [baseRes, recceRes, installRes] = await Promise.all([
+      fetchAllSites({}),
+      fetchAllSites({ pendingRecce: true }),
+      fetchAllMyRecces(),
+    ]);
+    if (baseRes.success) setSites(baseRes.data.sites);
+    else setBaseError(baseRes.error || 'Could not load your outlets.');
+    setRecceToDoIds(recceRes.success ? new Set(recceRes.data.sites.map((s) => s.id)) : null);
+    setInstallIds(installRes.success ? readyToInstallSiteIds(installRes.data.recces) : null);
+    setLoading(false);
+  }, []);
 
   useEffect(() => {
-    fetchSites({ limit: 200 }).then((res) => {
-      if (res.success) setSites(res.data.sites);
-    });
-  }, []);
+    void load();
+  }, [load]);
 
   const locate = () => {
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
@@ -61,11 +104,35 @@ export default function NearbyPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const geoTaggedCount = useMemo(() => sites.filter((s) => siteCoords(s)).length, [sites]);
+  // The active filter's set failed to load (null) → flag it honestly instead of pretending it's empty.
+  const activeSetFailed =
+    (filter === 'recce' && recceToDoIds === null) || (filter === 'install' && installIds === null);
+
+  // The sites actually plotted for the active filter (All = every site; otherwise the matching set).
+  // A not-yet-loaded/failed set resolves to empty here; the count line flags the failure separately.
+  const visibleSites = useMemo(
+    () => filterNearbySites(sites, filter, recceToDoIds ?? EMPTY_IDS, installIds ?? EMPTY_IDS),
+    [sites, filter, recceToDoIds, installIds],
+  );
+  const geoTaggedCount = useMemo(() => visibleSites.filter((s) => siteCoords(s)).length, [visibleSites]);
+  // The count line reads honestly per filter — and says so when that set couldn't load.
+  const countLabel = activeSetFailed
+    ? 'Couldn’t load — tap to retry'
+    : filter === 'recce'
+      ? `${geoTaggedCount} ${geoTaggedCount === 1 ? 'outlet needs' : 'outlets need'} a recce`
+      : filter === 'install'
+        ? `${geoTaggedCount} ready to install`
+        : `${geoTaggedCount} outlets on map`;
+
+  // Clear a selection the active filter has hidden, so the bottom sheet never lingers over an outlet
+  // that is no longer on the (filtered) map.
+  useEffect(() => {
+    if (selected && !visibleSites.some((s) => s.id === selected.id)) setSelected(null);
+  }, [visibleSites, selected]);
 
   return (
     <div className="relative h-[calc(100vh_-_8rem)]">
-      <NearbyMap sites={sites} userLocation={userLocation} onSelect={setSelected} selectedId={selected?.id ?? null} recenterKey={fixNonce} />
+      <NearbyMap sites={visibleSites} userLocation={userLocation} onSelect={setSelected} selectedId={selected?.id ?? null} recenterKey={fixNonce} filter={filter} />
 
       {/* Recenter / locate control */}
       <button
@@ -80,34 +147,106 @@ export default function NearbyPage() {
         )}
       </button>
 
-      {/* Status banner */}
-      <div className="absolute left-4 top-4 z-[500] max-w-[calc(100%-5rem)]">
-        <div className="bg-white/95 backdrop-blur rounded-2xl shadow-lg border border-gray-100 px-3 py-2">
-          <p className="text-xs font-semibold text-gray-800">{geoTaggedCount} outlets on map</p>
-          {geoState === 'denied' && (
-            <p className="text-[11px] text-amber-600 mt-0.5">Location off — showing outlets only</p>
-          )}
-          {geoState === 'unsupported' && (
-            <p className="text-[11px] text-amber-600 mt-0.5">Location not supported on this device</p>
-          )}
+      {/* Top overlay: category filter + the outlet count. Pinned left of the locate button so the
+          44px locate control (top-right) stays clear at 375px. */}
+      <div className="absolute left-4 right-16 top-4 z-[500] space-y-2">
+        {/* Segmented filter — All / Recce to do / Install. */}
+        <div
+          role="tablist"
+          aria-label="Filter outlets"
+          className="flex rounded-2xl bg-white/95 backdrop-blur shadow-lg border border-gray-100 p-1"
+        >
+          {FILTER_OPTIONS.map((opt) => {
+            const active = filter === opt.key;
+            return (
+              <button
+                key={opt.key}
+                role="tab"
+                aria-selected={active}
+                onClick={() => setFilter(opt.key)}
+                className={`flex-1 whitespace-nowrap rounded-xl px-2 py-1.5 text-xs font-semibold transition-colors ${
+                  active
+                    ? 'bg-[var(--brand-primary)] text-white shadow-sm'
+                    : 'text-gray-600 active:bg-gray-100'
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
         </div>
+
+        {/* Count + location status. When the active filter's set failed to load, the whole chip is a
+            retry button (honest unhappy path — never a silent "0"). */}
+        {activeSetFailed ? (
+          <button
+            onClick={() => void load()}
+            className="inline-flex items-center gap-1.5 bg-white/95 backdrop-blur rounded-2xl shadow-lg border border-amber-200 px-3 py-2 active:scale-95 transition-transform"
+          >
+            <RefreshCw className="h-3.5 w-3.5 text-amber-600" />
+            <span className="text-xs font-semibold text-amber-700">{countLabel}</span>
+          </button>
+        ) : (
+          <div className="inline-block bg-white/95 backdrop-blur rounded-2xl shadow-lg border border-gray-100 px-3 py-2">
+            <p className="text-xs font-semibold text-gray-800">{countLabel}</p>
+            {geoState === 'denied' && (
+              <p className="text-[11px] text-amber-600 mt-0.5">Location off — showing outlets only</p>
+            )}
+            {geoState === 'unsupported' && (
+              <p className="text-[11px] text-amber-600 mt-0.5">Location not supported on this device</p>
+            )}
+          </div>
+        )}
       </div>
 
-      {/* Legend */}
+      {/* Legend — reflects the active filter so a filtered map's pins are named for their category. */}
       <div className="absolute left-4 bottom-4 z-[500] max-w-[calc(100%-2rem)] bg-white/95 backdrop-blur rounded-2xl shadow-lg border border-gray-100 px-3 py-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
-        <span className="flex items-center gap-1.5">
-          <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: '#16a34a' }} />
-          Active
-        </span>
-        <span className="flex items-center gap-1.5">
-          <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: '#9ca3af' }} />
-          Inactive
-        </span>
+        {filter === 'all' && (
+          <>
+            <span className="flex items-center gap-1.5">
+              <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: '#16a34a' }} />
+              Active
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: '#9ca3af' }} />
+              Inactive
+            </span>
+          </>
+        )}
+        {filter === 'recce' && (
+          <span className="flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: RECCE_TODO_PIN_COLOR }} />
+            Recce to do
+          </span>
+        )}
+        {filter === 'install' && (
+          <span className="flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: READY_INSTALL_PIN_COLOR }} />
+            Ready to install
+          </span>
+        )}
         <span className="flex items-center gap-1.5">
           <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: '#E3000F' }} />
           Selected
         </span>
       </div>
+
+      {/* Base-outlets load failed → the map can't show pins; offer an honest retry (not a blank map). */}
+      {baseError && !loading && (
+        <div className="absolute inset-x-4 top-1/2 z-[600] -translate-y-1/2 rounded-2xl border border-[var(--brand-primary)]/30 bg-white p-4 shadow-lg">
+          <div className="flex items-start gap-2 text-sm text-gray-800">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--brand-primary)]" />
+            <span>{baseError}</span>
+          </div>
+          <button
+            onClick={() => void load()}
+            className="mt-3 inline-flex items-center gap-2 rounded-xl bg-[var(--brand-primary)] px-4 py-2 text-sm font-bold text-white active:scale-95 transition-transform"
+          >
+            <RefreshCw className="h-4 w-4" />
+            Retry
+          </button>
+        </div>
+      )}
 
       <SiteSheet site={selected} onClose={() => setSelected(null)} />
     </div>

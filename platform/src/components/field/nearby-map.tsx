@@ -16,7 +16,14 @@ import { useEffect, useMemo, useRef } from 'react';
 import { MapContainer, TileLayer, Marker, Circle, useMap } from 'react-leaflet';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { siteCoords, statusPinColor, type Site } from '@/lib/field/sites';
+import {
+  siteCoords,
+  statusPinColor,
+  RECCE_TODO_PIN_COLOR,
+  READY_INSTALL_PIN_COLOR,
+  type Site,
+} from '@/lib/field/sites';
+import type { NearbyFilter } from '@/lib/field/nearby-filter';
 
 /** India centroid — fallback centre before/without a device fix. */
 const INDIA_CENTER: [number, number] = [22.5937, 78.9629];
@@ -60,6 +67,39 @@ function Recenter({ center, zoom, trigger }: { center: [number, number] | null; 
   return null;
 }
 
+/** Fraction of the map height to lift the selected pin above centre, so it clears the ~45% bottom
+ *  sheet. Centre sits at 50%; offsetting the view this far down lands the pin near the top ~20%. */
+const SELECT_PAN_OFFSET_FRACTION = 0.3;
+
+/**
+ * Pans the map so the just-SELECTED pin sits in the UPPER portion, clear of the bottom sheet that
+ * opens over the lower ~45%. Selection-driven and SEPARATE from {@link Recenter} (which is keyed to
+ * the device-fix nonce) so the two never fight. We do NOT pan on deselect — only when a pin becomes
+ * selected (or a different one does); re-selecting the same pin pans again (the key resets on
+ * deselect). The vertical offset is applied in SCREEN space via project/unproject so it holds at any
+ * zoom, keeping the current zoom (panTo), never yanking it.
+ */
+function PanToSelected({ target }: { target: { lat: number; lng: number } | null }) {
+  const map = useMap();
+  const lastKey = useRef<string | null>(null);
+  useEffect(() => {
+    if (!target) {
+      lastKey.current = null; // deselected: no pan, and allow re-selecting the same pin to pan again
+      return;
+    }
+    const key = `${target.lat},${target.lng}`;
+    if (lastKey.current === key) return; // already panned to this pin
+    lastKey.current = key;
+    const zoom = map.getZoom();
+    const size = map.getSize();
+    // New view centre = a point `offset` px BELOW the pin, so the pin rises into the upper portion.
+    const pinPt = map.project([target.lat, target.lng], zoom);
+    const newCenterPt = pinPt.add([0, size.y * SELECT_PAN_OFFSET_FRACTION]);
+    map.panTo(map.unproject(newCenterPt, zoom), { animate: true });
+  }, [target, map]);
+  return null;
+}
+
 export interface NearbyMapProps {
   sites: Site[];
   userLocation: { lat: number; lng: number } | null;
@@ -68,9 +108,15 @@ export interface NearbyMapProps {
   selectedId?: string | null;
   /** Increments on each successful device fix; the map recentres only when this changes. */
   recenterKey?: number;
+  /**
+   * The active category filter. The page has already narrowed `sites` to the matching set; this
+   * only drives pin COLOUR so a filtered map reads as its category (amber = recce to do, green =
+   * ready to install) instead of the All-view's status colours. Defaults to 'all'.
+   */
+  filter?: NearbyFilter;
 }
 
-export default function NearbyMap({ sites, userLocation, onSelect, selectedId, recenterKey = 0 }: NearbyMapProps) {
+export default function NearbyMap({ sites, userLocation, onSelect, selectedId, recenterKey = 0, filter = 'all' }: NearbyMapProps) {
   const plotted = useMemo(
     () => sites.map((s) => ({ site: s, c: siteCoords(s) })).filter((x): x is { site: Site; c: { lat: number; lng: number } } => !!x.c),
     [sites],
@@ -81,7 +127,16 @@ export default function NearbyMap({ sites, userLocation, onSelect, selectedId, r
   // each time anything (a selection) re-renders. The selected pin gets the distinct highlight icon.
   const activeIcon = useMemo(() => pinIcon(statusPinColor('ACTIVE')), []);
   const inactiveIcon = useMemo(() => pinIcon(statusPinColor('INACTIVE')), []);
+  const recceIcon = useMemo(() => pinIcon(RECCE_TODO_PIN_COLOR), []);
+  const installIcon = useMemo(() => pinIcon(READY_INSTALL_PIN_COLOR), []);
   const selectedIcon = useMemo(() => pinIcon(SELECTED_PIN_COLOR, true), []);
+
+  // Screen coords of the selected pin (within the currently-plotted set), feeding the pan-on-select
+  // effect. Null when nothing is selected OR the selection is filtered out of the plotted set.
+  const selectedCoords = useMemo(() => {
+    if (!selectedId) return null;
+    return plotted.find((p) => p.site.id === selectedId)?.c ?? null;
+  }, [selectedId, plotted]);
 
   const center: [number, number] = userLocation
     ? [userLocation.lat, userLocation.lng]
@@ -103,6 +158,7 @@ export default function NearbyMap({ sites, userLocation, onSelect, selectedId, r
         url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
       />
       <Recenter center={userLocation ? [userLocation.lat, userLocation.lng] : null} zoom={14} trigger={recenterKey} />
+      <PanToSelected target={selectedCoords} />
 
       {userLocation && (
         <>
@@ -124,11 +180,21 @@ export default function NearbyMap({ sites, userLocation, onSelect, selectedId, r
 
       {plotted.map(({ site, c }) => {
         const isSelected = !!selectedId && site.id === selectedId;
+        // In a filtered view every shown pin reads as that category; the All view keeps the
+        // status colours. The selected pin always wins with the brand-red highlight.
+        const categoryIcon =
+          filter === 'recce'
+            ? recceIcon
+            : filter === 'install'
+              ? installIcon
+              : site.status === 'ACTIVE'
+                ? activeIcon
+                : inactiveIcon;
         return (
           <Marker
             key={site.id}
             position={[c.lat, c.lng]}
-            icon={isSelected ? selectedIcon : site.status === 'ACTIVE' ? activeIcon : inactiveIcon}
+            icon={isSelected ? selectedIcon : categoryIcon}
             // Lift the selected pin above its neighbours so the highlight is never hidden.
             zIndexOffset={isSelected ? 1000 : 0}
             eventHandlers={{ click: () => onSelect(site) }}
