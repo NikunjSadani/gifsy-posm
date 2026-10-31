@@ -792,13 +792,6 @@ export class ReportsService {
     const scope = tenantScope(user);
     if (scope !== undefined) where.clientId = scope;
     if (q.siteCode) where.code = { contains: q.siteCode, mode: 'insensitive' };
-    // Optional NARROWING filter to a specific set of outlet codes (used by the analytics drill-down
-    // export to confine the full report to the drilled metric's outlets). ANDs with the tenant/vendor
-    // scope + any siteCode above, so it can only ever restrict the view, never widen it.
-    const codeSet = [...new Set((q.outletCodes ?? '').split(',').map((c) => c.trim()).filter(Boolean))];
-    if (codeSet.length > 0) {
-      where.code = where.code ? { ...(where.code as Prisma.StringFilter), in: codeSet } : { in: codeSet };
-    }
     if (q.town) where.town = { contains: q.town, mode: 'insensitive' };
     if (q.region) where.region = { contains: q.region, mode: 'insensitive' };
     if (q.state) where.state = { contains: q.state, mode: 'insensitive' };
@@ -913,11 +906,20 @@ export class ReportsService {
    * stream, so peak memory is one batch regardless of tenant size. The explicit header list keeps a
    * zero-row export as a header-only sheet. Returns a Readable the controller hands to StreamableFile.
    */
-  outletExecutionXlsxStream(user: JwtPayload, q: ListOutletReportDto): Readable {
+  outletExecutionXlsxStream(
+    user: JwtPayload,
+    q: ListOutletReportDto,
+    // Optional narrowing for the analytics drill-down export: restrict to these SITE IDS (exact cuid —
+    // `id in`), and/or keep only rows for these RECCE ids (record-strict status tiles). Both only
+    // ever NARROW the already-scoped query; an empty `siteIds` → `id in []` → zero rows.
+    opts: { siteIds?: ReadonlySet<string>; onlyRecceIds?: ReadonlySet<string> } = {},
+  ): Readable {
     const mode = reportMode(q.mode);
     const where = this.outletReportWhere(user, q);
+    if (opts.siteIds) where.id = { in: [...opts.siteIds] }; // exact outlet scoping for the drill-down export
     const columns = columnsForMode(mode);
     const include = outletReportInclude(mode);
+    const onlyRecceIds = opts.onlyRecceIds;
     // The FE passes its own `window.location.origin` so photo links can be ABSOLUTE on the public
     // app surface (the backend sits behind the Next proxy and can't reliably know it). Validated +
     // remapped per-cell in mediaHyperlinkTarget; an absent/invalid origin degrades to a relative link.
@@ -937,7 +939,7 @@ export class ReportsService {
       if (sites.length < OUTLET_EXPORT_BATCH) exhausted = true;
       if (sites.length > 0) cursorId = sites[sites.length - 1].id;
       return sites
-        .flatMap((s) => buildOutletExecutionRows(s as unknown as RepSite, mode))
+        .flatMap((s) => buildOutletExecutionRows(s as unknown as RepSite, mode, onlyRecceIds))
         .map((r) => this.rowToXlsxRecord(r, origin, columns));
     };
 

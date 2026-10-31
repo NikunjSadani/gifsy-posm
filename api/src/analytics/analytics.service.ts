@@ -1005,49 +1005,57 @@ export class AnalyticsService {
   async drilldownXlsx(user: JwtPayload, q: DrilldownQueryDto): Promise<StreamableFile> {
     const plan = this.drilldownPlan(user, q); // throws (fail-closed) before any row is read
     const mode = plan.kind === 'install' ? 'installed' : 'recce';
-    // Normalise EXACTLY as outletReportWhere will (trim + drop blanks), so the two agree on what
-    // "empty" means. A blank/whitespace outlet code would otherwise pass a raw length check here but
-    // trim to nothing in the report → the code filter would be dropped → for an ASM (whose only
-    // scope pin in the report IS this code set) the export would leak the whole tenant. ISOLATION-
-    // CRITICAL: an empty set must route to the sentinel, never to an absent filter.
-    const codes = (await this.drilldownOutletCodes(plan)).map((c) => c.trim()).filter(Boolean);
-    // An empty match → a NUL-char sentinel no real outlet can carry → a header-only sheet (NOT an
-    // absent filter, which would export EVERY scoped outlet). Codes are comma-joined (the report's
-    // PPTX convention); outlet codes are alphanumeric and never contain a comma, so the split
-    // round-trips them cleanly.
-    const outletCodes = codes.length > 0 ? [...new Set(codes)].join(',') : '\u0000';
+    const { siteIds, recceIds } = await this.drilldownScope(plan);
     // Forward the FE-supplied origin so the report's photo hyperlinks are absolute (server-validated).
-    const reportQ = { outletCodes, mode, origin: q.origin } as ListOutletReportDto;
-    return new StreamableFile(this.reports.outletExecutionXlsxStream(user, reportQ), {
-      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      disposition: `attachment; filename="posm-drilldown-${q.metric}.xlsx"`,
-    });
+    const reportQ = { mode, origin: q.origin } as ListOutletReportDto;
+    // Scope the report to EXACTLY the matched outlets by their cuid SITE IDS (exact — immune to a
+    // blank/whitespace/comma outlet code that a code filter would silently drop or, worse, drop the
+    // whole filter on). The ids come from the plan's OWN scoped where, so they can't exceed the
+    // drill-down's scope, and the report ANDs its own tenant/vendor scope on top; an empty match →
+    // `id in []` → zero rows (never "export everything"). RECORD-STRICT for the status tiles: the
+    // matched recce ids keep EXACTLY the drilled records (matching the tile count); the site lane
+    // ("Total outlets") passes no recce filter → one row per recce + a Not-started row per no-recce
+    // outlet (so its row count is ≥ the outlet tile by design).
+    return new StreamableFile(
+      this.reports.outletExecutionXlsxStream(user, reportQ, { siteIds, onlyRecceIds: recceIds ?? undefined }),
+      {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        disposition: `attachment; filename="posm-drilldown-${q.metric}.xlsx"`,
+      },
+    );
   }
 
   /**
-   * The DISTINCT, scope-confined set of outlet codes the drilled metric matches — computed from the
-   * plan's OWN (already-scoped) where, so the code set can never exceed the on-screen drill-down's
-   * scope. Fed to the full-column report export, which ANDs its own scope on top.
+   * The scope-confined export target for a drilled metric: the DISTINCT outlet SITE IDS (to restrict
+   * which sites the report loads, by exact cuid) and, for the record-strict STATUS tiles, the matched
+   * RECCE ids (to keep only those rows). Both are computed from the plan's OWN (already-scoped) where,
+   * so neither can exceed the on-screen drill-down's scope; the report ANDs its own scope on top.
+   *   - site lane ("Total outlets")  → site ids only, recceIds = null (no record filter: full report).
+   *   - recce lane (status tiles)    → the matched recce ids + their site ids.
+   *   - install lane (status tiles)  → the matched installs' recce ids + their site ids.
    */
-  private async drilldownOutletCodes(
+  private async drilldownScope(
     plan: ReturnType<AnalyticsService['drilldownPlan']>,
-  ): Promise<string[]> {
+  ): Promise<{ siteIds: Set<string>; recceIds: Set<string> | null }> {
     if (plan.kind === 'site') {
-      const rows = await this.prisma.site.findMany({ where: plan.where, select: { code: true } });
-      return [...new Set(rows.map((r) => r.code))];
+      const rows = await this.prisma.site.findMany({ where: plan.where, select: { id: true } });
+      return { siteIds: new Set(rows.map((r) => r.id)), recceIds: null };
     }
     if (plan.kind === 'install') {
       const rows = await this.prisma.installation.findMany({
         where: plan.where,
-        select: { site: { select: { code: true } } },
+        select: { recceId: true, site: { select: { id: true } } },
       });
-      return [...new Set(rows.map((r) => r.site.code))];
+      return {
+        siteIds: new Set(rows.map((r) => r.site.id)),
+        recceIds: new Set(rows.map((r) => r.recceId).filter((id): id is string => !!id)),
+      };
     }
     const rows = await this.prisma.recce.findMany({
       where: plan.where,
-      select: { site: { select: { code: true } } },
+      select: { id: true, site: { select: { id: true } } },
     });
-    return [...new Set(rows.map((r) => r.site.code))];
+    return { siteIds: new Set(rows.map((r) => r.site.id)), recceIds: new Set(rows.map((r) => r.id)) };
   }
 
   /**

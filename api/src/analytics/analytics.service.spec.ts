@@ -10,7 +10,14 @@ import type { ListOutletReportDto } from '../reports/dto/list-outlet-report.dto'
  * so the service takes ReportsService. A lightweight stub records the delegated call; the report
  * stream itself is covered by the reports service's own specs.
  */
-const reportsStream = jest.fn((_user: JwtPayload, _q: ListOutletReportDto): Readable => Readable.from(['x']));
+const reportsStream = jest.fn(
+  (
+    _user: JwtPayload,
+    _q: ListOutletReportDto,
+    _opts?: { siteIds?: ReadonlySet<string>; onlyRecceIds?: ReadonlySet<string> },
+  ): Readable =>
+    Readable.from(['x']),
+);
 const reportsMock = { outletExecutionXlsxStream: reportsStream } as unknown as import('../reports/reports.service').ReportsService;
 
 /**
@@ -897,36 +904,52 @@ describe('AnalyticsService.export — scoped xlsx stream', () => {
 });
 
 describe('AnalyticsService.drilldownXlsx — full-column report, scoped to the drilled outlets', () => {
-  it('recce metric: delegates to the full-column report scoped to the DISTINCT matched outlet codes (recce mode)', async () => {
+  it('recce metric: record-strict — delegates scoped to the matched SITE IDS + the matched RECCE IDS', async () => {
     const { prisma, fns } = makePrisma();
     reportsStream.mockClear();
-    // The export resolves the matched OUTLET codes under the metric's scope, then hands them off.
-    fns.recce.findMany.mockResolvedValueOnce([{ site: { code: 'C1' } }, { site: { code: 'C1' } }, { site: { code: 'C2' } }]);
+    // The export resolves the matched recces (recce id + site id) under the metric's scope.
+    fns.recce.findMany.mockResolvedValueOnce([
+      { id: 'r1', site: { id: 's1' } },
+      { id: 'r2', site: { id: 's1' } },
+      { id: 'r3', site: { id: 's2' } },
+    ]);
     const svc = new AnalyticsService(prisma, reportsMock);
     const u = user({ role: 'CLIENT_ADMIN', clientId: 'c1' });
     const file = await svc.drilldownXlsx(u, { metric: 'recce' } as any);
     expect(file).toBeInstanceOf(StreamableFile);
-    // Codes are pulled under the metric's scoped where (code-only select).
     expect(fns.recce.findMany.mock.calls[0][0].where).toMatchObject({ clientId: 'c1' });
-    // Delegates to the full report with the deduped codes, recce mode, SAME caller (so the report
-    // ANDs its own tenant/vendor scope on top → the export can never exceed the drill-down's scope).
+    // Delegates with the SAME caller (report ANDs its own scope), recce mode, the matched site ids,
+    // and — record-strict — the matched recce ids so the export is EXACTLY those recces.
     expect(reportsStream).toHaveBeenCalledTimes(1);
     expect(reportsStream.mock.calls[0]![0]).toBe(u);
-    expect(reportsStream.mock.calls[0]![1]).toEqual({ outletCodes: 'C1,C2', mode: 'recce' });
+    expect(reportsStream.mock.calls[0]![1]).toEqual({ mode: 'recce' });
+    expect([...(reportsStream.mock.calls[0]![2]?.siteIds ?? [])].sort()).toEqual(['s1', 's2']);
+    expect([...(reportsStream.mock.calls[0]![2]?.onlyRecceIds ?? [])].sort()).toEqual(['r1', 'r2', 'r3']);
   });
 
-  it('VENDOR_HO export is FLEET-SCOPED (isolation): the code query is pinned to their vendorId; a foreign vendorId is ignored', async () => {
+  it('site metric ("Total outlets"): site-id scope, NO record-strict filter (full per-recce report)', async () => {
     const { prisma, fns } = makePrisma();
     reportsStream.mockClear();
-    fns.recce.findMany.mockResolvedValueOnce([{ site: { code: 'C1' } }]);
+    fns.site.findMany.mockResolvedValueOnce([{ id: 's1' }, { id: 's2' }]);
+    const svc = new AnalyticsService(prisma, reportsMock);
+    await svc.drilldownXlsx(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), { metric: 'total-outlets' } as any);
+    expect(reportsStream.mock.calls[0]![1]).toEqual({ mode: 'recce' });
+    expect([...(reportsStream.mock.calls[0]![2]?.siteIds ?? [])].sort()).toEqual(['s1', 's2']);
+    // No onlyRecceIds → one row per recce + a Not-started row per no-recce outlet (row count ≥ tile).
+    expect(reportsStream.mock.calls[0]![2]?.onlyRecceIds).toBeUndefined();
+  });
+
+  it('VENDOR_HO export is FLEET-SCOPED (isolation): the record query is pinned to their vendorId; a foreign vendorId is ignored', async () => {
+    const { prisma, fns } = makePrisma();
+    reportsStream.mockClear();
+    fns.recce.findMany.mockResolvedValueOnce([{ id: 'r1', site: { id: 's1' } }]);
     const svc = new AnalyticsService(prisma, reportsMock);
     const u = user({ role: 'VENDOR_HO', clientId: 'c1', vendorId: 'v-7' });
     await svc.drilldownXlsx(u, { metric: 'recce', vendorId: 'v-OTHER' } as any); // foreign fleet MUST be ignored
     const where = fns.recce.findMany.mock.calls[0][0].where;
     expect(where).toEqual({ clientId: 'c1', site: { vendorId: 'v-7' } });
     expect(JSON.stringify(where)).not.toContain('v-OTHER');
-    // The report is handed the SAME vendor-scoped caller, so it re-confines to their fleet.
-    expect(reportsStream.mock.calls[0]![0]).toBe(u);
+    expect(reportsStream.mock.calls[0]![0]).toBe(u); // report re-confines to their fleet
   });
 
   it('VENDOR_HO with NO vendorId: export FAILS CLOSED (403) before any row is read or delegated', async () => {
@@ -940,44 +963,39 @@ describe('AnalyticsService.drilldownXlsx — full-column report, scoped to the d
     expect(reportsStream).not.toHaveBeenCalled();
   });
 
-  it('install metric: codes come from the installations and delegate in INSTALLED mode (install + audit columns)', async () => {
+  it('install metric: record-strict via the installs OWN recce ids, delegated in INSTALLED mode', async () => {
     const { prisma, fns } = makePrisma();
     reportsStream.mockClear();
-    fns.installation.findMany.mockResolvedValueOnce([{ site: { code: 'C9' } }, { site: { code: 'C9' } }]);
+    fns.installation.findMany.mockResolvedValueOnce([
+      { recceId: 'r9', site: { id: 's9' } },
+      { recceId: 'r10', site: { id: 's9' } },
+    ]);
     const svc = new AnalyticsService(prisma, reportsMock);
     await svc.drilldownXlsx(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), { metric: 'audited' } as any);
     expect(fns.installation.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', status: 'AUDIT_APPROVED' });
-    expect(reportsStream.mock.calls[0]![1]).toEqual({ outletCodes: 'C9', mode: 'installed' });
+    expect(reportsStream.mock.calls[0]![1]).toEqual({ mode: 'installed' });
+    expect([...(reportsStream.mock.calls[0]![2]?.siteIds ?? [])].sort()).toEqual(['s9']);
+    expect([...(reportsStream.mock.calls[0]![2]?.onlyRecceIds ?? [])].sort()).toEqual(['r10', 'r9']);
   });
 
-  it('a metric matching NO outlets delegates with a sentinel code (header-only), never an absent filter that would export EVERY outlet', async () => {
+  it('a metric matching NO outlets delegates with an EMPTY site-id set → `id in []` → zero rows (never "export everything")', async () => {
     const { prisma, fns } = makePrisma();
     reportsStream.mockClear();
     fns.recce.findMany.mockResolvedValueOnce([]);
     const svc = new AnalyticsService(prisma, reportsMock);
     await svc.drilldownXlsx(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), { metric: 'recce' } as any);
-    expect(reportsStream.mock.calls[0]![1].outletCodes).toBe('\u0000');
+    expect(reportsStream.mock.calls[0]![2]?.siteIds?.size).toBe(0);
   });
 
-  it('ISOLATION: a blank/whitespace outlet code trims away to the zero-row sentinel (an ASM cannot leak the tenant via it)', async () => {
+  it('ISOLATION: an ASM export is territory-pinned and confined to the matched site ids', async () => {
     const { prisma, fns } = makePrisma();
     reportsStream.mockClear();
-    // A blank-coded outlet would pass a raw length check but trim to nothing in the report, dropping
-    // the code filter → for an ASM (confined ONLY by the code set) that would leak every territory.
-    fns.recce.findMany.mockResolvedValueOnce([{ site: { code: ' ' } }]);
+    fns.recce.findMany.mockResolvedValueOnce([{ id: 'r1', site: { id: 's1' } }]);
     const svc = new AnalyticsService(prisma, reportsMock);
     await svc.drilldownXlsx(user({ role: 'ASM', sub: 'asm-3', clientId: 'c1' }), { metric: 'recce' } as any);
-    // The code query is territory-pinned, and the blank code normalises to the sentinel (zero rows).
+    // The record query is territory-pinned, so the site ids (the ONLY confinement in the report for an
+    // ASM) can only ever be that ASM's territory outlets.
     expect(fns.recce.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', site: { asmUserId: 'asm-3' } });
-    expect(reportsStream.mock.calls[0]![1].outletCodes).toBe('\u0000');
-  });
-
-  it('drops a blank code but keeps the real ones (mixed set)', async () => {
-    const { prisma, fns } = makePrisma();
-    reportsStream.mockClear();
-    fns.recce.findMany.mockResolvedValueOnce([{ site: { code: 'A1' } }, { site: { code: ' ' } }, { site: { code: 'A2' } }]);
-    const svc = new AnalyticsService(prisma, reportsMock);
-    await svc.drilldownXlsx(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), { metric: 'recce' } as any);
-    expect(reportsStream.mock.calls[0]![1].outletCodes).toBe('A1,A2');
+    expect([...(reportsStream.mock.calls[0]![2]?.siteIds ?? [])]).toEqual(['s1']);
   });
 });

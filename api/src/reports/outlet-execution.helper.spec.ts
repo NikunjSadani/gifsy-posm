@@ -356,6 +356,24 @@ const fullSite = (): RepSite => ({
   recces: [appRecce()],
 });
 
+describe('buildOutletExecutionRows — onlyRecceIds record-strict filter (drill-down status tiles)', () => {
+  it('keeps only the rows whose recce id is in the filter', () => {
+    const site: RepSite = { ...fullSite(), recces: [appRecce(), { ...appRecce(), id: 'recB' }] };
+    expect(buildOutletExecutionRows(site, 'recce', new Set(['recB'])).map((r) => r.id)).toEqual(['recB']);
+  });
+
+  it('a site with recces but none matching yields NO row — never a synthetic "Not started" row', () => {
+    const site: RepSite = { ...fullSite(), recces: [appRecce()] };
+    expect(buildOutletExecutionRows(site, 'recce', new Set(['other']))).toHaveLength(0);
+  });
+
+  it('a no-recce outlet yields NO row when filtering, but a Not-started row WITHOUT a filter', () => {
+    const site: RepSite = { ...fullSite(), recces: [] };
+    expect(buildOutletExecutionRows(site, 'recce', new Set(['x']))).toHaveLength(0);
+    expect(buildOutletExecutionRows(site, 'recce')).toHaveLength(1); // full report keeps the Not-started row
+  });
+});
+
 describe('buildOutletExecutionRows — app-only outlet (one recce → one row)', () => {
   it('yields exactly one row, id = recce id, with every curated cell key', () => {
     const rows = buildOutletExecutionRows(fullSite());

@@ -553,7 +553,15 @@ function recceSortKey(r: RepRecce): [number, number, string] {
  *
  * Rows are ordered by {@link recceSortKey}.
  */
-export function buildOutletExecutionRows(site: RepSite, mode: ReportMode = 'recce'): ReportRow[] {
+export function buildOutletExecutionRows(
+  site: RepSite,
+  mode: ReportMode = 'recce',
+  // Optional RECORD-STRICT filter: keep only rows for these recce ids. Used by the analytics
+  // drill-down export so a status tile (e.g. "Rejected recces") yields EXACTLY its matched recces,
+  // not every recce at those outlets. When set, a no-recce outlet contributes NO row (no synthetic
+  // "Not started" row). Absent → the full per-recce report (what the Recce Report screen renders).
+  onlyRecceIds?: ReadonlySet<string>,
+): ReportRow[] {
   let recces = [...site.recces].sort((a, b) => {
     const [am, at, ai] = recceSortKey(a);
     const [bm, bt, bi] = recceSortKey(b);
@@ -561,11 +569,14 @@ export function buildOutletExecutionRows(site: RepSite, mode: ReportMode = 'recc
     if (at !== bt) return at - bt;
     return ai < bi ? -1 : ai > bi ? 1 : 0;
   });
+  if (onlyRecceIds) recces = recces.filter((r) => onlyRecceIds.has(r.id));
   if (mode === 'installed') {
     recces = recces.filter((r) => !!r.installation);
     return recces.map((r) => buildRecceRow(site, r, mode));
   }
-  if (recces.length === 0) return [buildRecceRow(site, null, mode)];
+  // A no-recce outlet gets one "Not started" row ONLY in the full report — never when record-filtering
+  // (a status-tile export lists matched recces, not a synthetic Not-started row for an unmatched site).
+  if (recces.length === 0) return onlyRecceIds ? [] : [buildRecceRow(site, null, mode)];
   return recces.map((r) => buildRecceRow(site, r, mode));
 }
 

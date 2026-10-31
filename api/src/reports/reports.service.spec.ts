@@ -819,14 +819,21 @@ describe('ReportsService — VENDOR_HO fleet confinement (isolation)', () => {
     }
   });
 
-  it('xlsx: `outletCodes` NARROWS the query to that set (code IN), ANDed with the tenant scope', async () => {
+  it('xlsx: opts.siteIds NARROWS the query to those exact site ids (`id in`), ANDed with the scope', async () => {
     const { service, fns } = makeService();
     fns.site.findMany.mockResolvedValueOnce([sampleSite()]).mockResolvedValue([]);
-    // Deduped + trimmed; used by the analytics drill-down export to confine the full report.
-    await streamToBuffer(service.outletExecutionXlsxStream(admin(), { outletCodes: ' A1 , A2 , A1 ,' }));
+    // Used by the analytics drill-down export to confine the full report to the drilled outlets by id.
+    await streamToBuffer(service.outletExecutionXlsxStream(admin(), {}, { siteIds: new Set(['s1', 's2']) }));
     const where = fns.site.findMany.mock.calls[0][0].where;
-    expect(where.code).toEqual({ in: ['A1', 'A2'] });
+    expect(where.id).toEqual({ in: ['s1', 's2'] });
     expect(where.clientId).toBe('c1'); // still tenant-scoped
+  });
+
+  it('xlsx: an EMPTY opts.siteIds yields `id in []` → zero rows (never "export everything")', async () => {
+    const { service, fns } = makeService();
+    fns.site.findMany.mockResolvedValue([]);
+    await streamToBuffer(service.outletExecutionXlsxStream(admin(), {}, { siteIds: new Set() }));
+    expect(fns.site.findMany.mock.calls[0][0].where.id).toEqual({ in: [] });
   });
 
   it('xlsx: a VENDOR_HO with NO vendorId is FAIL-CLOSED (the stream builder throws 403 before any row)', () => {
