@@ -1,68 +1,120 @@
-# gifsy-posm — Environment variable inventory
+# gifsy-posm — Environment variable & secret inventory
 
-Owner reference: every env var, which service needs it, where its value comes from, and why.
-Names follow `docs/plans/DEPLOY-CONTRACT.md`. Templates: `api/.env.{staging,production}.example`,
-`platform/.env.{staging,production}.example`. **No real values live in git.**
+> **Authoritative and current (2026-10-31).** This is the single inventory of every runtime env var and
+> Secret Manager secret, per service, per environment, each traced to where it is defined. Other docs
+> link here instead of re-listing env vars. Topology: [ENVIRONMENTS.md](ENVIRONMENTS.md). Operations:
+> [DEPLOY-RUNBOOK.md](DEPLOY-RUNBOOK.md). IaC: [../../terraform/README.md](../../terraform/README.md).
+> System reference: [../ARCHITECTURE.md](../ARCHITECTURE.md). **No real values live in git.**
 
-Legend — **Source**: `Secret Manager` (bound via `--set-secrets`, secret name `posm-<env>-…`) ·
-`plain` (ordinary Cloud Run env var) · `build-arg` (passed to `docker build`, baked into the image) ·
-`Cloud Run` (injected by the platform). **Env**: `both` = staging and prod, same or different value.
+Every cloud value is set by Terraform (`terraform/`) and never by CI — CI deploys with `--image` only, so
+`--set-env-vars` / `--update-secrets` would drift from this config (`terraform/cloud_run.tf`). Local
+values live in `api/.env` and `platform/.env.local` (never committed).
+
+**Legend — Source**
+- `Secret Manager` — bound via `value_source.secret_key_ref` at version `latest`; secret name
+  `posm-<env>-…` (`terraform/secrets.tf`, mapping in `terraform/locals.tf`).
+- `plain` — ordinary Cloud Run env var (`terraform/locals.tf` `api_plain_env`).
+- `build-arg` — passed to `docker build` and baked into the frontend image (`platform/Dockerfile`,
+  set by `.github/workflows/deploy-*.yml`); cannot be changed at runtime.
+- `Cloud Run` — injected by the platform.
+
+**Env** `both` = staging and prod (same or different value, as noted).
+
+---
 
 ## API service (`posm-api-staging` / `posm-api-prod`)
 
-| Name | Service | Env | Source | Purpose |
-|---|---|---|---|---|
-| `NODE_ENV` | api | both = `production` | plain | Production runtime mode. `main.ts` fail-fast-checks `DATABASE_URL`/`JWT_SECRET` when this is `production`. |
-| `PORT` | api | both | Cloud Run | Listen port (8080). `main.ts` reads it; do not set by hand. |
-| `TRUST_PROXY_HOPS` | api | both | plain | Trusted proxy hops so `req.ip` (per-IP rate limit) is the real client behind the edge. Set to the exact hop count (Cloud Run=1; +Cloudflare worker=2); unset/0 = trust none. A WRONG value makes the throttle spoofable (too high) or coarse (too low). |
-| `DATABASE_URL` | api | both | Secret Manager `posm-<env>-database-url` | Postgres URL for DB `posm_staging` / `posm_prod`, user `posm_app`. |
-| `JWT_SECRET` | api | both | Secret Manager `posm-<env>-jwt-secret` | Signs/verifies access tokens. Required at boot. **Must equal the same env's frontend `JWT_SECRET`.** Use different values per env. |
-| `JWT_EXPIRES_IN` | api | both = `60m` | plain | Access-token lifetime (short so the rolling session slides). |
-| _Login_ | — | — | — | **Email + password (no OTP, 2026-10-01).** Admins set bcrypt passwords; there is no login env var and no `FIXED_OTP`. |
-| `MSG91_AUTH_KEY` | api | both | Secret Manager `posm-<env>-msg91-auth-key` | MSG91 API auth key (email reports; dormant SMS/WhatsApp). Not used for login. |
-| `MSG91_WHATSAPP_NUMBER` | api | both (optional) | plain | MSG91 integrated WhatsApp number; WhatsApp sends are skipped if unset. Not in the contract list — present in code. |
-| `MSG91_SMTP_USER` | api | both | Secret Manager `posm-<env>-msg91-smtp-user` | SMTP relay username (report emails). |
-| `MSG91_SMTP_PASS` | api | both | Secret Manager `posm-<env>-msg91-smtp-pass` | SMTP relay password. |
-| `MSG91_SMTP_HOST` | api | both = `smtp.mailer91.com` | plain | SMTP relay host. |
-| `MSG91_SMTP_PORT` | api | both = `587` | plain | SMTP relay port. |
-| `REPORTS_FROM_EMAIL` | api | both | plain | From-address for transactional/scheduled report email (must be an MSG91-verified sender). |
-| `STORAGE_DRIVER` | api | both = `gcs` | plain | Media storage backend (`gcs` in cloud; `local` only for dev/compose). |
-| `GCS_BUCKET` | api | staging `posm-staging-files` / prod `posm-prod-files` | plain | Bucket for recce/install photos and documents. |
-| `GCP_PROJECT_ID` | api | both | plain | GCP project id (Terraform `project_id`). Auth to GCS is via the runtime SA (ADC); never set `GOOGLE_APPLICATION_CREDENTIALS` in cloud. |
-| `CORS_ORIGINS` | api | both | plain | Comma-separated allowed browser origins = the frontend URL(s) of the same env. |
-| `RBAC_ENFORCEMENT` | api | both = `false` | plain | Kept for contract parity; **currently not read by the code** (PermissionGuard always enforces) — a no-op. |
-| `LOG_LEVEL` | api | both = `info` | plain | pino log level. |
-| `LOCAL_STORAGE_DIR` | api | neither | — | Only for `STORAGE_DRIVER=local` (dev/compose). Not used in cloud. |
+Plain vars come from `terraform/locals.tf` `api_plain_env`; secret vars from `api_secret_env`.
 
-## Frontend service (`posm-frontend-staging` / `posm-frontend-prod`)
+| Name | Env | Source | Purpose |
+|---|---|---|---|
+| `NODE_ENV` | both = `production` | plain | Production runtime mode. `api/src/main.ts` fail-fast-checks `DATABASE_URL` + `JWT_SECRET` at boot when this is `production` (a missing/unbound secret crashes the revision). |
+| `PORT` | both = `8080` | Cloud Run | Listen port. `main.ts` reads `process.env.PORT`; reserved — never set by hand. |
+| `DATABASE_URL` | both | Secret Manager `posm-<env>-database-url` | Postgres URL for DB `posm_<env>`, connecting as the **confined** runtime role `posm_app_<env>` (NOT a Cloud SQL API user) over the Cloud SQL connector socket `/cloudsql/opshub-506704:asia-south1:opshub-db`. Generated by Terraform. |
+| `JWT_SECRET` | both (different per env) | Secret Manager `posm-<env>-jwt-secret` | Signs/verifies access tokens. Required at boot. **Must equal the SAME env's frontend `JWT_SECRET`** — both services read the one secret. Generated by Terraform. |
+| `JWT_EXPIRES_IN` | both = `60m` | plain | Short access-token lifetime so the rolling 7-day session slides (see [ARCHITECTURE.md §2](../ARCHITECTURE.md)). |
+| `CORS_ORIGINS` | both | plain | Comma-separated allowed browser origins. Terraform builds it from the frontend's `*.run.app` URL plus `https://<domain>` when `domain` is set (both tfvars leave `domain=""`, so it is the frontend run.app URL only). Read by `main.ts`. |
+| `STORAGE_DRIVER` | both = `gcs` | plain | Media backend. `gcs` in cloud; `local` only for dev/compose. |
+| `GCS_BUCKET` | staging `posm-staging-files` · prod `gifsy-posm-prod-files` | plain | Media bucket (`terraform/locals.tf` `bucket_name`). ⚠️ **Prod is `gifsy-posm-prod-files`** — the derived `posm-prod-files` name was globally taken, so `media_bucket_name` is overridden in `prod.tfvars`. |
+| `GCP_PROJECT_ID` | both = `gifsy-posm` | plain | GCP project id. GCS auth is via the runtime SA (ADC) — never set `GOOGLE_APPLICATION_CREDENTIALS` in cloud. |
+| `MSG91_AUTH_KEY` | both | Secret Manager `posm-<env>-msg91-auth-key` | MSG91 API auth key, for **transactional email** (scheduled reports + reminders) and dormant SMS/WhatsApp. **Not used for login** (OTP removed 2026-10-01). Owner-supplied value. |
+| `MSG91_OTP_TEMPLATE_ID` | both | Secret Manager `posm-<env>-msg91-otp-template-id` | Legacy MSG91 template id. Still provisioned and bound to the API (`api_secret_env`), but **not read by current code** — login no longer uses OTP. Owner-supplied value; retained in the secret set. |
+| `MSG91_SMTP_USER` | both | Secret Manager `posm-<env>-msg91-smtp-user` | SMTP relay username (report email). Owner-supplied value. |
+| `MSG91_SMTP_PASS` | both | Secret Manager `posm-<env>-msg91-smtp-pass` | SMTP relay password. Owner-supplied value. |
+| `MSG91_SMTP_HOST` | both = `smtp.mailer91.com` | plain | SMTP relay host (`msg91_smtp_host` tfvar; reuses the shared Gifsy mailer). |
+| `MSG91_SMTP_PORT` | both = `587` | plain | SMTP relay port (`msg91_smtp_port` tfvar). |
+| `REPORTS_FROM_EMAIL` | both = `noreply@notify.gifsy.in` | plain | From-address for scheduled report email (must be an MSG91-verified sender; `reports_from_email` tfvar). |
+| `RBAC_ENFORCEMENT` | both = `false` | plain | Kept for contract parity only. The former master-switch path was **removed** from the code (`api/src/common/guards/permission.guard.ts`), so this var is a **no-op** — it is read by no code. |
+| `LOG_LEVEL` | both = `info` | plain | pino log level (`log_level` tfvar). |
+| `TRUST_PROXY_HOPS` | both — **not set** | (none) | Read by `main.ts` (`Number(process.env.TRUST_PROXY_HOPS ?? 0)`) to set Express `trust proxy` so the per-IP throttle sees the real client behind the edge. **Terraform does NOT set it** (`api_plain_env` omits it), so it is effectively **unset / 0 in both cloud envs** → the app trusts no proxy. To trust the edge (Cloud Run = 1, +Cloudflare = 2) add it via `api_extra_env`. A wrong value makes the throttle spoofable (too high) or coarse (too low). |
+| `AUTH_LOGIN_THROTTLE_LIMIT` | **staging only** = `1000` | plain (`api_extra_env`) | Relaxes the per-IP login throttle (default 10/min in `api/src/auth/auth.controller.ts`) so the burst-heavy E2E suite passes. Set in `staging.tfvars` only; **prod leaves it unset → strict 10/min**. Never set on a real-user env. |
 
-| Name | Service | Env | Source | Purpose |
-|---|---|---|---|---|
-| `NEXT_PUBLIC_API_URL` | frontend | both (different URL) | build-arg | The same env's API service URL. `next.config.ts` rewrites `/api/*` → `${NEXT_PUBLIC_API_URL}/v1/*` at build time; change = rebuild. |
-| `NEXT_PUBLIC_CLIENT_ID` | frontend | both = `kwality` | build-arg | Tenant (Client) id sent as `clientId` on the login request, inlined into the client bundle. ⚠️ **Must equal the seeded Kwality Client row `id`** (the backend looks users up by this id, not the slug). Local dev uses a cuid, so `=kwality` only works if staging/prod seed the Client with a STABLE `id: 'kwality'`. **Provisioning action: seed staging/prod with `id:'kwality'`** (or set this to the real cuid per env). Verified 2026-10-01 against `api/scripts/seed-verify.mjs` (slug=`kwality`, id=auto cuid) + `platform/src/lib/field/config.ts` (sends it as `clientId`). |
-| `BUILD_ID` | frontend | both | build-arg (CI = git SHA) | Next build id + `NEXT_PUBLIC_BUILD_ID`; drives `/version` and stale-tab `UpdateNudge`. |
-| `JWT_SECRET` | frontend | both | Secret Manager `posm-<env>-jwt-secret` | Runtime. The proxy (`src/proxy.ts`) verifies api-issued tokens. **Must equal the same env's api `JWT_SECRET`**; app throws at boot in production if unset. |
-| `NODE_ENV` | frontend | both = `production` | plain | Production mode. |
-| `PORT` | frontend | both | Cloud Run | Listen port (8080); do not set by hand. |
-| `NEXT_PUBLIC_APP_URL`, `NEXT_PUBLIC_APP_NAME` | frontend | optional | build-arg | Exposed by `next.config.ts` to the client; not in the contract and not required. |
+Not set in cloud: `LOCAL_STORAGE_DIR` (only for `STORAGE_DRIVER=local` dev/compose),
+`MSG91_WHATSAPP_NUMBER` (read by `api/src/notifications/msg91.service.ts` but **not provisioned** —
+WhatsApp sends are skipped when unset; dormant). There is **no login-OTP env var and no `FIXED_OTP`** in
+any environment — auth is email + password.
 
-## Migrate Job (`posm-migrate-staging` / `posm-migrate-prod`)
+---
 
-| Name | Service | Env | Source | Purpose |
-|---|---|---|---|---|
-| `DATABASE_URL` | migrate | both | Secret Manager `posm-<env>-database-url` | Target DB for `prisma migrate deploy` (read by `api/prisma.config.ts`). Same secret as the api. Job must run in-VPC / with Cloud SQL access. |
-| `APP_DIR` | migrate | optional | plain | Dir containing `prisma.config.ts` (default `/app`). Only needed if the image layout differs. |
+## Frontend service (`posm-frontend-staging` / `posm-frontend-prod`, and staging `posm-frontend-e2e`)
 
-The `posm-migrate-<env>` Cloud Run Job runs `npx prisma migrate deploy` against the api image
-(set in `terraform/cloud_run.tf`; the api image bundles the Prisma CLI + `prisma.config.ts` +
-`prisma/migrations`). `scripts/migrate-entrypoint.sh` is an equivalent **local/manual** helper
-(it is NOT baked into the image, so the Job does not invoke it).
-It needs no other variables.
+The three `NEXT_PUBLIC_*` / `BUILD_ID` values are **build args baked at `next build`** (`platform/Dockerfile`),
+not runtime env — a different value needs a new image. Only `JWT_SECRET`, `NODE_ENV` and `PORT` are runtime.
 
-## Secret Manager secrets to create (per env `<env>` ∈ `staging`, `prod`)
+| Name | Env | Source | Purpose |
+|---|---|---|---|
+| `NEXT_PUBLIC_API_URL` | both (different URL per env) | build-arg | The same env's API URL. `next.config.ts` bakes the `/api/*` → `${NEXT_PUBLIC_API_URL}/v1/*` rewrite into the routes manifest, so staging and prod must build **separate images**. CI resolves it from the `STAGING_API_URL`/`PROD_API_URL` repo var, else the API service's run.app URL. |
+| `NEXT_PUBLIC_CLIENT_ID` | prod/staging = `kwality` · `posm-frontend-e2e` = `e2e` | build-arg | Tenant (`Client.id`) sent as `clientId` on login, inlined into the bundle. **Must equal the seeded `Client.id`.** Defaults to `kwality`; the E2E image is built with `e2e` so it drives the disposable `e2e` tenant, never the real `kwality` tenant. |
+| `BUILD_ID` | both | build-arg (CI = git SHA) | Next build id + `NEXT_PUBLIC_BUILD_ID`; drives `GET /version` and the stale-tab `UpdateNudge`. CI passes the git SHA, so `/version` equals the image tag. |
+| `JWT_SECRET` | both | Secret Manager `posm-<env>-jwt-secret` | Runtime. `src/proxy.ts` verifies the API-issued `token` cookie with it. **Must equal the SAME env's API `JWT_SECRET`** (same secret); the app throws at boot in production if unset. |
+| `NODE_ENV` | both = `production` | plain | Production mode (set in `terraform/cloud_run.tf`). |
+| `PORT` | both = `8080` | Cloud Run | Listen port; `server.js` reads `PORT`/`HOSTNAME` from env. Reserved — do not set by hand. |
 
-`posm-<env>-database-url` · `posm-<env>-jwt-secret` · `posm-<env>-msg91-auth-key` ·
-`posm-<env>-msg91-otp-template-id` · `posm-<env>-msg91-smtp-user` · `posm-<env>-msg91-smtp-pass`
+`posm-frontend-e2e` is a staging-only disposable clone of the frontend service that reuses the same
+frontend SA, JWT secret and scaling; it differs only in the `NEXT_PUBLIC_CLIENT_ID=e2e` build arg
+(`terraform/cloud_run.tf`, gated by `enable_e2e_frontend`).
 
-Rules: the api and frontend of one env share `posm-<env>-jwt-secret`; staging and prod must use different
-secret values; the database URL secret is shared by the api service and the migrate Job of that env.
+---
+
+## Migrate job (`posm-migrate-staging` / `posm-migrate-prod`)
+
+Runs the API image with command `npx prisma migrate deploy` (`terraform/cloud_run.tf`), as its **own**
+migrate SA, reaching Cloud SQL through the connector socket. It needs only two env vars.
+
+| Name | Env | Source | Purpose |
+|---|---|---|---|
+| `NODE_ENV` | both = `production` | plain | Production mode (set in `terraform/cloud_run.tf`). |
+| `DATABASE_URL` | both | Secret Manager **`posm-<env>-migrate-database-url`** | Target DB for `prisma migrate deploy`, connecting as the **elevated** migrate user `posm_migrate_<env>` (a Cloud SQL API user → `cloudsqlsuperuser`, which `migrate deploy` needs to own/create tables). Read via `api/prisma.config.ts`. ⚠️ This is the **`migrate-database-url`** secret, **not** the api's `database-url` — the migrate SA can read only `migrate-database-url`, the api SA only `database-url` (`terraform/locals.tf` `migrate_secret_env`, `terraform/iam.tf`). |
+
+The job sets no other variables. (`scripts/migrate-entrypoint.sh` and its `APP_DIR` are a local/manual
+helper only — they are not baked into the image, so the Cloud Run Job does not use them.)
+
+---
+
+## Secret Manager secrets — the full set (8 per env, `<env>` ∈ `staging`, `prod`)
+
+Defined in `terraform/secrets.tf` + `terraform/locals.tf` (`secret_names`). Values exist in the
+Terraform state — lock down the state bucket.
+
+| Secret `posm-<env>-…` | Value | Read by (SA) |
+|---|---|---|
+| `database-url` | Terraform-generated (confined runtime role `posm_app_<env>` URL) | api SA |
+| `migrate-database-url` | Terraform-generated (elevated `posm_migrate_<env>` URL) | migrate SA only |
+| `db-password` | Terraform-generated (the `posm_app_<env>` role password — used by `roles.sql` + rotation) | Not bound to any service as an env var; accessed by the operator via `gcloud` (bootstrap/rotation), and by the deployer SA in staging for the E2E seed proxy |
+| `jwt-secret` | Terraform-generated | api SA **and** frontend SA (shared) |
+| `msg91-auth-key` | Owner-supplied (placeholder until set out-of-band) | api SA |
+| `msg91-otp-template-id` | Owner-supplied (placeholder until set) | api SA |
+| `msg91-smtp-user` | Owner-supplied (placeholder until set) | api SA |
+| `msg91-smtp-pass` | Owner-supplied (placeholder until set) | api SA |
+
+Rules:
+- The api and frontend of one env **share** `posm-<env>-jwt-secret`; staging and prod must use
+  **different** secret values.
+- The api service reads `database-url` (confined); the migrate Job reads `migrate-database-url`
+  (elevated) — a compromised api service never obtains the elevated credentials.
+- `db-password` is the `posm_app_<env>` role password; rotate the runtime role by **re-running
+  `terraform/sql/roles.sql`** with a new password, not via `gcloud sql users set-password` (the runtime
+  role is a SQL role, not a Cloud SQL API user). See [DEPLOY-RUNBOOK.md §6](DEPLOY-RUNBOOK.md).
+- The four `msg91-*` secrets are created with a `REPLACE_ME_OUT_OF_BAND` placeholder; the owner adds the
+  real value as a new version out-of-band (`printf '%s'`, no trailing newline). **Prod must not serve
+  while any `msg91-*` secret is still a placeholder.**

@@ -1,5 +1,10 @@
 # Manual Recce — PROD Cutover Checklist
 
+> **📜 HISTORICAL — the cutover checklist for the manual-recce batch (prepared 2026-10-13; since
+> shipped to prod).** Kept as a record. For the repeatable cutover procedure use
+> **[DEPLOY-RUNBOOK.md](DEPLOY-RUNBOOK.md)**; for current pipeline behaviour see
+> **[../ARCHITECTURE.md](../ARCHITECTURE.md)**.
+
 **Status:** READY — owner-gated. Nothing here runs automatically. Prod deploys are **manual**
 (`workflow_dispatch` on `main` only).
 **Prepared:** 2026-10-13.

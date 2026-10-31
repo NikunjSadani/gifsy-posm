@@ -1,11 +1,10 @@
 # gifsy-posm — Environments (authoritative topology)
 
-**Status: SCAFFOLD (2026-10-01). Nothing is provisioned yet.** This is the single source of truth
-for what each environment is, how code reaches it, and how to tell what is serving. Names come from
-`DEPLOY-CONTRACT.md` (do not rename here without changing the contract). Everything
-project/domain-specific is a placeholder: `$PROJECT_ID`, `$SQL_INSTANCE`, `<DOMAIN>`.
-Operational procedures (bootstrap, rollback, rotation, restore) live in `DEPLOY-RUNBOOK.md`; the
-full env-var inventory lives in `DEPLOY-ENV-VARS.md`; the rationale/plan is `DEPLOYMENT-PLAN.md`.
+The single source of truth for what each environment is, how code reaches it, and how to tell what is
+serving. Infrastructure is **provisioned and live** (GCP project `gifsy-posm`, region `asia-south1`).
+Operational procedures (bootstrap, rollback, rotation, restore) live in
+[DEPLOY-RUNBOOK.md](DEPLOY-RUNBOOK.md); the full env-var inventory in [DEPLOY-ENV-VARS.md](DEPLOY-ENV-VARS.md);
+the IaC usage in [../../terraform/README.md](../../terraform/README.md).
 
 ## 1. The three environments
 
@@ -14,74 +13,89 @@ full env-var inventory lives in `DEPLOY-ENV-VARS.md`; the rationale/plan is `DEP
 | Trigger | developer machine | **auto** on push to `develop` (`deploy-staging.yml`, `needs: test`) | **manual** `workflow_dispatch` on `main` (`deploy-prod.yml`, `needs: test`) |
 | API | `nest start --watch` `:4000` | Cloud Run `posm-api-staging` | Cloud Run `posm-api-prod` |
 | Frontend | `next dev` `:3000` | Cloud Run `posm-frontend-staging` | Cloud Run `posm-frontend-prod` |
-| Migrate | `prisma migrate deploy` by hand | Cloud Run Job `posm-migrate-staging` (in-VPC) | Cloud Run Job `posm-migrate-prod` (in-VPC) |
+| E2E frontend | — | Cloud Run `posm-frontend-e2e` (points at the same API; used by the post-deploy Playwright gate) | — |
+| Migrate | `npx prisma migrate deploy` by hand | Cloud Run Job `posm-migrate-staging` | Cloud Run Job `posm-migrate-prod` |
 | Region | — | `asia-south1` | `asia-south1` |
-| URL (Cloud Run) | `http://localhost:3000` | `https://posm-frontend-staging-<hash>.asia-south1.run.app` (read it, see §4) | `https://posm-frontend-prod-<hash>.asia-south1.run.app` |
-| URL (edge, optional) | — | `uat-posm.<DOMAIN>` | `posm.<DOMAIN>` (or client-facing domain) — **owner decision, §6** |
-| DB | local PG `posm_dev` `:5433` | `posm_staging` on `$SQL_INSTANCE`, user `posm_app` | `posm_prod` on `$SQL_INSTANCE` (instance placement = open decision, `DEPLOYMENT-PLAN.md` §5.1), user `posm_app` |
-| Media | local disk (`STORAGE_DRIVER=local`) | GCS `posm-staging-files` (`STORAGE_DRIVER=gcs`) | GCS `posm-prod-files` (`STORAGE_DRIVER=gcs`) |
-| Login | email + password (admin-set) | email + password | email + password | — all envs identical; no OTP |
-| Email (reports) | MSG91 (dev bypass logs) | MSG91 | **real MSG91** | — not used for login |
-| Secrets | `api/.env`, `platform/.env` (never committed) | Secret Manager `posm-staging-*` | Secret Manager `posm-prod-*` |
-| Images | — | `…/posm/posm-api:<SHA>`, `…/posm/posm-frontend:<SHA>` (built for staging) | same repo/names, **built separately** for prod from `main` |
-| Min instances | — | 0 | 0 (1 for a warm prod is an open decision) |
-| Runtime SA | — | `posm-api-staging@$PROJECT_ID.iam.gserviceaccount.com` | `posm-api-prod@$PROJECT_ID.iam.gserviceaccount.com` |
+| URL (Cloud Run) | `http://localhost:3000` | `https://posm-frontend-staging-<hash>.asia-south1.run.app` (read it, §4) | `https://posm-frontend-prod-<hash>.asia-south1.run.app` |
+| URL (edge) | — | raw `*.run.app` (no custom domain) | **`https://kwalityvisibility.gifsy.in`** (live, fronted by the shared `*.gifsy.in` Cloudflare proxy — outside this repo's terraform) |
+| DB | bundled PG `posm_dev` on host `:5433` (`npm run db:start`) | `posm_staging` on shared `opshub-db`, runtime role `posm_app_staging` | `posm_prod` on shared `opshub-db`, runtime role `posm_app_prod` |
+| Media | local disk (`STORAGE_DRIVER=local`) | GCS `posm-staging-files` (`STORAGE_DRIVER=gcs`) | GCS `gifsy-posm-prod-files` (`STORAGE_DRIVER=gcs`) |
+| Login | email + password | email + password | email + password — all envs identical; **no OTP** |
+| Email (reports) | MSG91 (dev bypass logs) | MSG91 | **real MSG91** |
+| Secrets | `api/.env`, `platform/.env.local` (never committed) | Secret Manager `posm-staging-*` | Secret Manager `posm-prod-*` |
+| Images | — | built per push: `…/posm/{posm-api,posm-frontend,posm-frontend-e2e}:<SHA>` | built per dispatch: `…/posm/{posm-api,posm-frontend}:<SHA>` |
+| Min instances | — | 0 | 0 |
+| Runtime SAs | — | `posm-{api,frontend,migrate}-staging@gifsy-posm.iam…` | `posm-{api,frontend,migrate}-prod@gifsy-posm.iam…` |
 
-Secrets per env (`<env>` = `staging` | `prod`): `posm-<env>-database-url`, `posm-<env>-jwt-secret`,
-`posm-<env>-msg91-auth-key`, `posm-<env>-msg91-otp-template-id`, `posm-<env>-msg91-smtp-pass`,
-`posm-<env>-msg91-smtp-user`.
+**Shared Cloud SQL.** Both staging and prod databases live on the **shared** instance `opshub-db`
+(project `opshub-506704`, region `asia-south1`), reached cross-project through the Cloud SQL connector
+socket (`/cloudsql/opshub-506704:asia-south1:opshub-db`). This repo's terraform creates only the
+per-env database `posm_<env>` and its elevated user; it does **not** create the instance.
 
-Image registry: `asia-south1-docker.pkg.dev/$PROJECT_ID/posm/{posm-api,posm-frontend}:<GIT_SHA>`.
+**Two-user DB confinement.** The migrate job connects as an elevated user (secret
+`posm-<env>-migrate-database-url`) that can run DDL; the API connects as a plain `NOSUPERUSER` role
+`posm_app_<env>` (created by `terraform/sql/roles.sql`, password in `posm-<env>-db-password`) with
+CRUD-only rights on `posm_<env>`. The runtime role is a SQL role, **not** a Cloud SQL API user, so its
+password is rotated by re-running `roles.sql`, not via `gcloud sql users`.
 
-**`JWT_SECRET` must be identical on the API and the frontend of the SAME environment** (the Next
-edge proxy `platform/src/proxy.ts` verifies the access-token cookie with it) and **different between
-staging and prod**. Both services read the one `posm-<env>-jwt-secret` secret.
+Secrets per env (`<env>` = `staging` | `prod`): `posm-<env>-database-url`,
+`posm-<env>-migrate-database-url`, `posm-<env>-db-password`, `posm-<env>-jwt-secret`,
+`posm-<env>-msg91-auth-key`, `posm-<env>-msg91-otp-template-id`, `posm-<env>-msg91-smtp-user`,
+`posm-<env>-msg91-smtp-pass`. (The `msg91-*` four are placeholders set out-of-band; the rest are
+terraform-generated.) Full inventory: [DEPLOY-ENV-VARS.md](DEPLOY-ENV-VARS.md).
+
+Image registry: `asia-south1-docker.pkg.dev/gifsy-posm/posm/{posm-api,posm-frontend,posm-frontend-e2e}:<GIT_SHA>`.
+
+**`JWT_SECRET` must be identical on the API and the frontend of the SAME environment** (the Next edge
+proxy `platform/src/proxy.ts` verifies the access-token cookie with it) and **different between staging
+and prod**. Both services read the one `posm-<env>-jwt-secret`.
 
 ## 2. How a deploy flows
 
 ```
  feature branch ──PR──▶ develop ──push──▶ [test.yml gates] ──green──▶ deploy-staging.yml (AUTO)
-                           │                                              │
-                           │                                  build 2 images (tag = GIT_SHA)
-                           │                                  → run Job posm-migrate-staging (wait)
-                           │                                  → deploy posm-api-staging, posm-frontend-staging
-                           │                                  → print serving revision + SHA
+                           │                                              │  build 3 images (tag = GIT_SHA)
+                           │                                              │  → run Job posm-migrate-staging (--wait)
+                           │                                              │  → deploy posm-api-staging, posm-frontend-staging, posm-frontend-e2e
+                           │                                              │  → route traffic --to-latest, print serving SHA
+                           │                                              ▼
+                           │                                    e2e-staging.yml (on Deploy-Staging success)
+                           │                                    → Playwright against posm-frontend-e2e
                            ▼
               owner-approved PR develop ──▶ main      (NEVER auto-merged)
                            │
-                           └─ owner clicks Actions → deploy-prod.yml → Run workflow (ref: main)
+                           └─ owner: Actions → deploy-prod.yml → Run workflow (ref: main)
                                     [test gate] → build SEPARATE prod images (tag = GIT_SHA)
-                                    → run Job posm-migrate-prod (wait)
-                                    → deploy posm-api-prod, posm-frontend-prod
-                                    → print serving image SHA   ← verify (§4)
+                                    → run Job posm-migrate-prod (--wait)
+                                    → deploy posm-api-prod, posm-frontend-prod → print serving SHA  ← verify (§4)
 ```
 
 Rules that hold in every step:
-- **A red suite blocks the deploy.** Deploy jobs `needs: test`; a red `test` silently *skips* them, so
+- **A red suite blocks the deploy.** Deploy jobs are `needs: test`; a red `test` silently *skips* them, so
   "pushed" ≠ "deployed" — always confirm the serving image SHA (§4).
-- **Gates** (also what `test.yml` runs): `cd api && npx prisma generate && npx tsc --noEmit && npx jest --no-coverage && npx nest build`;
+- **Gates** (what `test.yml` runs): `cd api && npx prisma generate && npx tsc --noEmit && npx jest --no-coverage && npx nest build`;
   `cd platform && npx tsc --noEmit && npx vitest run`.
 - **Staging and prod build separate images per SHA** (the frontend bakes `NEXT_PUBLIC_API_URL`, which
   differs per env, so an image is never promoted between envs).
-- **Migrations run BEFORE the services roll out**, so the new schema must be backward-compatible with
-  the *currently serving* API for the few seconds/minutes between (see runbook "DB migration rollback").
+- **Migrations run BEFORE the services roll out**, so the new schema must be backward-compatible with the
+  *currently serving* API for the brief overlap (see runbook "DB migration rollback").
 - Concurrency: one deploy per env at a time (`cancel-in-progress: false`).
-- **Prod is never automatic.** Each prod action (dispatch, migration, secret change, DB restore)
-  needs the owner's explicit go; one approval does not extend to the next action.
+- **Prod is never automatic.** Each prod action (dispatch, migration, secret change, DB restore) needs the
+  owner's explicit go; one approval does not extend to the next.
 
 ## 3. How migrations run
 
-- Command: `npx prisma migrate deploy` (Prisma 7 CLI reads `api/prisma.config.ts`; the connection
-  comes from `DATABASE_URL`). Forward-only — `migrate deploy` never creates or reverses anything.
-- Where: the Cloud Run **Job** `posm-migrate-<env>`, running the **same API image** as the services
-  (so the migration set always matches the code being deployed), inside the VPC so it reaches Cloud
-  SQL the same way the API does. The deploy workflow updates the Job to the new image, executes it
-  and **waits**; a non-zero exit aborts the rollout before any service changes.
-- Run by hand (e.g. re-run after a fix; see runbook for the full procedure):
+- Command: `npx prisma migrate deploy` (Prisma 7 CLI reads `api/prisma.config.ts`; connection from
+  `DATABASE_URL`). Forward-only — `migrate deploy` never creates or reverses anything.
+- Where: the Cloud Run **Job** `posm-migrate-<env>`, running the **same API image** as the services (so
+  the migration set always matches the deploying code), reaching Cloud SQL through the connector socket.
+  The deploy workflow points the Job at the new image, executes it and **waits**; a non-zero exit aborts
+  the rollout before any service changes.
+- By hand (e.g. re-run after a fix — see runbook):
   ```bash
-  gcloud run jobs execute posm-migrate-<env> --region asia-south1 --project $PROJECT_ID --wait
+  gcloud run jobs execute posm-migrate-<env> --region asia-south1 --project gifsy-posm --wait
   ```
-- Local: `cd api && npx prisma migrate deploy` (and `npx prisma generate` first after any schema change).
+- Local: `cd api && npx prisma migrate deploy` (run `npx prisma generate` first after any schema change).
 
 ## 4. How to find what is actually serving
 
@@ -89,91 +103,72 @@ Never trust a branch HEAD or a green workflow — ask Cloud Run.
 
 ```bash
 # Serving image (the tag IS the git SHA) + latest ready revision
-gcloud run services describe posm-api-<env> --region asia-south1 --project $PROJECT_ID \
+gcloud run services describe posm-api-<env> --region asia-south1 --project gifsy-posm \
   --format='value(status.latestReadyRevisionName, spec.template.spec.containers[0].image)'
-gcloud run services describe posm-frontend-<env> --region asia-south1 --project $PROJECT_ID \
+gcloud run services describe posm-frontend-<env> --region asia-south1 --project gifsy-posm \
   --format='value(status.latestReadyRevisionName, spec.template.spec.containers[0].image)'
 
 # Which revision(s) actually receive traffic (a rollback pins traffic — latestReady may NOT be serving)
-gcloud run services describe posm-api-<env> --region asia-south1 --project $PROJECT_ID \
+gcloud run services describe posm-api-<env> --region asia-south1 --project gifsy-posm \
   --format='yaml(status.traffic)'
 
-# Service URL (what to put in NEXT_PUBLIC_API_URL / smoke tests)
-gcloud run services describe posm-frontend-<env> --region asia-south1 --project $PROJECT_ID \
+# Service URL
+gcloud run services describe posm-frontend-<env> --region asia-south1 --project gifsy-posm \
   --format='value(status.url)'
 ```
 
 Cross-checks from the outside:
-- API liveness/readiness: `GET <api-url>/health` and `GET <api-url>/health/ready` (readiness checks
-  the DB). Unversioned (not under `/v1`).
-- Frontend build id: `GET <frontend-or-edge-url>/version` (public, opaque) — the frontend is built with
-  `BUILD_ID=<GIT_SHA>`, so this should equal the SHA in the image tag.
+- API liveness/readiness: `GET <api-url>/health` and `GET <api-url>/health/ready` (readiness checks the
+  DB). Unversioned (not under `/v1`).
+- Frontend build id: `GET <frontend-or-edge-url>/version` — the frontend is built with `BUILD_ID=<GIT_SHA>`,
+  so this equals the SHA in the image tag. (Prod: `GET https://kwalityvisibility.gifsy.in/version`.)
 
 ## 5. Login facts
 
-- Login is **email + password** (replaced phone + OTP, 2026-10-01), the SAME across local / staging /
-  prod. `POST /v1/auth/login` → bcrypt verify → the rolling session. There is **no OTP and no
-  FIXED_OTP backdoor** in any environment.
-- Passwords are **admin-managed**: an admin sets a user's password (create/edit, or the bulk upload's
-  optional `password` column). A user with no password set cannot sign in. There is no self-service
-  reset — an admin sets a new password.
-- Brute-force: after repeated failed logins the account is temporarily locked (see
-  `api/src/common/password.ts`). Login errors are uniform (no account enumeration).
-- `NEXT_PUBLIC_CLIENT_ID` (the tenant id) is sent with the login request to scope it — it must equal
-  the seeded Client row `id` (seed staging/prod with a stable `id:'kwality'`).
-- MSG91 is retained for transactional **email** (scheduled reports), not for login.
+- Login is **email + password**, the same across local / staging / prod. `POST /v1/auth/login` → bcrypt
+  verify → the rolling session. There is **no OTP and no FIXED_OTP backdoor** in any environment.
+- Passwords are **admin-managed** (create/edit, or the bulk upload's optional `password` column). A user
+  with no password cannot sign in; there is no self-service reset.
+- Brute force: lockout after repeated failures (`api/src/common/password.ts`); login errors are uniform
+  (no account enumeration).
+- `NEXT_PUBLIC_CLIENT_ID` (the tenant id) is sent with the login to scope it — it must equal the seeded
+  `Client.id` (prod/staging seeded with `id = 'kwality'`).
 - Sessions: httpOnly `token` cookie (~60 min, `JWT_EXPIRES_IN=60m`) + 7-day rolling `refresh_token`
-  cookie, set `Secure` whenever the frontend runs with `NODE_ENV=production` (staging and prod) — so
-  staging/prod must be reached over **https** (Cloud Run URLs and the edge both are).
-- Seeded users/phones and roles (GIFSY_ADMIN, CLIENT_ADMIN, ASM, AUDITOR, VENDOR_HO, VENDOR_FIELD): see
-  the API seed; the first prod admin is created deliberately by the owner, not by a seed with known
-  credentials.
+  cookie, `Secure` under `NODE_ENV=production` — so staging/prod must be reached over **https**.
+- MSG91 is retained for transactional **email** (reports/reminders), not login.
+- The first prod admin is created deliberately by the owner, not seeded with known credentials. Local/
+  staging demo users are seeded by `api/scripts/seed-verify.mjs` (test fixtures only).
 
-## 6. Edge / domain — OWNER DECISION (do not assume a domain)
+## 6. Edge / domain
 
-The **only public entry point is the frontend**. The browser calls same-origin `/api/*`; Next rewrites
-that to `${NEXT_PUBLIC_API_URL}/v1/*` on the server side and injects the Bearer token from the httpOnly
-cookie (`platform/next.config.ts`, `platform/src/proxy.ts`). So the edge only has to put a hostname in
-front of `posm-frontend-<env>`; the API can stay on its `*.run.app` URL (no CORS needed for the app
-itself; `CORS_ORIGINS` should still list the public frontend origin(s)).
+The **only public entry point is the frontend.** The browser calls same-origin `/api/*`; Next rewrites it
+to `${NEXT_PUBLIC_API_URL}/v1/*` server-side and injects the Bearer token from the httpOnly cookie
+(`platform/next.config.ts`, `platform/src/proxy.ts`). The edge only has to put a hostname in front of
+`posm-frontend-<env>`; the API can stay on its `*.run.app` URL (`CORS_ORIGINS` lists the public frontend
+origin(s)).
 
-Three ways to give the frontend a hostname. **Which one — and which domain — is for the owner to
-choose.** Nothing in the app requires a specific domain (the proxy only derives a best-effort
-`x-tenant-slug` from the first host label, which is cosmetic today).
+**Production is live at `https://kwalityvisibility.gifsy.in`**, fronted by the shared Gifsy `*.gifsy.in`
+Cloudflare proxy (the same mechanism as the rest of the platform) — this lives outside this repo's
+terraform, so `domain` is left empty in the tfvars and the `cloudflare/` worker here is only a reference
+template. **Staging has no custom domain** — use its raw `*.run.app` URL (§4).
 
-| Option | What | Pros | Cons |
-|---|---|---|---|
-| **A. Cloudflare Worker** (template: `cloudflare/`) | Host-based proxy `posm.<DOMAIN>` → `posm-frontend-prod` URL; `uat-posm.<DOMAIN>` → staging. Same pattern as the main-Gifsy `*.gifsy.in` worker. | Consistent with the existing platform; WAF/caching/DDoS in front; staging can be locked with Cloudflare Access; no Cloud Run feature-availability dependency; no certificate handling. | Needs the zone on Cloudflare; one extra hop; the worker must keep redirects on the public host (it does — see `cloudflare/worker.js`); Cloud Run sees `*.run.app` as Host. |
-| **B. Cloud Run domain mapping** | `gcloud beta run domain-mappings create --service posm-frontend-prod --domain posm.<DOMAIN> --region asia-south1`, then add the DNS records it prints. | No extra component; Cloud Run host = public host (no redirect/Host subtleties). | Domain mappings are a preview/limited-availability feature with regional restrictions and weaker latency characteristics — **verify `asia-south1` support in the current docs/console before choosing it**; no WAF. |
-| **C. Global external HTTPS LB + serverless NEG** | Google-managed cert + Cloud Armor. | Production-grade, region-proof. | Most expensive/complex of the three; overkill for this app. |
+If a staging domain is ever added, verify on it: login sets the cookie on the public host and the
+post-login redirect stays on the public host (not `*.run.app`); `GET /version` returns the expected SHA;
+photo upload succeeds end-to-end (mind Cloud Run's 32 MiB HTTP/1 request ceiling and any edge limit); and,
+if the API is made IAM-only, the frontend SA has `roles/run.invoker` on it.
 
-**Recommendation:** if the chosen domain's DNS is on Cloudflare (as `gifsy.in` is), use **A** — it
-matches how the rest of the platform is fronted and avoids depending on domain-mapping regional
-availability; otherwise use **B** (after verifying region support). **Until a domain is chosen, use
-the raw `*.run.app` frontend URLs — the app works fully on them.** The Worker is an *optional template*,
-not a requirement; deploying it is a Wave-D step gated on the domain decision.
+## 7. Open owner decisions
 
-Things to verify on **staging** whichever option is chosen (they are the failure modes of any
-reverse proxy in front of this app's cookie + redirect logic):
-1. Login on the public host sets the cookie on the public host and the post-login redirect stays on
-   the public host (not `*.run.app`). `proxy.ts` builds redirects from `request.url`; behind option A
-   the worker forwards `X-Forwarded-Host`/`X-Forwarded-Proto` and also rewrites any `Location` that
-   points at the upstream back to the public host as a safety net.
-2. `GET /version` on the public host returns the expected SHA.
-3. Photo upload (recce/install) succeeds end-to-end. Note Cloud Run enforces a request-size ceiling
-   (32 MiB for HTTP/1) and Cloudflare has its own plan-dependent limit; phone photos are well under both.
-4. If the API is made non-public (IAM-only ingress), the frontend service identity needs
-   `roles/run.invoker` on it — otherwise the `/api/*` rewrite fails with 403. (Terraform's call;
-   flagged here because it is an edge-visible symptom.)
+1. Prod DB tier (bump `opshub-db` sizing at true scale) and DR posture (backups vs PITR vs standby).
+2. Repo privacy + GitHub Actions spending limit — a billing block stops every deploy (it has before).
+   ⚠️ The repo was made public to unblock Actions billing; **re-privatise and set an Actions spending
+   limit** once deploying settles.
+3. Prod min-instances (0 vs 1 for a warm prod).
 
-## 7. Open decisions that affect this document
+## Status log (serving SHAs — keep current on every deploy/cutover)
 
-From `DEPLOYMENT-PLAN.md` §5 — fill in as the owner decides, then update the table in §1:
-1. ✅ RESOLVED 2026-10-03 — POSM prod + staging DB on the shared `opshub-db` instance (project `opshub-506704`, cross-project), upgraded to `db-g1-small` at go-live. (See DEPLOYMENT-PLAN §5.1.)
-2. Dedicated GCP project vs shared Gifsy project (`$PROJECT_ID`).
-3. **Domain/branding + edge option (§6).**
-4. Prod min-instances (0 vs 1) and DR posture (backups only vs PITR vs standby).
-5. Repo privacy + GitHub Actions billing/spending limit (a billing block stops every deploy).
-
-## Status log
-- 2026-10-01: scaffold written (workstream E). No cloud resources exist; all URLs/domains above are placeholders.
+- **2026-10-31** — prod serving `caec0d8` (`kwalityvisibility.gifsy.in/version` confirms); staging serving
+  `1bb8863` on all three services (`posm-api-staging` `00056-w7n`, `posm-frontend-staging` `00056-92p`,
+  `posm-frontend-e2e` `00043-8vt`), api `/health` ok. `main` = `caec0d8` (= prod).
+- 2026-10-04: staging + production first deployed, seeded, login-verified (see GO-LIVE-OWNER-CHECKLIST).
+- 2026-10-01: topology scaffolded (workstream E).

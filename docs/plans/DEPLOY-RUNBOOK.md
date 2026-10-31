@@ -1,137 +1,112 @@
 # gifsy-posm — Deploy & Operations Runbook
 
-**Status: SCAFFOLD (2026-10-01). Nothing is provisioned; every id below is a placeholder.** Follow this
-during provisioning and operations. Topology and names: `ENVIRONMENTS.md` (authoritative);
-env-var inventory: `DEPLOY-ENV-VARS.md`; infra-as-code: `terraform/README.md`; pipeline:
-`.github/workflows/`.
+> **Authoritative and current (2026-10-31).** The stack is **live** (prod at
+> `https://kwalityvisibility.gifsy.in`). This is the operations playbook: bootstrap, routine deploy,
+> verify, rollback, hotfix, migration recovery, secret rotation, DB restore, incident. Names/topology
+> live in [ENVIRONMENTS.md](ENVIRONMENTS.md); every env var + secret in
+> [DEPLOY-ENV-VARS.md](DEPLOY-ENV-VARS.md); IaC in [../../terraform/README.md](../../terraform/README.md);
+> the pipeline in `.github/workflows/`. Login is **email + password** — there is no OTP anywhere.
 
-> ⚠️ **AUTH SUPERSEDED (2026-10-01):** login is now **email + password** (admin-managed), NOT phone+OTP.
-> Any step below mentioning `FIXED_OTP` / `ALLOW_FIXED_OTP` / "OTP `123456`" / a "real MSG91 OTP login"
-> is obsolete — there is no login OTP in any environment and no `FIXED_OTP` to check for. MSG91 secrets
-> are needed only for **email reports**. "Log in per role" means with a seeded email + password. See
-> `ENVIRONMENTS.md §5` and `AUTH-EMAIL-PASSWORD-PLAN.md`. (The OTP lines will be scrubbed when this
-> runbook is exercised at provisioning time.)
-
-**Conventions.** Run commands in a shell where these are set (Git Bash / Cloud Shell):
+**Conventions.** Run commands in a shell with these set (Git Bash / Cloud Shell):
 ```bash
-export PROJECT_ID=<gcp-project-id>        # OWNER DECISION (dedicated vs shared Gifsy project)
+export PROJECT_ID=gifsy-posm
 export REGION=asia-south1
-export SQL_INSTANCE=opshub-db             # DECIDED: shared instance (exists; upgrade to g1-small at go-live)
+export SQL_INSTANCE=opshub-db             # SHARED instance (see §8)
 export SQL_INSTANCE_PROJECT=opshub-506704 # the OpsHub project that owns it (cross-project)
 export ENV=staging                        # or prod — set deliberately before every env-specific command
 ```
-**Approval rule:** every prod-affecting step (prod dispatch, prod migration, prod secret change, prod DB
-restore, prod `terraform apply`) needs the owner's explicit go. One approval does not extend to the
-next action. Windows note: secrets pasted from Windows shells can pick up a trailing `\r`/newline —
-always use `printf %s` and byte-verify (see §6).
+**Approval rule.** Every prod-affecting action (prod dispatch, prod migration, prod secret change, prod
+DB restore, prod `terraform apply`) needs the owner's **explicit** go. One approval does not extend to
+the next. **Windows note:** secrets pasted from a Windows shell can pick up a trailing `\r` — always use
+`printf %s` and byte-verify (§6).
 
 ---
 
-## 1. First-time bootstrap (owner tasks, in order)
+## 1. First-time bootstrap (already done once per env — reference for a new env)
 
-Each step lists what unblocks the next. Do not skip ahead — later steps assume earlier ones.
+Staging and prod are provisioned and live; this is the recorded order for standing up a fresh
+environment. Terraform details are in [../../terraform/README.md](../../terraform/README.md).
 
-1. **Decide the open items** (`DEPLOYMENT-PLAN.md` §5): prod DB placement, GCP project, domain/edge option,
-   prod min-instances + DR posture, GitHub Actions billing/spending limit.
-2. **GitHub.** Create the (private) repo; add the remote, push `develop` and `main`. Set an Actions
-   **spending limit / confirm billing** first — a billing block silently stops every deploy.
-   Protect `main` (PR required; no force-push; the owner is the only merger).
-3. **GCP project + billing**, then enable APIs:
-   ```bash
-   gcloud config set project $PROJECT_ID
-   gcloud services enable run.googleapis.com sqladmin.googleapis.com secretmanager.googleapis.com \
-     artifactregistry.googleapis.com iam.googleapis.com iamcredentials.googleapis.com \
-     cloudresourcemanager.googleapis.com storage.googleapis.com compute.googleapis.com \
-     vpcaccess.googleapis.com servicenetworking.googleapis.com logging.googleapis.com monitoring.googleapis.com
-   ```
-   (Trim/extend to whatever `terraform/README.md` lists as required.)
-4. **Terraform state bucket + `terraform init`** per `terraform/README.md`.
-5. **Cloud SQL instance** — `$SQL_INSTANCE` (`opshub-db`) **already exists** in `$SQL_INSTANCE_PROJECT`
-   (`opshub-506704`); do NOT create it. At go-live **upgrade it** `db-f1-micro`→`db-g1-small` (restart;
-   shared blast radius with OpsHub — maintenance window). Ensure backups + PITR are on **before** any
-   prod data lands (add `--project=$SQL_INSTANCE_PROJECT`):
-   ```bash
-   gcloud sql instances patch $SQL_INSTANCE --project=$SQL_INSTANCE_PROJECT --tier=db-g1-small --backup-start-time=21:00 --enable-point-in-time-recovery
-   ```
-   Grant the POSM api SA `roles/cloudsql.client` on `$SQL_INSTANCE_PROJECT` (Terraform does this when
-   the principal has projectIamAdmin there; otherwise grant by hand).
-6. **`terraform plan`, then `apply` for staging** (owner runs, or explicitly authorises a run), using
-   `terraform/environments/staging.tfvars.example` copied to `staging.tfvars` and filled in. This creates
-   Artifact Registry `posm`, DB `posm_staging` + the ELEVATED migrate user `posm_migrate_staging`,
-   bucket `posm-staging-files`, Secret Manager entries (incl. the generated `database-url` /
-   `migrate-database-url` / `db-password` / `jwt-secret`), SAs `posm-api-staging` + `posm-migrate-staging`
-   + deployer `posm-deployer`, WIF `github-pool`/`github`, the Cloud Run services and Job. Exact flags:
-   `terraform/README.md`. ⚠️ Cloud Run services need an image to exist; follow whatever bootstrap-image
-   approach `terraform/README.md` documents (placeholder image + ignore-changes, or apply after first push).
-6b. **Provision the CONFINED runtime role (ONE-TIME, per env, BEFORE the first migrate).** The app's
-   `posm_app_<env>` role is created by SQL, not Terraform (see README "Two-user confinement"). Run as
-   the elevated migrate user — e.g. from Cloud Shell with the Cloud SQL Auth Proxy, or Cloud SQL Studio:
+1. **State bucket + GitHub.** The GCS state bucket `gifsy-posm-tfstate` exists (by hand, versioned);
+   `terraform init` with `prefix = posm/<env>`. The repo (`NikunjSadani/gifsy-posm`) has an Actions
+   spending limit set and `main` protected (PR required; owner is the only merger).
+2. **GCP project + APIs.** Project `gifsy-posm`; Terraform enables the required APIs when
+   `manage_shared_resources = true` (staging). The shared Cloud SQL instance `opshub-db` in
+   `opshub-506704` **already exists** — do NOT create it; at true scale, upgrade its tier in a
+   maintenance window (shared blast radius with OpsHub) and confirm backups + PITR before prod data.
+3. **`terraform apply` staging first** (`manage_shared_resources = true`): Artifact Registry `posm`,
+   DB `posm_staging` + the elevated `posm_migrate_staging` user, bucket `posm-staging-files`, the 8
+   secrets, the three runtime SAs, the deployer SA + WIF (locked to the repo), the Cloud Run services
+   (incl. `posm-frontend-e2e`) and the migrate Job. Exact flags + bootstrap-image approach:
+   terraform README.
+4. **Provision the confined runtime role (ONE-TIME, per env, BEFORE the first migrate).** `posm_app_<env>`
+   is created by SQL, not Terraform. Run `terraform/sql/roles.sql` once as the elevated migrate user
+   (Cloud SQL Auth Proxy or Cloud SQL Studio):
    ```bash
    APP_PW="$(gcloud secrets versions access latest --secret=posm-${ENV}-db-password --project $PROJECT_ID)"
    psql "$(gcloud secrets versions access latest --secret=posm-${ENV}-migrate-database-url --project $PROJECT_ID)" \
      -v ON_ERROR_STOP=1 -v app_user="posm_app_${ENV}" -v app_pw="$APP_PW" -v db="posm_${ENV}" \
      -f terraform/sql/roles.sql
    ```
-   Idempotent + re-runnable (also re-asserts grants after a password rotation). The migrate job (step 9)
-   then creates the tables as the elevated user; default privileges auto-grant them to `posm_app_<env>`.
-7. **Populate the OWNER-supplied secret VALUES** (Terraform already generated `database-url`,
-   `migrate-database-url`, `db-password`, `jwt-secret`): see §6 for the command pattern. Only the MSG91
-   values are owner-supplied — reuse the shared Gifsy SMTP credential (same as loyalty/opshub). Auth is
-   **email + password** (OTP was removed), so there is no OTP secret.
-8. **GitHub ↔ GCP wiring.** Add the repo variables/secrets the workflows read (WIF provider resource
-   name, deployer SA email, project id, region — the exact names are in the header of
-   `.github/workflows/deploy-staging.yml`). No long-lived JSON keys.
-9. **First staging deploy:** push to `develop` (or re-run `deploy-staging.yml`). Expect: gates → images →
-   `posm-migrate-staging` Job → both services. Then verify (§3).
-10. **Staging verification** (Wave C): real login per role (**email + password**), role/tenant isolation,
-    media upload → view, report, HO flow, bulk upload, an honest unhappy path. Evidence, not a claim.
-11. **Edge / domain** (only if a domain is chosen — `ENVIRONMENTS.md` §6): Cloudflare worker
-    (`cloudflare/`) *or* Cloud Run domain mapping; verify the §6 staging checks (login redirect stays on
-    the public host, `/version`, upload).
-12. **Prod resources:** fill `prod.tfvars`, `terraform plan`, **owner-approved `apply`** for prod. Create
-    `posm-prod-*` secret values, **including real MSG91** (`msg91-auth-key`, `msg91-otp-template-id`,
-    SMTP user/pass). Confirm prod has **no** `FIXED_OTP`/`ALLOW_FIXED_OTP` (§3 check).
-13. **First prod cutover:** PR `develop → main` (owner merges) → run `deploy-prod.yml` (§2) → verify
-    (§3) → real-MSG91 OTP login by an actual phone → create the first real admin deliberately.
-14. **Hardening (Wave E):** uptime check on `/health/ready`, error-rate + latency alerts, backups/PITR
-    confirmed, a **rollback drill on staging** (§4), then sign-off.
+   Idempotent and re-runnable (also re-asserts grants after a password rotation). Its
+   `ALTER DEFAULT PRIVILEGES` then auto-grants CRUD on the tables the first migrate creates.
+5. **Populate owner-supplied secret values** — only the four `msg91-*` (§6 pattern); the rest are
+   Terraform-generated. Prod reuses the shared Gifsy MSG91 SMTP credential.
+6. **Wire GitHub ↔ GCP:** repo secrets `WIF_PROVIDER`, `DEPLOYER_SA` and repo var `GCP_PROJECT_ID`
+   (names in the `.github/workflows/deploy-*.yml` headers). No long-lived JSON keys.
+7. **First staging deploy:** push to `develop`. Gates → 3 images → migrate Job → services → `--to-latest`.
+   Then verify (§3).
+8. **Staging verification:** real login per role (email + password), role/tenant isolation, media
+   upload → view, report, HO flow, bulk upload, an honest unhappy path. Evidence, not a claim.
+9. **Prod:** new state (`prefix = posm/prod`, `manage_shared_resources = false`, `prod.tfvars` incl. the
+   `media_bucket_name` override), owner-approved `apply`, repeat step 4, add real `msg91-*` values,
+   first prod cutover (§2), create the first real admin deliberately (not seeded).
+10. **Hardening:** uptime check on `/health/ready`, error-rate + latency alerts, backups/PITR confirmed,
+    a rollback drill on staging (§4), then sign-off.
 
 ---
 
 ## 2. Routine deploy
 
-### Staging (automatic)
-1. Run the gates locally first (a red suite silently skips the deploy):
+### Staging (automatic on push to `develop`)
+1. Run the gates locally first (a red suite silently skips the deploy — deploy jobs are `needs: test`):
    ```bash
    (cd api && npx prisma generate && npx tsc --noEmit && npx jest --no-coverage && npx nest build)
    (cd platform && npx tsc --noEmit && npx vitest run)
    ```
    Run each gate directly, not piped through `tail`/`head` (the pipe's exit code hides a failure).
-2. Merge/push to `develop`. `deploy-staging.yml` runs automatically.
+2. Merge/push to `develop`. `deploy-staging.yml` runs automatically (builds the api, frontend and
+   `posm-frontend-e2e` images, runs `posm-migrate-staging --wait`, rolls the services, routes
+   `--to-latest`). `e2e-staging.yml` then runs Playwright against `posm-frontend-e2e`.
 3. Verify (§3). "Pushed" ≠ "deployed".
 
 ### Production (manual, owner-gated)
-1. Confirm staging is healthy on the SHA you intend to ship (§3, staging).
-2. **Back up first if the release contains a migration** (cheap; do it for every prod release):
+1. Confirm staging is healthy on the SHA you intend to ship (§3).
+2. **Back up first if the release carries a migration** (cheap; do it for every prod release):
    ```bash
-   gcloud sql backups create --instance $SQL_INSTANCE --description "pre-deploy <SHA>"
+   gcloud sql backups create --instance $SQL_INSTANCE --project $SQL_INSTANCE_PROJECT --description "pre-deploy <SHA>"
    ```
-3. Owner-approved PR `develop → main`; merge (never auto-merged).
-4. Run the prod workflow: GitHub → Actions → **deploy-prod.yml** → *Run workflow* (branch `main`), or
+3. Owner-approved PR `develop → main`; owner merges (never auto-merged).
+4. Run the prod workflow — GitHub → Actions → **Deploy - Production (main)** → *Run workflow* (branch
+   `main`; it refuses any other ref), or:
    ```bash
    gh workflow run deploy-prod.yml --ref main
    gh run watch
    ```
-5. Verify (§3, prod). Record the serving SHA in the status log of `ENVIRONMENTS.md`.
+   It builds fresh prod images, runs `posm-migrate-prod --wait`, rolls `posm-api-prod` +
+   `posm-frontend-prod`, routes `--to-latest`, and asserts the serving SHA.
+5. Verify (§3), then **record the serving SHA in the [ENVIRONMENTS.md](ENVIRONMENTS.md) status log**.
 
 ---
 
 ## 3. Verify a deploy
 
+Never trust a branch HEAD or a green workflow — ask Cloud Run.
+
 ```bash
 export ENV=<staging|prod>
 
-# 1. Serving image + revision (the tag is the git SHA) — must equal the SHA you shipped
+# 1. Serving image + revision (tag = git SHA) — must equal the SHA you shipped
 for S in posm-api-$ENV posm-frontend-$ENV; do
   echo "== $S"
   gcloud run services describe $S --region $REGION --project $PROJECT_ID \
@@ -140,7 +115,7 @@ for S in posm-api-$ENV posm-frontend-$ENV; do
 done
 #    traffic must be 100% on the expected revision (a rollback leaves it pinned elsewhere — §4)
 
-# 2. Migration job's last execution succeeded
+# 2. Migrate job's last execution succeeded
 gcloud run jobs executions list --job posm-migrate-$ENV --region $REGION --project $PROJECT_ID --limit 3
 
 # 3. Health (api) + build id (frontend)
@@ -148,22 +123,19 @@ API_URL=$(gcloud run services describe posm-api-$ENV --region $REGION --project 
 FE_URL=$(gcloud run services describe posm-frontend-$ENV --region $REGION --project $PROJECT_ID --format='value(status.url)')
 curl -fsS $API_URL/health ; echo
 curl -fsS $API_URL/health/ready ; echo          # checks the DB
-curl -fsS $FE_URL/version ; echo                # should equal the git SHA
-#    API not publicly invokable? use:  gcloud run services proxy posm-api-$ENV --region $REGION --port 8081
-#    then curl http://localhost:8081/health
+curl -fsS $FE_URL/version ; echo                # equals the git SHA (prod: https://kwalityvisibility.gifsy.in/version)
 
 # 4. Config sanity
 gcloud run services describe posm-api-$ENV --region $REGION --project $PROJECT_ID \
   --format='yaml(spec.template.spec.containers[0].env)' | grep -E 'STORAGE_DRIVER|GCS_BUCKET|NODE_ENV'
-#    expect STORAGE_DRIVER=gcs, NODE_ENV=production, GCS_BUCKET=posm-<env>-files.
-#    There is NO login-OTP env in any environment (auth is email + password) — FIXED_OTP must be
-#    absent everywhere; if it ever appears, it is dead config, strip it.
+#    expect STORAGE_DRIVER=gcs, NODE_ENV=production,
+#    GCS_BUCKET=posm-staging-files (staging) / gifsy-posm-prod-files (prod).
 
 # 5. Recent errors
 gcloud run services logs read posm-api-$ENV --region $REGION --project $PROJECT_ID --limit 50
 ```
-Then a **boot smoke through the real UI**: log in (staging OTP `123456`; prod real OTP), load an admin
-page, view a photo (media via `/api/media/view`), and for a release with new behaviour exercise it.
+Then a **boot smoke through the real UI**: log in with a seeded **email + password** per role, load an
+admin page, view a photo (media via `/api/media/view`), and exercise any new behaviour in the release.
 
 ---
 
@@ -185,148 +157,156 @@ gcloud run revisions list --service posm-frontend-$ENV --region $REGION --projec
 gcloud run services update-traffic posm-api-$ENV      --region $REGION --project $PROJECT_ID --to-revisions=<PRIOR_API_REVISION>=100
 gcloud run services update-traffic posm-frontend-$ENV --region $REGION --project $PROJECT_ID --to-revisions=<PRIOR_FE_REVISION>=100
 
-# 3. Verify (§3) — traffic block shows the prior revision; /version shows the prior SHA
+# 3. Verify (§3) — the traffic block shows the prior revision; /version shows the prior SHA
 ```
 
 Caveats — read before using:
-- **Roll back api + frontend together** if the release changed the API contract; the frontend image has
-  `NEXT_PUBLIC_API_URL`/`BUILD_ID` baked in per SHA.
-- **The database is NOT rolled back** (migrations are forward-only, §5). The previous revision must run
-  against the *already-migrated* schema. Releases should therefore be expand/contract: add columns/tables
-  in release N, drop/rename only in a later release once N-1 is retired. If a migration was destructive or
-  breaking, a code rollback alone will not fix it — go to §5/§7.
-- **Pinned traffic stays pinned.** After `--to-revisions`, a later deploy creates a new revision but may
-  NOT receive traffic. To return to "latest revision serves": 
-  `gcloud run services update-traffic posm-api-$ENV --region $REGION --project $PROJECT_ID --to-latest`
-  (same for the frontend). ⚠️ Integrator: confirm the deploy workflows pass `--to-latest` / handle a
-  pinned service, otherwise a post-rollback deploy will "succeed" without serving.
+- **Roll back api + frontend together** if the release changed the API contract; the frontend image
+  bakes `NEXT_PUBLIC_API_URL` + `BUILD_ID` per SHA.
+- **The database is NOT rolled back** (migrations are forward-only, §5). The previous revision runs
+  against the *already-migrated* schema, so releases should be expand/contract: add columns/tables in
+  release N, drop/rename only in a later release once N-1 is retired. A destructive migration can't be
+  fixed by a code rollback alone — go to §5 / §5a.
+- **Pinned traffic stays pinned.** After `--to-revisions`, a later deploy creates a new revision that
+  may NOT receive traffic. The deploy workflows already run `update-traffic --to-latest` after each
+  deploy to self-heal this; to return to "latest serves" by hand:
+  ```bash
+  gcloud run services update-traffic posm-api-$ENV --region $REGION --project $PROJECT_ID --to-latest
+  ```
+  (same for the frontend).
 - To re-ship the rollback target as a proper release, redeploy that SHA through the pipeline later.
 
-## 4a. Hotfix flow (prod broken, fix is small)
-
+### 4a. Hotfix flow (prod broken, fix is small)
 1. Branch from **`main`** (what prod serves): `git switch main && git pull && git switch -c hotfix/<name>`.
-2. Fix + a regression test; run the full gates (§2.1).
+2. Fix + a regression test; run the full gates (§2).
 3. PR `hotfix/<name> → main` (the `test.yml` gate runs on the PR); owner merges.
 4. Back up the DB if a migration is involved (§2 prod step 2), then dispatch `deploy-prod.yml` on `main`.
 5. Verify (§3).
-6. **Back-merge** `main` into `develop` (or cherry-pick the fix) the same day, so staging/next release
-   keeps the fix and the branches don't diverge. A hotfix that skips staging is a deliberate, owner-approved
-   exception — follow up by confirming it on staging after the back-merge deploys.
+6. **Back-merge** `main` into `develop` (or cherry-pick) the same day so staging keeps the fix and the
+   branches don't diverge. A hotfix that skips staging is a deliberate, owner-approved exception —
+   confirm it on staging after the back-merge deploys.
 If the problem is just a bad release, prefer **rollback (§4)** and fix forward on `develop` normally.
 
 ---
 
 ## 5. Database migrations — forward-only; recovery
 
-`prisma migrate deploy` only ever applies pending migrations forward. There is no automatic down-migration.
+`prisma migrate deploy` only ever applies pending migrations forward; there is no automatic
+down-migration. The migrate Job runs the API image against Cloud SQL through the connector socket
+(`/cloudsql/opshub-506704:asia-south1:opshub-db`), **before** the services roll — a non-zero exit aborts
+the rollout and the old revision keeps serving.
 
-**Before any prod migration:** on-demand backup (`gcloud sql backups create …`, §2), and confirm the
-migration is backward-compatible with the currently serving API (expand/contract).
+**Before any prod migration:** on-demand backup (§2) and confirm the migration is backward-compatible
+with the currently serving API (expand/contract).
 
-**If the migrate Job fails** the rollout stops before any service changes (the old revision keeps serving).
+**If the migrate Job fails:**
 ```bash
 gcloud run jobs executions list --job posm-migrate-$ENV --region $REGION --project $PROJECT_ID --limit 5
 gcloud logging read 'resource.type="cloud_run_job" AND resource.labels.job_name="posm-migrate-'$ENV'"' \
   --project $PROJECT_ID --limit 50 --format='value(textPayload)' --freshness=1d
 ```
-- *Failed before changing anything* (e.g. connection/permission/syntax error): fix the cause (secret,
-  grant, or a corrected migration on `develop`) and re-run the Job (`ENVIRONMENTS.md` §3) or re-dispatch.
-- *Failed midway* (Prisma records the migration as failed in `_prisma_migrations`; later runs refuse with
-  "failed migration"): inspect the DB state, repair by hand to a consistent state, then tell Prisma:
-  `npx prisma migrate resolve --rolled-back <migration_name>` (undone it by hand) or
-  `--applied <migration_name>` (completed it by hand), then re-run `migrate deploy`. These commands need
-  DB access: run them from a one-off in-VPC execution of the migrate Job with overridden args (depends on
-  the entrypoint in `scripts/migrate-entrypoint.sh` — confirm it passes args through), or via Cloud SQL
-  Auth Proxy from an owner workstation with temporary access. **Show the exact commands/SQL to the owner
-  and wait for a go before touching prod.**
-- *A migration shipped and is wrong:* fix **forward** — write a NEW migration that corrects/reverts it,
-  gate it, deploy. Never edit or delete an already-applied migration file.
-- *Data corrupted/lost:* restore (§5a).
+- **Failed before changing anything** (connection / permission / syntax): fix the cause (secret, grant,
+  or a corrected migration on `develop`) and re-run the Job, or re-dispatch the deploy:
+  ```bash
+  gcloud run jobs execute posm-migrate-$ENV --region $REGION --project $PROJECT_ID --wait
+  ```
+- **Failed midway** (Prisma records the migration as failed in `_prisma_migrations`; later runs refuse):
+  inspect the DB, repair by hand to a consistent state, then tell Prisma
+  `npx prisma migrate resolve --rolled-back <name>` (you undid it) or `--applied <name>` (you completed
+  it), then re-run `migrate deploy`. These need DB access — run them via the Cloud SQL Auth Proxy from
+  an owner workstation with temporary access, or a one-off migrate-Job execution with overridden args.
+  **Show the exact commands/SQL to the owner and wait for a go before touching prod.**
+- **A migration shipped and is wrong:** fix **forward** — write a NEW migration that corrects/reverts
+  it, gate it, deploy. Never edit or delete an already-applied migration file.
+- **Data corrupted/lost:** restore (§5a).
 
 ### 5a. DB restore from backup
 
-⚠️ **`$SQL_INSTANCE` IS shared** — `opshub-db` holds POSM staging + prod **and OpsHub's own
-databases**. A `gcloud sql backups restore` onto the live instance **overwrites the ENTIRE instance —
-every database on it, including OpsHub prod** (backups/PITR are instance-level; there is no per-database
-restore). Do NOT do that for a POSM-only problem. Default procedure restores into a **new
-scratch instance**, then moves just the `posm_<env>` database.
+⚠️ **`opshub-db` is SHARED** — it holds POSM staging + prod **and OpsHub's own databases**. Backups and
+PITR are **instance-level**: a `gcloud sql backups restore` onto the live instance **overwrites the
+ENTIRE instance — every database on it, including OpsHub prod**. There is no per-database restore. Do
+NOT restore in place for a POSM-only problem. The default procedure restores into a **new scratch
+instance**, then moves just the `posm_<env>` database. All of this is in `opshub-506704`.
 
 ```bash
 # 0. Identify the recovery point
-gcloud sql backups list --instance $SQL_INSTANCE --project $PROJECT_ID
-#    Point-in-time (if PITR enabled): pick a timestamp just BEFORE the bad event (UTC, RFC3339)
+gcloud sql backups list --instance $SQL_INSTANCE --project $SQL_INSTANCE_PROJECT
+#    PITR (if enabled): pick a timestamp just BEFORE the bad event (UTC, RFC3339)
 
-# 1. Clone the instance at that point into a scratch instance (does not touch the live one)
+# 1. Clone the instance at that point into a scratch instance (does NOT touch the live one)
 gcloud sql instances clone $SQL_INSTANCE posm-restore-$(date +%Y%m%d) \
-  --point-in-time '2026-xx-xxTxx:xx:xx.000Z' --project $PROJECT_ID
-#    (from a named backup instead: gcloud sql backups restore <BACKUP_ID> --restore-instance=<NEW_INSTANCE> --backup-instance=$SQL_INSTANCE
-#     — only onto a NEW/scratch instance)
+  --point-in-time '2026-xx-xxTxx:xx:xx.000Z' --project $SQL_INSTANCE_PROJECT
 
 # 2. Export just the POSM database from the scratch instance
 gcloud sql export sql posm-restore-<date> gs://<SCRATCH_BUCKET>/posm_${ENV}_restore.sql.gz \
-  --database=posm_$ENV --project $PROJECT_ID
-#    (the instance's service account needs write access to that bucket)
+  --database=posm_$ENV --project $SQL_INSTANCE_PROJECT
+#    (the scratch instance's service account needs write access to that bucket)
 
 # 3. Import into a NEW database on the live instance and VALIDATE it first
-gcloud sql databases create posm_${ENV}_r1 --instance $SQL_INSTANCE --project $PROJECT_ID
+gcloud sql databases create posm_${ENV}_r1 --instance $SQL_INSTANCE --project $SQL_INSTANCE_PROJECT
 gcloud sql import sql $SQL_INSTANCE gs://<SCRATCH_BUCKET>/posm_${ENV}_restore.sql.gz \
-  --database=posm_${ENV}_r1 --project $PROJECT_ID
-#    inspect row counts / latest records / `_prisma_migrations` (via Auth Proxy or a one-off job)
+  --database=posm_${ENV}_r1 --project $SQL_INSTANCE_PROJECT
+#    inspect row counts / latest records / _prisma_migrations (via the Auth Proxy or a one-off job)
 
-# 4. Cut over (owner-approved maintenance window) — see options
+# 4. Cut over (owner-approved maintenance window)
 ```
 Cut-over options (choose with the owner):
-- **Rename swap (keeps the name `posm_prod`):** scale/pause traffic (set the services to deny ingress or
-  route to a maintenance revision), terminate connections, `ALTER DATABASE posm_prod RENAME TO posm_prod_old_<date>;
+- **Rename swap (keeps the name `posm_prod`):** stop traffic (deny ingress or route to a maintenance
+  revision), terminate connections, `ALTER DATABASE posm_prod RENAME TO posm_prod_old_<date>;
   ALTER DATABASE posm_prod_r1 RENAME TO posm_prod;`, resume, verify (§3). Keep `posm_prod_old_<date>`
-  until you are satisfied, then drop it (owner's call — that is a permanent delete).
-- **Repoint:** add a new `posm-prod-database-url` version pointing at `posm_prod_r1`, redeploy api (+ the
-  migrate Job picks it up on next run). ⚠️ The fixed-OTP guard's layer-1 refusal matches `/posm_prod\b`,
-  which does **not** match `posm_prod_r1` (`_` is a word character). Layer-3 still denies the bypass on
-  prod (`NODE_ENV=production`, no `ALLOW_FIXED_OTP`), so this is safe **only while prod never sets
-  `ALLOW_FIXED_OTP`** — prefer the rename swap to keep the canonical name.
+  until satisfied, then drop it (owner's call — a permanent delete).
+- **Repoint:** add a new `posm-prod-database-url` secret version pointing at `posm_prod_r1`, redeploy
+  api (the migrate Job picks it up on its next run). Prefer the rename swap to keep the canonical name
+  and avoid a `roles.sql` re-run against a new DB name.
 - After either option: delete the scratch instance and bucket object when finished (cost + PII hygiene).
-- Media (GCS) is not covered by the SQL restore. Enable bucket object versioning (Terraform) if media
-  recovery matters, and restore objects separately.
-- A whole-instance restore is a last resort (instance-wide corruption) and needs every tenant owner's
-  agreement because it rewinds all databases on the instance.
+- **Media (GCS) is not covered by the SQL restore.** Prod bucket versioning is on (Terraform); restore
+  media objects separately.
+- A whole-instance restore is a last resort (instance-wide corruption) and needs **every** instance
+  owner's agreement (POSM + OpsHub) because it rewinds all databases on `opshub-db`.
 
 ---
 
 ## 6. Secret rotation
 
-Secrets live in Secret Manager as `posm-<env>-<name>` (`ENVIRONMENTS.md` §1). Cloud Run resolves a
-secret version when an instance **starts**, so after adding a version you must create a new revision
-(redeploy). Terraform creates the secret *objects*; values are managed only here (never in git/tfvars).
+Secrets live in Secret Manager as `posm-<env>-<name>` (full inventory:
+[DEPLOY-ENV-VARS.md](DEPLOY-ENV-VARS.md)). Cloud Run resolves a secret version when an instance
+**starts**, so after adding a version you must create a new revision (redeploy). Terraform creates the
+secret objects + the generated values; later values are managed only here (never in git/tfvars).
 
 ```bash
 # Add a new version — printf %s (no trailing newline); generate random values without a newline too
 openssl rand -base64 48 | tr -d '\n' | gcloud secrets versions add posm-$ENV-jwt-secret --data-file=- --project $PROJECT_ID
 printf %s "$VALUE"                   | gcloud secrets versions add posm-$ENV-<name>      --data-file=- --project $PROJECT_ID
 
-# Byte-verify (a Windows shell can add a trailing \r — check the last bytes and the length)
+# Byte-verify (a Windows shell can add a trailing \r — check the last bytes + the length)
 gcloud secrets versions access latest --secret posm-$ENV-<name> --project $PROJECT_ID | xxd | tail -2
 
 # Roll it out: force a new revision on every service that reads the secret
 gcloud run services update posm-api-$ENV      --region $REGION --project $PROJECT_ID --update-env-vars ROTATED_AT=$(date +%s)
 gcloud run services update posm-frontend-$ENV --region $REGION --project $PROJECT_ID --update-env-vars ROTATED_AT=$(date +%s)
-#   (assumes the secret is bound at version "latest"; if bound to a pinned version, update the binding instead,
-#    or re-run the deploy pipeline. Terraform should `ignore_changes` the rotated env var.)
 
-# After verifying (§3), disable the old version (reversible), later destroy it
-gcloud secrets versions list posm-$ENV-<name> --project $PROJECT_ID
+# After verifying (§3), disable the old version (reversible), then later destroy it
+gcloud secrets versions list    posm-$ENV-<name> --project $PROJECT_ID
 gcloud secrets versions disable <OLD_VERSION> --secret posm-$ENV-<name> --project $PROJECT_ID
 ```
 Per-secret specifics:
-- **`jwt-secret`** — read by BOTH api and frontend; update **both back-to-back** or logins/`/api` calls
-  fail on the mismatch window. **Rotating invalidates every session** (users re-login via OTP). Do it off-peak.
-  Also the response to a suspected token/secret leak.
-- **`database-url` / `posm_app` password** — change the password first
-  (`gcloud sql users set-password posm_app --instance $SQL_INSTANCE --prompt-for-password --project $PROJECT_ID`),
-  immediately add the matching `database-url` version, then redeploy **api** (the migrate Job reads it at
-  next execution). Expect a brief error window between the two steps — do it in a quiet period.
-- **`msg91-*`** — add version, redeploy **api**; then test a real OTP login on prod (§3 boot smoke).
-- Rotate staging first when practising; prod rotation needs the owner's go.
+- **`jwt-secret`** — read by BOTH api and frontend; update **both back-to-back** or logins / `/api`
+  calls fail during the mismatch window. **Rotating invalidates every active session** (users must log
+  in again with email + password). Do it off-peak. Also the response to a suspected token/secret leak.
+- **Runtime DB role password (`posm_app_<env>`) + `database-url`** — the runtime role is a **SQL role,
+  NOT a Cloud SQL API user**, so do **NOT** use `gcloud sql users set-password`. Rotate by re-running
+  `terraform/sql/roles.sql` with a new password (it `ALTER ROLE … PASSWORD`s and re-asserts grants),
+  updating the `posm-<env>-db-password` and `posm-<env>-database-url` secret versions to match, then
+  redeploying **api** (the migrate Job reads `migrate-database-url`, a different credential, so it is
+  unaffected). The cleanest path: generate the new password, add it to `db-password` + `database-url`,
+  run `roles.sql` (reads `db-password` as `app_pw`), then redeploy. Expect a brief error window between
+  the role change and the api redeploy — do it in a quiet period.
+- **Elevated migrate user (`posm_migrate_<env>`) + `migrate-database-url`** — this IS a Cloud SQL API
+  user, so `gcloud sql users set-password posm_migrate_$ENV --instance $SQL_INSTANCE
+  --project $SQL_INSTANCE_PROJECT --prompt-for-password`, then add the matching `migrate-database-url`
+  version. Read only by the migrate Job (picked up on its next execution); the api is unaffected.
+- **`msg91-*`** — add the version, redeploy **api**, then send a test report (§3 boot smoke) to confirm.
+- Rotate **staging first** when practising; prod rotation needs the owner's go.
 
 ---
 
@@ -334,30 +314,32 @@ Per-secret specifics:
 
 **Declare + stabilise (first 10 minutes)**
 - [ ] State the symptom and start time; note who is on it. Don't change several things at once.
-- [ ] Was there a deploy/migration/secret change in the last hours? → §3 (serving SHA, traffic, last
+- [ ] Was there a deploy / migration / secret change in the last hours? → §3 (serving SHA, traffic, last
       migrate execution). If yes and the cause is plausible: **roll back (§4)** now, diagnose after.
-- [ ] Is it the platform? `gcloud run services describe …` (Ready?), Cloud SQL instance status
-      (`gcloud sql instances describe $SQL_INSTANCE --format='value(state)'`), GCP status page.
-- [ ] Health: `/health` (process up) vs `/health/ready` (DB reachable). Ready failing ⇒ DB/connection/
+- [ ] Is it the platform? `gcloud run services describe …` (Ready?), the Cloud SQL instance state
+      (`gcloud sql instances describe $SQL_INSTANCE --project $SQL_INSTANCE_PROJECT --format='value(state)'`),
+      the GCP status page.
+- [ ] Health: `/health` (process up) vs `/health/ready` (DB reachable). Ready failing ⇒ DB / connection /
       secret problem; liveness failing ⇒ crash loop → logs.
 - [ ] Logs: `gcloud run services logs read posm-api-$ENV --region $REGION --limit 100` (and frontend).
-      Look for: boot errors (missing/blank secret, `\r` in a secret), DB auth/connection errors, 5xx bursts.
-- [ ] Login failing on prod? Check MSG91 (balance/template/DLT, credentials) and that the OTP secrets
-      weren't just rotated wrongly. **Do not** enable `FIXED_OTP` on prod to "get people in".
-- [ ] Cold-start/latency only? min-instances=0 first request is slow; consider min=1 (owner decision).
+      Look for: boot errors (missing/blank secret, a `\r` in a secret), DB auth/connection errors,
+      5xx bursts.
+- [ ] Login failing? It is **email + password** — check for a `jwt-secret` mismatch between api and
+      frontend (a half-done rotation, §6), account lockout, or a DB/connection failure. Email delivery
+      issues (reports) are separate — check MSG91 (balance / credentials / verified sender).
+- [ ] Cold-start/latency only? min-instances = 0 makes the first request slow; consider min = 1 (owner
+      decision).
 
 **Security-specific**
-- [ ] If the fixed-OTP bypass is ever found active on prod (`FIXED_OTP`/`ALLOW_FIXED_OTP` in the env
-      listing, §3 check 4): remove the vars and redeploy immediately, **rotate `jwt-secret`** (kills all
-      sessions), and review API logs for logins during the exposure window.
-- [ ] Suspected secret leak ⇒ rotate that secret (§6) and disable the old version.
+- [ ] Suspected token/secret leak ⇒ rotate that secret (§6) and disable the old version; a `jwt-secret`
+      rotation also kills every active session. Review API logs for activity during the exposure window.
 
 **Data**
-- [ ] Bad migration / data loss ⇒ stop further writes if needed, §5 / §5a; show exact commands to the
-      owner before touching prod data.
+- [ ] Bad migration / data loss ⇒ stop further writes if needed, §5 / §5a; show the exact commands/SQL to
+      the owner before touching prod data. Remember `opshub-db` is shared (§5a).
 
 **Close out**
-- [ ] Confirm recovery with real-UI smoke (§3), not just a green health check.
-- [ ] Write the timeline + root cause + the *general* rule learned (not just the one fix); update
-      `ENVIRONMENTS.md` status log and this runbook if a step was wrong or missing.
+- [ ] Confirm recovery with a real-UI smoke (§3), not just a green health check.
+- [ ] Write the timeline + root cause + the *general* rule learned (not just the one fix); update the
+      [ENVIRONMENTS.md](ENVIRONMENTS.md) status log, and this runbook if a step was wrong or missing.
 - [ ] Add a regression test / alert so it is caught earlier next time.

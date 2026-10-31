@@ -1,5 +1,12 @@
 # gifsy-posm — Deploy scaffolding CONTRACT (Wave A)
 
+> **📜 HISTORICAL — the Wave-A naming contract used to coordinate the parallel infra build.** The stack
+> is now built and live, so "nothing here is applied to the cloud" below is no longer true, and this
+> contract's snapshot (e.g. a single runtime SA) is incomplete — the live system has three SAs per env,
+> an e2e service, and the full secret set. For current, verified names use
+> **[ENVIRONMENTS.md](ENVIRONMENTS.md)**, **[DEPLOY-ENV-VARS.md](DEPLOY-ENV-VARS.md)**, and
+> **[../../terraform/README.md](../../terraform/README.md)**.
+
 **Every Wave-A workstream MUST use these exact names so the pieces integrate.** Placeholders
 (`$PROJECT_ID`, instance name, domain) are Terraform variables / build args — never hardcode a real
 value. Nothing here is applied to the cloud; this is scaffolding for a later `apply`.

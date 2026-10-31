@@ -1,0 +1,410 @@
+# gifsy-posm — Architecture (authoritative reference)
+
+This is the single source of truth for how the system works. If code and this document disagree, the
+code wins and this document is wrong — fix it in the same pass (working agreement #7). Line references
+are hints, not guarantees; grep the named symbol if a line has moved.
+
+Scope and history live elsewhere: see [README.md](../README.md) for orientation, [docs/README.md](README.md)
+for the documentation index, and `docs/plans/*` for point-in-time build/cutover records.
+
+---
+
+## 1. System overview
+
+A multi-tenant platform for field execution of **POSM** (point-of-sale material; the UI calls each item
+an **"Element"** — the code and database still say `posm`/`PosmType`, deliberately, so do not "fix" that
+mismatch).
+
+- **API** (`api/`) — NestJS 11 + Prisma 7 over PostgreSQL. Owns the database and all business logic.
+  Global route prefix **`/v1`** (`api/src/main.ts`).
+- **Frontend** (`platform/`) — Next.js 16 (App Router) PWA. A thin, per-tenant-branded client; it holds
+  no business logic. The browser calls same-origin `/api/*`, which Next rewrites server-side to
+  `${NEXT_PUBLIC_API_URL}/v1/*` (`platform/next.config.ts`).
+- **Database** — PostgreSQL `posm_<env>` on the **shared** Cloud SQL instance `opshub-db`
+  (project `opshub-506704`, region `asia-south1`), reached cross-project via the Cloud SQL connector.
+- **Media** — recce/install photos stored in GCS (`STORAGE_DRIVER=gcs`; `local` disk for dev), streamed
+  back watermarked and auth-gated through `GET /v1/media/view`.
+- **Email** — MSG91 SMTP, for **transactional email only** (scheduled reports + reminders). It is **not**
+  used for login; OTP was removed on 2026-10-01.
+- **Tenancy** — one row in `Client` per tenant. The live tenant is **Kwality** (`clientId = kwality`),
+  served at `https://kwalityvisibility.gifsy.in`.
+
+---
+
+## 2. Roles & authentication
+
+### Roles (`UserRole`)
+| Role | Who | Can |
+|---|---|---|
+| `GIFSY_ADMIN` | platform operator | everything; **bypasses every `@Roles` check** (`guards/roles.guard.ts`); platform-wide reads when un-assumed |
+| `CLIENT_ADMIN` | tenant admin | full admin of their own tenant |
+| `ASM` | area sales manager | approve/reject recces **in their territory** (`site.asmUserId = user.sub`) |
+| `AUDITOR` | auditor | approve/reject installations (their tenant) |
+| `VENDOR_HO` | vendor head office | read-only, **confined to their vendor fleet** |
+| `VENDOR_FIELD` | field rep | capture recces + installations for their vendor fleet |
+
+### Auth model
+- **Login = email + password** (`POST /v1/auth/login`). Bcrypt verify (cost 10), minimum-8 passwords,
+  **account lockout** after repeated failures (`MAX_LOGIN_ATTEMPTS`, `lockedUntil`), **uniform 401** for
+  unknown-user / no-password / wrong-password (no account enumeration; a dummy-hash compare equalises
+  timing). Passwords are **admin-managed** — there is no self-service reset; a user with a null
+  `passwordHash` cannot sign in. See `api/src/auth/auth.service.ts`, `api/src/common/password.ts`.
+- **`clientId` scopes the login** — the frontend sends `NEXT_PUBLIC_CLIENT_ID`, which must equal the
+  seeded `Client.id`.
+- **Rolling 7-day session** — a short-lived access token (httpOnly `token` cookie, `JWT_EXPIRES_IN=60m`)
+  plus a 7-day sliding refresh token (httpOnly `refresh_token` cookie). `POST /v1/auth/refresh` does
+  **single-use rotation with reuse-detection**; `UserSession.refreshTokenHash` is unique. Cookies are
+  `Secure` under `NODE_ENV=production` (so staging/prod must be reached over https). The access token is
+  never readable by JavaScript; only a non-sensitive `user` object sits in `localStorage` for client
+  routing.
+- **Kill switch** — `POST /v1/auth/logout-all` stamps `User.sessionsInvalidBefore`; any token issued
+  earlier is rejected. Deactivating a user, changing their role/vendor, or resetting their password all
+  evict live sessions.
+- **Assume-tenant** — `POST /v1/auth/assume-tenant` lets a `GIFSY_ADMIN` operate inside one tenant's
+  context. The assumed scope is **not persisted on the session**, so it reverts on the next refresh
+  (~hourly).
+
+### Guard chain
+Wired as `APP_GUARD`s in `api/src/app.module.ts`, in order: **Throttler → JwtAuth → Roles → Tenant →
+Permission**. `@Public()` opts a route out of JWT. Notes:
+- `TenantGuard` 403s if the token carries no `clientId`.
+- **`@Roles(...)` is the authorization gate on every route** (the role floor on each controller; 56
+  usages). A finer-grained RBAC layer exists — `PermissionGuard` + `@RequirePermission(p)`, which is
+  **fail-closed by design** (it always enforces where a route carries `@RequirePermission`, and the old
+  `RBAC_ENFORCEMENT` master switch has been removed) — but **no controller route currently carries
+  `@RequirePermission`, so the permission guard is a no-op in practice** and `@Roles` does the real work.
+  The `RBAC_ENFORCEMENT` env var is set to `false` for parity but has no effect.
+- The default throttle is 60/min; it is **not** skipped in production (fail-closed), only in dev/test.
+
+---
+
+## 3. Tenancy & scoping contract (the invariant every service applies)
+
+Reads and writes are confined through helpers in `api/src/common/tenant-scope.ts`:
+
+- `tenantScope(user)` — `user.clientId`, or `undefined` (platform-wide) **only** for an un-assumed
+  `GIFSY_ADMIN`.
+- `platformWide(user)` — true **only** for an un-assumed `GIFSY_ADMIN`. Used to **refuse writes** that
+  need a tenant context (e.g. `POST /v1/sites`, user/site create & bulk ops) when there is none.
+- `vendorScope(user)` — the `vendorId` a `VENDOR_FIELD`/`VENDOR_HO` is pinned to; `null` for non-vendor
+  roles. **Fail-closed contract:** a vendor role with no `vendorId` must match *nothing*, never widen to
+  the whole tenant.
+- `ASM` is additionally pinned to their territory (`site.asmUserId = user.sub`).
+
+Every list/detail/export funnels through these (e.g. `sites.service.ts scopedWhere`, `analytics
+resolveScope`), and **export streams carry the same `where`** so a download can never exceed the
+on-screen scope.
+
+---
+
+## 4. Data model (`api/prisma/schema.prisma`)
+
+PostgreSQL, Prisma 7. The connection URL is **not** in the `datasource` block — it comes from
+`api/prisma.config.ts` + the pg adapter via `DATABASE_URL`. Domain tables are `@@map`-ed to snake_case;
+columns stay camelCase.
+
+### Chassis
+- **Client** — a tenant. `slug @unique`. `features` / `branding` / `settings` are `Json`; the per-tenant
+  capture/geo-fence config (`settings.posmCapture`) and email-report config (`settings.emailReports`)
+  live inside `settings`.
+- **User** — every human login. `email?`, `passwordHash?` (null ⇒ login disabled), `failedLoginAttempts`,
+  `lockedUntil?`, `phone?` (optional contact, **not** a login id), `role`, `vendorId?` (set for vendor
+  roles), `promoterCode?`, `isActive`, `sessionsInvalidBefore?`. **Uniques (all per-tenant, NULLs
+  distinct):** `@@unique([clientId, email])`, `@@unique([clientId, phone])`, `@@unique([clientId, promoterCode])`.
+- **UserSession** — rolling session. `refreshTokenHash @unique`, `rotatedFromId`, `expiresAt`,
+  `revokedAt`, `lastSeenAt`.
+- **AuditLog** — immutable append-only trail (`action`, `entityType`/`entityId`, `oldValues`/`newValues`/
+  `metadata`, ip/userAgent).
+- *(OTP removed 2026-10-01 — the former `OtpCode` model and `OtpPurpose`/`OtpChannel` enums are gone.)*
+
+### Masters
+- **Vendor** — `@@unique([clientId, code])`, `isActive`.
+- **Site** — the **Outlet master** (`code` = Outlet ID). Authoritative geo `lat`/`lng` (Decimal).
+  `rsCode`/`rsName`, and the Outlet-Execution-Report fields `region`/`state`/`cluster`/`beatName`/
+  `channel`/`address`/`pincode` (all nullable). **`gsbAllowed Boolean @default(false)`** — the per-outlet
+  GSB allow-list. `vendorId?` (servicing fleet), `asmUserId?` (approving ASM), `status` (ACTIVE/INACTIVE).
+  `@@unique([clientId, code])`.
+- **PosmType** — the Element-type master. `code`, `name`, `defaultDimensions?`, `imageKey?`, `isActive`,
+  and the **element-type config**: `isGsb Boolean @default(false)` (the GSB-gated element; replaced the
+  old hardcoded `code==='GSB'`), `measurement ElementMeasurement @default(DIMENSION)`, `maxAreaSqFt?`.
+  `@@unique([clientId, code])`.
+
+### Pipeline
+- **Recce** — one survey submission. `submittedById`, `status` (default SUBMITTED), **`recceMode` (APP |
+  MANUAL, default APP)**, `version`, `observedOutletName?` (as-observed; never written back to the
+  master). Capture geo (`captureLat/Lng/Accuracy`, `distanceMeters`, `geoFenceOk?` where null =
+  unverifiable). ASM fields (`approvedById?`, `reviewedAt?`, `rejectionReasonCode?`/`rejectionReason?`),
+  **recce-HO fields** (`hoReviewStatus` default NONE, `hoReviewedById?`, `hoReviewedAt?`,
+  `hoRejectionReasonCode?`/`hoRejectionReason?`), and `lastRemindedAt?`. **Uniqueness:** a raw **partial
+  unique index `recces_app_one_per_site WHERE recceMode = 'APP'`** — at most one live APP recce per
+  outlet; MANUAL recces are unlimited.
+- **ReccePosm** — a planned Element (max 2 per recce). `slotNo`, `posmTypeId`, `dimensions` (null for UNIT
+  elements), `photo`, `markup?` (on-image annotation), `qualityFlags?`. `@@unique([recceId, slotNo])`.
+- **Installation** — one per recce. **`recceId @unique`** (one install per recce). `submittedById`,
+  `status` (SUBMITTED | AUDIT_APPROVED | AUDIT_REJECTED), `version`, auditor fields, **install-HO fields**
+  (`hoReviewStatus`, `hoReviewedById?`, `hoReviewedAt?`, `hoRejectionReason?` — note install has **no**
+  rejection reason *code*, unlike recce), and **`isDirect Boolean @default(false)`** (dormant
+  "direct installation" flag).
+- **InstallPosm** — the installed-Element photo. **`reccePosmId @unique`** (1:1 to its recce Element).
+  `captureLat/Lng`, `geoFenceOk?`, `distanceFromRecce?`, `beforeAfterDiffOk?`, `qualityFlags?`.
+- **ImageHash** — tenant-wide content-hash dedupe. `ownerKind` (`RECCE` | `INSTALL` | `MANUAL`), `ownerId`,
+  `hash` (SHA-256). **`@@unique([clientId, hash])`** — any exact-byte reuse within a tenant collides at
+  the database (closes the read-then-write race).
+
+### Ad-hoc survey module (distinct from the pipeline)
+- **ManualTask** / **ManualTaskSubmission** — an admin-built ad-hoc form (`formSchema` reuses the capture
+  engine) assigned to a fleet (or all), filled by field reps, reviewed by admins. `@@unique([taskId,
+  submittedById])` (one live submission per task+submitter). **This is NOT the manual recce** — see §11.
+
+### Idempotency ledgers
+- **EmailDigestLog** — `@@unique([clientId, digestType, forDate])`, guards once-per-day digests.
+- **AsmReminderLog** — `@@unique([clientId, asmUserId, periodKey])`, guards the per-ASM pending-recce
+  reminder (an IST-hour bucket); `Recce.lastRemindedAt` is the separate across-tick throttle.
+
+### Enums
+`UserRole` (GIFSY_ADMIN, CLIENT_ADMIN, ASM, AUDITOR, VENDOR_HO, VENDOR_FIELD) · `AuditAction` (CREATE,
+UPDATE, DELETE, LOGIN, LOGOUT, APPROVE, REJECT, EXPORT, IMPORT) · `SiteStatus` (ACTIVE, INACTIVE) ·
+`ElementMeasurement` (DIMENSION, UNIT) · `RecceStatus` (SUBMITTED, APPROVED, REJECTED) · `RecceMode`
+(APP, MANUAL) · `InstallationStatus` (SUBMITTED, AUDIT_APPROVED, AUDIT_REJECTED) · `HoReviewStatus`
+(NONE, PENDING, APPROVED, REJECTED — shared by both HO stages) · `RejectReasonCode` (BLURRY, WRONG_SITE,
+POSM_NOT_VISIBLE, GEO_MISMATCH, DUPLICATE_PHOTO, WRONG_POSM, DIMENSIONS_MISMATCH, OTHER) ·
+`ManualTaskState` (OPEN, CLOSED) · `ManualSubmissionStatus` (SUBMITTED, APPROVED, REJECTED).
+
+---
+
+## 5. Pipeline state machines (the most rot-prone facts — keep exact)
+
+A recce carries **two orthogonal axes**: `status ∈ {SUBMITTED, APPROVED, REJECTED}` and `hoReviewStatus
+∈ {NONE, PENDING, APPROVED, REJECTED}`.
+
+### Recce — APP path
+1. `POST /v1/recce` → `status=SUBMITTED, recceMode=APP, hoReviewStatus=NONE`.
+2. **ASM** (queue = SUBMITTED + APP + hoReviewStatus NONE): approve → `status=APPROVED, approvedById set,
+   hoReviewStatus=PENDING`; reject → `status=REJECTED` + reason code.
+3. **HO recce review** (queue = any hoReviewStatus PENDING): approve → `hoReviewStatus=APPROVED` (and
+   `status=APPROVED`) — **this unlocks installation**; reject → `status=REJECTED, hoReviewStatus=REJECTED`.
+
+### Recce — MANUAL path (walk-in / off-master)
+1. `POST /v1/recce/manual` → `status=SUBMITTED, recceMode=MANUAL, hoReviewStatus=PENDING` — **skips ASM
+   entirely.** The outlet is resolved-or-created: attach to an existing outlet by Outlet ID, create a new
+   one with `code = outletId`, or mint a provisional `MAN-<uuid>` code.
+2. **HO recce review** `approveManual`: Outlet ID is mandatory (unless the attached outlet already has a
+   real code), checked for collisions (409 naming the clash, or attach-to-existing when requested); on
+   approve sets both `status=APPROVED` and `hoReviewStatus=APPROVED`.
+
+### Recce — resubmit (both modes)
+`POST /v1/recce/:id/resubmit` (only a REJECTED recce): the Element **count** is pinned (type and
+dimensions are editable and re-validated); sets `status=SUBMITTED, hoReviewStatus=PENDING, version++`,
+clears ASM + HO fields. **A resubmitted recce — APP or MANUAL — goes straight to the HO queue; it does
+not return to ASM.** (This diverged from the original design where an APP resubmit re-entered ASM.)
+
+### Installation
+Axes: `status ∈ {SUBMITTED, AUDIT_APPROVED, AUDIT_REJECTED}` and `hoReviewStatus ∈ {NONE, PENDING,
+APPROVED, REJECTED}`.
+1. `POST /v1/installation` → `status=SUBMITTED`. **Install gate:** the chosen recce must be
+   `status=APPROVED && hoReviewStatus=APPROVED` and not already installed. `recceId` is optional (defaults
+   to the outlet's single APP recce; required when an outlet has multiple installable manual recces).
+2. **Auditor:** approve → `AUDIT_APPROVED`; reject → `AUDIT_REJECTED` **and** `hoReviewStatus=PENDING`
+   (escalate). The auditor's `AUDIT_REJECTED` is never rewritten.
+3. **HO escalation** (only after AUDIT_REJECTED): approve → `hoReviewStatus=APPROVED` (overrides the
+   reject; `status` stays `AUDIT_REJECTED`); reject → `hoReviewStatus=REJECTED` (upholds; terminal).
+   "Audit Status" and "HO Approval Status" are reported as two independent facts.
+
+---
+
+## 6. Module → route → role matrix (`api/src/`)
+
+All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADMIN` passes every check.
+
+### `auth`
+| Route | Roles | Notes |
+|---|---|---|
+| `POST /auth/login` | public (throttled ~10/min) | email+password → tokens; uniform 401; lockout |
+| `POST /auth/refresh` | public | single-use rotation + reuse-detection + kill-switch |
+| `GET /auth/me` | authenticated | minimal identity |
+| `POST /auth/logout-all` | authenticated | revoke all sessions |
+| `POST /auth/assume-tenant` | GIFSY_ADMIN | operator context switch (not persisted) |
+
+### `sites` — Outlet master (fail-closed `scopedWhere`)
+| Route | Roles | Notes |
+|---|---|---|
+| `GET /sites` | all read roles | scoped list; non-admins pinned to ACTIVE; `pendingRecce` + rs/beat filters |
+| `GET /sites/bulk-upload/template`, `POST /sites/bulk-upload` | admin | 5 MB / 5000-row cap; new outlet **requires rs_code + beat**; blank-preserve updates; `gsb_allowed` Yes/No |
+| `GET/POST /sites/bulk-deactivate(/template)` | admin | bulk soft-delete via shared `performDeactivate` |
+| `POST /sites`, `PATCH /sites/:id`, `POST /sites/:id/deactivate` | admin | create/update/soft-delete (un-assumed GIFSY_ADMIN refused) |
+| `GET /sites/filter-options/{rs-codes,beats}` | admin + VENDOR_FIELD | dependent dropdowns |
+| `GET /sites/lookup?outletId=` | admin + VENDOR_FIELD | exact Outlet-ID resolution (manual-recce prefill) |
+| `GET /sites/:id` | admin + VENDOR_FIELD | scoped single (vendor-pinned) |
+
+### Other masters
+- **`vendors`** (admin): list / get / create / update / deactivate.
+- **`posm-types`** (admin writes): CRUD; `GET` list + `GET :id` widened to all read roles incl.
+  VENDOR_FIELD (the field picks an Element at recce; non-admins see ACTIVE only).
+- **`users`** (admin): list / get / create / update / deactivate + bulk-upload(+template) +
+  bulk-deactivate(+template). Invariants: vendor-linkage (vendor role ⇒ active vendorId; non-vendor ⇒
+  none); last-active-admin + self-lockout guards; deactivate / role-or-vendor change / password reset
+  **evict all sessions**; **bulk upsert keys on `(clientId, email)`** and an existing login updates only
+  name/phone/promoter/password (never role/vendor/isActive); GIFSY_ADMIN emails reserved from upload.
+
+### Pipeline
+- **`recce`** (floor VENDOR_FIELD): `POST /recce` (APP), `POST /recce/manual`, `GET /recce`,
+  `GET /recce/for-site/:siteId`, `GET /recce/:id`, `POST /recce/:id/resubmit`.
+- **`approval`** — ASM console (floor ASM + admins; ASM scoped to `site.asmUserId`): `GET /approval/recces`
+  (APP-only queue), `GET /approval/waterfall`, `GET /approval/records(.xlsx)`, `GET /approval/recces/:id`,
+  `POST /approval/recces/bulk-approve`, `POST /approval/recces/:id/{approve,reject}`.
+- **`recce-ho-review`** — HO recce review (floor CLIENT_ADMIN + GIFSY_ADMIN; AUDITOR excluded):
+  `GET /recce-ho-review/recces?mode=all|app|manual`, `GET …/:id`, `POST …/:id/{approve,reject}`.
+- **`installation`** (floor VENDOR_FIELD): `POST /installation` (install gate),
+  `GET /installation/installable?siteId=`, `GET /installation/:id`.
+- **`audit-review`** — auditor console (floor AUDITOR + admins; tenant-scoped; per-image, no bulk):
+  `GET /audit/installations`, `GET …/:id`, `POST …/:id/{approve,reject}`.
+- **`ho-review`** — HO escalation of audit-rejected installs (floor CLIENT_ADMIN + GIFSY_ADMIN):
+  `GET /ho-review/installations`, `GET …/:id`, `POST …/:id/{approve,reject}`.
+
+### Read / reporting / config
+- **`analytics`** (floor CLIENT_ADMIN, GIFSY_ADMIN, VENDOR_HO, ASM; export drops ASM; `resolveScope`):
+  `GET /analytics/{summary, vendor-scorecards, geo, records, drilldown, drilldown.xlsx, export}`.
+- **`reports`** (floor admin): `GET/PUT /reports/config`, `GET /reports/preview`, `POST /reports/send-now`
+  (throttled); Outlet Execution Report `GET /reports/outlet-execution(.xlsx/.pptx)` widened to VENDOR_HO
+  (fleet-confined). Hourly `@Cron` digest, idempotent via `EmailDigestLog`.
+- **`settings`** (floor admin): `GET/PUT /settings/capture` — per-tenant geo-fence config into
+  `Client.settings.posmCapture`.
+- **`media`** (all authenticated): `POST /media/upload` (5 MB, magic-byte sniff, stores original bytes,
+  returns instant quality flags), `GET /media/view` (tenant + vendor-fleet-confined; watermark composited
+  on the fly, stored object untouched).
+- **`manual`** — the ad-hoc survey module (see §11).
+
+---
+
+## 7. Anti-fraud & integrity model
+
+- **Geo-fence — fail-closed.** When the tenant fence is enabled and the site has a reference location, a
+  fix that is outside the fence **or unverifiable** is a hard 403 (recce and install capture). The fence
+  **defaults disabled** on malformed/empty settings (`common/posm-config.helper.ts`). Config lives in
+  `Client.settings.posmCapture` (enforce flag, radius, GPS-accuracy cap).
+- **Duplicate-photo.** `ImageHash @@unique([clientId, hash])` (SHA-256). On **installation** a reuse is a
+  **hard block** (unique-violation → 409; a before==after match also blocks). On recce/manual it is an
+  **advisory flag** only.
+- **Before ≠ after** perceptual check on install (`beforeAfterDiffOk`).
+- **Watermark on view** — the stored object is the untouched original; `GET /v1/media/view` composites a
+  watermark per request and confines access to the viewer's tenant + fleet.
+- **GSB gate** — an Element with `isGsb=true` may be recced only where `Site.gsbAllowed=true`; enforced in
+  the shared `recce.service prepare()` for APP create, MANUAL create, and resubmit. A provisional walk-in
+  defaults `gsbAllowed=false`.
+- **Element measurement / size cap** — `measurement=UNIT` elements are Element+photo only (square box, no
+  W×H); `DIMENSION` elements carry W×H and an optional `maxAreaSqFt` cap enforced admin + recce + backend.
+- **Accepted residuals:** crop/rotate can evade the perceptual hash; a PWA cannot attest that a GPS fix is
+  not spoofed (the fence checks *where*, not spoofing). GPS-vs-IP cross-check was deliberately not built.
+
+---
+
+## 8. Concurrency & idempotency patterns
+
+- **Status-guarded transitions.** Every state change is an `update where { id, status/hoReviewStatus }`;
+  a Prisma `P2025` (no row matched the expected state) is remapped to **409**, so two concurrent approvals
+  can't both win. The transition and its `AuditLog` row commit in one `$transaction`.
+- **Idempotency ledgers.** `EmailDigestLog` (once-per-day digests) and `AsmReminderLog` (per-ASM-hour
+  reminders) make the cron jobs safe to re-run.
+- **Bulk upload** runs in one `$transaction` with an `IMPORT` audit row; a per-row failure becomes an error
+  row (the rest of the batch still commits), reported back as a downloadable error xlsx.
+- **Export scoping** reuses the exact read `where`, so a download can never exceed the on-screen scope
+  (fail-closed xlsx/pptx streams).
+
+---
+
+## 9. Configuration surfaces
+
+- `Client.settings.posmCapture` — geo-fence config (read/write via `settings/capture`).
+- `Client.settings.emailReports` — scheduled-report config (recipients, IST send hour, stale thresholds),
+  managed from `/admin/reports`.
+- `Client.features` / `Client.branding` — per-tenant feature flags + branding (tenant-themed FE).
+
+---
+
+## 10. Masters & ingestion
+
+Site, Vendor, PosmType and User each have single-record CRUD and (Site + User) Excel bulk-upload /
+bulk-deactivate. Rules that matter:
+- **Blank-preserve updates** — a blank cell on an update row never clears an existing value.
+- **New outlet requires `rs_code` + `beat`**; `gsb_allowed` parses Yes/No (blank ⇒ false).
+- **User upsert keys on `(clientId, email)`**, email required; an existing login updates only
+  name/phone/promoter/password. (An older plan described a phone-keyed upload — that is superseded.)
+- 5 MB / 5000-row caps; every import writes an `IMPORT` audit row.
+
+---
+
+## 11. Manual recce vs the manual-task module (do not conflate)
+
+- **Manual recce** = a second *recce* entry path for walk-in / off-master outlets. It flows through the
+  normal pipeline (skipping ASM) via `POST /v1/recce/manual` and the `recce` + `recce-ho-review` modules.
+- **Manual-task module** (`manual/`) = an entirely separate **ad-hoc survey** feature: an admin builds a
+  form, assigns it to a fleet, field reps fill it, admins review it. It has its own `ManualTask` /
+  `ManualTaskSubmission` tables and `/admin/manual` + `/field/tasks` screens. It is not part of the recce
+  pipeline.
+
+---
+
+## 12. Frontend (`platform/`)
+
+- **Proxy.** `platform/next.config.ts` rewrites `/api/:path*` → `${NEXT_PUBLIC_API_URL}/v1/:path*`
+  (`beforeFiles`, so the backend always wins over any local route). Same-origin, so no CORS for the app.
+- **Edge proxy** `platform/src/proxy.ts` (Next 16's renamed middleware) runs on every request: derives
+  `x-tenant-slug` from the host, verifies the httpOnly `token` cookie (`jose`), **role-gates page routes**
+  (`ROLE_ROUTES`), strips any inbound `Authorization` and injects the Bearer token + `x-user-*` headers
+  for `/api/*`, and **silently refreshes** an expired access token on full-page navigation using the 7-day
+  refresh cookie. Public paths: `/auth/login`, `/api/auth/login`, `/version`, `/_next`, `/favicon.ico`.
+- **Session on the FE** — cookie writes / refresh / logout are server actions
+  (`lib/auth-actions.ts`, `lib/auth-refresh.ts`); `SessionExpiryGuard` (in the root layout) catches a
+  `/api` 401, attempts a silent refresh, else bounces to `/auth/login`.
+- **PWA** — installable (manifest + iOS home-screen), **online-only (no service worker)**; `output:
+  "standalone"` for the Cloud Run image. `UpdateNudge` compares the baked `NEXT_PUBLIC_BUILD_ID` against
+  live `/version` to flag a stale tab after a deploy.
+
+### Route / screen map
+- **Auth / shared:** `/` (→ `/auth/login`), `/auth/login`, `/help` (role-aware guides; admins get a role switcher).
+- **Field PWA** (`/field/*`, VENDOR_FIELD + VENDOR_HO): `/field` (→ sites), `/field/sites`
+  ("Recce to do", with inline RS + Beat filter), `/field/work` ("Installation" — rep's recces by status),
+  `/field/recce/[siteId]` (recce capture), `/field/install/[recceId]` + `/field/install/select/[siteId]`
+  (install capture + picker), `/field/catalogue` (reference Element photos), `/field/nearby` (map of the
+  fleet's sites, filterable), `/field/manual` (manual recce), `/field/tasks` + `/field/tasks/[id]`
+  (ad-hoc tasks), `/field/filter` (legacy → sites).
+- **ASM review** (`/review/*`, ASM + admins): `/review` (dashboard + funnel drill-down),
+  `/review/recces` (approval queue, bulk-approve), `/review/recces/[id]` (detail, approve/reject).
+- **Auditor** (`/audit/*`, AUDITOR + admins): `/audit` (dashboard), `/audit/installations` (queue),
+  `/audit/installations/[id]` (before/after, approve/reject).
+- **Vendor HO** (`/vendor/*`, VENDOR_HO): `/vendor` (fleet dashboard), `/vendor/execution-report`
+  (fleet-scoped report).
+- **Admin** (`/admin/*`, CLIENT_ADMIN + GIFSY_ADMIN): `/admin` (→ analytics), `/admin/analytics`,
+  `/admin/vendors`, `/admin/sites`, `/admin/posm-types`, `/admin/users`, `/admin/settings`,
+  `/admin/reports`, `/admin/execution-report`, `/admin/ho-review(/[id])` (install escalation),
+  `/admin/recce-ho-review(/[id])` (recce HO review), `/admin/manual` + `/admin/manual/new` +
+  `/admin/manual/[id]` + `/admin/manual/submissions/[id]` (ad-hoc tasks).
+
+---
+
+## 13. Environments & deploy (cross-reference, not duplicated here)
+
+Three environments (local, staging, production) on GCP project `gifsy-posm`, region `asia-south1`:
+- **staging** auto-deploys on push to `develop`; **production** is a manual `workflow_dispatch` on `main`.
+- Per-SHA images in Artifact Registry repo `posm`; migrations run via the `posm-migrate-<env>` Cloud Run
+  Job (`prisma migrate deploy`, `--wait`) **before** services roll; deploy auth via Workload Identity
+  Federation.
+- **A red test suite skips the deploy**, so always confirm the serving image SHA from Cloud Run — never a
+  branch HEAD.
+
+Full topology, the "how to tell what's serving" commands, and a serving-SHA log:
+[docs/plans/ENVIRONMENTS.md](plans/ENVIRONMENTS.md). Operations (bootstrap/rollback/rotation/restore):
+[docs/plans/DEPLOY-RUNBOOK.md](plans/DEPLOY-RUNBOOK.md). Every env var + secret:
+[docs/plans/DEPLOY-ENV-VARS.md](plans/DEPLOY-ENV-VARS.md). IaC: [terraform/README.md](../terraform/README.md).
+
+---
+
+## 14. Gates & working discipline
+
+- **API gate:** `cd api && npm run typecheck && npm test && npm run build`.
+- **Frontend gate:** `cd platform && npm run typecheck && npm test && npm run lint && npm run build`.
+- **E2E:** `cd platform && npm run e2e` (Playwright; real-login-per-role; runs against a local stack or
+  staging — see [platform/e2e/README.md](../platform/e2e/README.md)).
+- The deploy pipeline runs the same gates (`.github/workflows/test.yml`); a red suite blocks the deploy.
+- Money/auth/identity/destructive paths get a dual adversarial audit; user-facing changes get a UI/UX
+  review lane (working agreement #5).

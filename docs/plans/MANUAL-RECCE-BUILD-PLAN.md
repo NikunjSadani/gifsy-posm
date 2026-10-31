@@ -1,5 +1,11 @@
 # Manual Recce — Build Plan (Wave A + Wave B, phased)
 
+> **📜 HISTORICAL — build record for the manual-recce feature (shipped). Kept for context, NOT current
+> truth.** For the current manual-recce behaviour see **[../ARCHITECTURE.md](../ARCHITECTURE.md)** §5.
+> One behaviour has since diverged from this plan: **a resubmitted recce — APP or MANUAL — now goes
+> straight to the HO queue (it does not return to ASM)**. The HO `approve` body also accepts
+> `attachToExisting` for the Outlet-ID collision/attach path. Everything else below matches code.
+
 **Status:** Wave A ✅ + Wave B ✅ DONE — on `develop`, pushed to STAGING.
 - Wave A `8fb4751`: schema + manual capture + attach + HO + install re-key; runtime matrix 20/20.
 - Wave B `246137d`: report (one row per recce + "Recce Mode" App/Manual col), analytics, manual-recce

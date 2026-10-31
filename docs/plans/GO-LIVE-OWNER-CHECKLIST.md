@@ -1,5 +1,11 @@
 # POSM Go-Live — Owner Checklist
 
+> **📜 HISTORICAL — the go-live checklist (snapshot 2026-10-04, when staging + prod first went up).**
+> Kept as the go-live record and owner-task reference. For the *current* serving state (which SHA is on
+> each env) and topology, see **[ENVIRONMENTS.md](ENVIRONMENTS.md)**; for current behaviour see
+> **[../ARCHITECTURE.md](../ARCHITECTURE.md)**. The raw `*.run.app` prod URL below has since been fronted
+> by the live custom domain **`https://kwalityvisibility.gifsy.in`**.
+
 ## ✅✅ STATUS 2026-10-04: STAGING **and** PRODUCTION are DEPLOYED, SEEDED, and LOGIN-VERIFIED.
 - Repo `NikunjSadani/gifsy-posm` (private). GCP project `gifsy-posm`. DB = shared `opshub-db` (public IP added, connector-gated) with per-env confined runtime roles.
 - **Staging:** `https://posm-frontend-staging-vebsp775za-el.a.run.app` (auto-deploys on push to `develop`).

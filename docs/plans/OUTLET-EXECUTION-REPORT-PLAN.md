@@ -1,5 +1,13 @@
 # Outlet Execution Report — build plan & living state
 
+> **📜 HISTORICAL — the build record for the Outlet Execution Report + the install-side HO escalation
+> (2026-09-30; shipped).** Kept for context. Two things postdate it, so read with care:
+> 1. **A second, earlier HO stage now exists — HO *recce* review — which gates installation.** This doc
+>    only models the install-side HO (auditor-reject → HO escalation). An ASM-approved recce is NOT yet
+>    installable until HO recce review approves it. See **[../ARCHITECTURE.md](../ARCHITECTURE.md)** §5.
+> 2. The "Follow-on: User bulk upload" section below was written when upload was phone-keyed; it is now
+>    **email-keyed** (corrected inline). Current masters/ingestion rules: [../ARCHITECTURE.md](../ARCHITECTURE.md) §10.
+
 Owner ask (2026-09-30): an admin-portal report, one row per outlet, with the 36 columns in
 the pasted spec. Reconciling the columns against the data model surfaced that 3 columns depend
 on subsystems that don't exist yet. Owner decisions (via clarifying Q&A) resolved every fork:
@@ -99,15 +107,17 @@ Owner asked how users are created (answer: single-record UI only, no bulk) and t
 — so promoter codes can be backfilled across the fleet by Excel rather than one form at a time.
 
 - **`POST /v1/users/bulk-upload`** (FileInterceptor, 5 MB) mirrors the sites upload: case-insensitive
-  headers `phone,name,role,vendor_code,promoter_code` (req: phone/name/role), per-row validation,
-  base64 rejection report, 5 MB / 5000-row caps, one `$transaction` + IMPORT audit row.
-- **Auth-safety difference (deliberate):** upsert by (clientId, phone) — a NEW phone is CREATED with
-  full role/vendor/promoter; an EXISTING phone updates **name + promoterCode ONLY** (promoter
-  present-gated). role / vendorId / isActive are NEVER written on the update branch, so a bulk
-  upload can't trigger mass session-eviction or a last-admin lock-out. Use Edit for role/vendor.
-- Validation: 10-digit Indian mobile → E.164; role ∈ MANAGED_ROLES; vendor-linkage (VENDOR_* need an
+  headers (now **email**-keyed: `email,name,role,vendor_code,promoter_code`, plus an optional initial
+  `password`), per-row validation, base64 rejection report, 5 MB / 5000-row caps, one `$transaction` +
+  IMPORT audit row. *(Corrected since this was written — the auth rework moved upload from phone to email.)*
+- **Auth-safety difference (deliberate):** upsert by **(clientId, email)** — a NEW email is CREATED with
+  full role/vendor/promoter; an EXISTING login updates **name / phone / promoter / password ONLY**.
+  role / vendorId / isActive are NEVER written on the update branch, so a bulk upload can't trigger mass
+  session-eviction or a last-admin lock-out. GIFSY_ADMIN emails are reserved from upload. Use Edit for
+  role/vendor.
+- Validation: email required + normalized; optional phone (10-digit Indian mobile → E.164); role ∈ MANAGED_ROLES; vendor-linkage (VENDOR_* need an
   active tenant vendor_code, others must be blank); promoter_code unique per tenant (within-file +
-  vs existing, different-owner) + within-file phone de-dup. Vendors + existing users preloaded once.
+  vs existing, different-owner) + within-file email de-dup. Vendors + existing users preloaded once.
 - FE: `UploadPanel` generalised to props (title/description/headers/requiredHeaders/hint/upload) and
   reused on BOTH Sites and Users; `usersApi.bulkUpload`; `USER_UPLOAD_HEADERS`.
 - Files: api `users.constants.ts` (new), `users.service.ts` (+bulkUpload/buildUserErrorFile),
@@ -120,8 +130,8 @@ Owner asked how users are created (answer: single-record UI only, no bulk) and t
 
 ### Downloadable template (2026-10-01)
 
-- **`GET /v1/users/bulk-upload/template`** — a header-only .xlsx (`phone,name,role,vendor_code,
-  promoter_code`) streamed as a StreamableFile (attachment), built with `aoaToSheetSafe` so the
+- **`GET /v1/users/bulk-upload/template`** — a header-only .xlsx (`email,name,role,vendor_code,
+  promoter_code`, + optional `password`) streamed as a StreamableFile (attachment), built with `aoaToSheetSafe` so the
   columns match the uploader EXACTLY → download → fill → re-upload round-trips. `buildUploadTemplate()`
   on the service; +1 unit test (valid PK-zip, 1 header row).
 - FE: `UploadPanel` gained an optional `templateUrl` (+ `templateFileName`) → a "Download template"

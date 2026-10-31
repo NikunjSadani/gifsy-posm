@@ -1,6 +1,16 @@
-# POSM Field-Execution Platform — Build Plan (living doc)
+# POSM Field-Execution Platform — Build Plan (historical build log)
 
-> Single source of truth for this build. Update it in the same pass as any fact change (working agreement #7).
+> **📜 HISTORICAL — the original Waves 0–4 build record (from 2026-08-28). Kept for context, NOT
+> current truth.** The authoritative system reference is **[../ARCHITECTURE.md](../ARCHITECTURE.md)**.
+> Major things that have changed since this was written: login is **email + password** (OTP was fully
+> removed, 2026-10-01 — ignore every OTP/`sendOtp`/FIXED_OTP reference below); the pipeline now has
+> **two HO stages** (HO recce review *gates installation* — ASM approval alone no longer unlocks
+> install; and HO escalation on an auditor reject); an outlet may hold **one live APP recce + unlimited
+> MANUAL recces** (the old `@@unique([clientId, siteId])` was replaced by an APP-only partial unique);
+> and no route carries `@RequirePermission`, so `@Roles` is the real authorization gate (the
+> `PermissionGuard` is fail-closed by design but a no-op in practice).
+>
+> Original "single source of truth for this build" note (working agreement #7), preserved as history:
 > **Status: 2026-08-28 — Waves 0–2 backend + FE consoles COMPLETE & RUNTIME-PROVEN.** Backend chassis + masters/ingestion + full recce→ASM-approval→install→auditor-audit pipeline + capture-integrity + media (dual-audited). **NEW this session:** the whole **frontend** — field capture (`/field/recce/[siteId]`, `/field/install/[recceId]`: native camera, `useGeo`, media upload, ghost-overlay), **ASM console `/review`**, **Auditor console `/audit`**, **Admin masters `/admin`** — built by 4 parallel sub-agents, integrated + gated. Fixes I made: 2 scale-correct scoped GETs (`/approval/recces/:id`, `/audit/installations/:id`), removed `/api/media/view` from proxy `PUBLIC_PATHS` (was 401ing every in-app photo), widened `/posm-types` read to field roles (writes stay admin-only), wired the missing audit GET route, added an env-gated (`STORAGE_DRIVER=local`) local-disk storage driver for dev/demo (prod = GCS unchanged), one global react-hot-toast `<Toaster/>`. **Gates green: backend nest build + jest 251 / FE tsc + vitest 102.** **RUNTIME-PROVEN** end-to-end vs local Postgres (`posm_dev` :5433) + API :4000 + Next :3000: login per role, admin masters render real counts through the proxy, FULL pipeline with real photo upload/store/watermark + geo-fence + before≠after, anti-fraud identical-photo block, both scoped GETs (404-scoped/403-floor/200), and `/api/media/view` → 200 image in-browser. Wave 3a committed `bc7c638`. **✅ Wave 3b (Manual workflow) DONE & RUNTIME-PROVEN** (backend `manual` module + `/admin/manual` builder/review + `/field/tasks` filler; api jest 288 · FE tsc0/vitest152; cross-fleet isolation proven; migration `20260828185347_manual_workflow`). **✅ Wave 3c (Analytics) DONE** (+audit fixes `c3ec666`: null-rate honesty, exact 50k-scale scorecard counts, server-side drill-down). **✅ Wave 3d (Automated email) DONE & RUNTIME-PROVEN** (backend `reports` 333 jest: per-tenant config + digest + idempotent hourly cron via `EmailDigestLog`; FE `/admin/reports`; send-now proven via SMTP DEV-bypass). **🎉 Wave 3 (b+c+d) COMPLETE.** ▶ NEXT: Wave 4 (hardening, 50k-scale test, on-device UAT per role, deploy). Owner still owes: scope decisions already made (full C built); mock-GPS deliverable wording; GCS bucket + `MSG91_SMTP_PASS` + prod env for real-device UAT/go-live. Client **Kwality** verbal approval; owner owes scope B-vs-C + mock-GPS deliverable wording + provisioning (GCS bucket) for real-device UAT.
 
 ---

@@ -19,21 +19,28 @@ npm run e2e:report     # open the last HTML report
 | `E2E_BASE_URL` | `http://localhost:3000` | frontend base URL |
 | `E2E_PASSWORD` | `Password123` | shared seed login password (local/staging only — never a prod secret) |
 | `E2E_EMAIL_DOMAIN` | `kwality.in` | seed login email domain (`admin@<domain>`, …) |
+| `E2E_CLIENT_ID` | `cmtcriffz0000fcihcsz6qzp8` | tenant `Client.id` sent with the direct API login (`apiToken`); set it to match the seeded tenant you point at (the local seed mints a fresh id per run) |
+| `E2E_BUNDLED_CHROMIUM` | _(unset)_ | set to any value to use Playwright's bundled Chromium instead of system Chrome (see **Browser**) |
 
 ```bash
-E2E_BASE_URL=https://uat-posm.gifsy.in E2E_PASSWORD='<staging pw>' npm run e2e
+# Staging has no custom domain — use its Cloud Run URL (read the current one via
+# `gcloud run services describe posm-frontend-staging …`; see docs/plans/ENVIRONMENTS.md §4):
+E2E_BASE_URL=https://posm-frontend-staging-<hash>.asia-south1.run.app E2E_PASSWORD='<staging pw>' npm run e2e
 ```
 
 ## Browser
 
 Uses the **system Chrome** (`channel: 'chrome'` in `playwright.config.ts`) to avoid depending on the
-~195 MB bundled-Chromium download. To use bundled Chromium instead, run `npx playwright install chromium`
-and drop `channel: 'chrome'` from the config.
+~195 MB bundled-Chromium download. To use bundled Chromium instead (e.g. on a CI runner with no system
+Chrome channel), run `npx playwright install chromium` and set **`E2E_BUNDLED_CHROMIUM=1`** — the
+config drops `channel: 'chrome'` when that var is set.
 
 ## What it covers
 
-- **auth** — each of the 5 seeded roles logs in and lands on its portal; wrong password rejected;
-  unauthenticated visit redirects to login.
+- **auth** — each of the **5 role entries** in `support/roles.ts` (`admin`, `asm`, `auditor`, `field`
+  → `fielda@`, `vendorho`) logs in and lands on its portal; wrong password rejected; unauthenticated
+  visit redirects to login. (The seed creates **6** users — the second field rep `fieldb@` exists for
+  vendor-scoping fixtures but is not a role entry here.)
 - **scoping** — cross-role route-gating (a role can't open another portal) — the security-critical checks.
 - **admin** — masters overview counts; POSM Types list; create + deactivate a POSM type.
 - **catalogue** — a field user sees the POSM catalogue (+ reachable from the bottom nav).
@@ -48,8 +55,10 @@ and drop `channel: 'chrome'` from the config.
 
 ## Notes / prerequisites
 
-- Needs the **seeded roles** (`admin@`, `asm@`, `auditor@`, `fielda@`, `vendorho@` + the shared
-  password) and the demo `STD` POSM type. Locally these come from `api/scripts/seed-verify.mjs`.
+- Needs the **seeded users** and the demo `STD` POSM type, from `api/scripts/seed-verify.mjs`. That
+  seed creates **six** users — `admin@`, `asm@`, `auditor@`, `fielda@`, `fieldb@`, `vendorho@` (all
+  sharing the password) — and `support/roles.ts` drives the suite off **five** of them (it uses
+  `fielda@` for the `field` role; `fieldb@` backs vendor-scoping fixtures).
 - **Serial by design** (`workers: 1`): specs share the tenant's seed data and a couple mutate it.
 - A couple of specs leave timestamped, **soft-deleted** test rows each run (a deactivated `E2E-…` POSM
   type; a deactivated `E2E-PIPE-…` site with its recce/install) — there is no hard-delete API, and

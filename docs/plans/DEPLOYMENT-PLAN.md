@@ -1,5 +1,11 @@
 # gifsy-posm — CI/CD + Staging + Production deployment plan
 
+> **📜 HISTORICAL — the original CI/CD + infra plan (2026-10-01). The stack described here is now built
+> and live**, so the "nothing provisioned yet" framing and §0 "repo is local-only" below are no longer
+> true. Kept because **§5 (the shared-DB / cross-project / two-user decision and its rationale) is still
+> the authoritative explanation of *why* the database is set up as it is.** For current topology use
+> **[ENVIRONMENTS.md](ENVIRONMENTS.md)** and **[../../terraform/README.md](../../terraform/README.md)**.
+
 **Status: PLAN / for owner review (2026-10-01). Nothing provisioned yet.** This is a client
 application (Kwality POSM), so it needs the full 3-environment + CI/CD treatment, mirroring the
 proven main-Gifsy platform topology and governed by `~/.claude/PLATFORM-BLUEPRINT.md`.

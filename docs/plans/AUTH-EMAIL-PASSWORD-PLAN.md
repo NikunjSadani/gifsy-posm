@@ -1,5 +1,9 @@
 # Auth rework — email + password (replace phone + OTP)
 
+> **📜 HISTORICAL — the plan for the OTP→email+password rework (2026-10-01; shipped and matches code).**
+> Kept as the record of *why* auth works as it does. Current behaviour is documented in
+> **[../ARCHITECTURE.md](../ARCHITECTURE.md)** §2.
+
 **Owner decisions (2026-10-01):** everyone logs in with **email + password**; **OTP fully removed**
 (incl. schema); **admin-managed** passwords (no self-service reset); **bulk upload** gains email
 (required) + optional initial password. Security-critical → **dual adversarial audit** at the end.
