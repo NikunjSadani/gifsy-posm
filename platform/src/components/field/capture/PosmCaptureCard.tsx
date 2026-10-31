@@ -133,10 +133,14 @@ export function PosmCaptureCard({
   const [quality, setQuality] = useState<MediaQuality | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // On-photo POSM-area annotation (optional). Cleared whenever the photo changes.
+  // On-photo POSM-area annotation (COMPULSORY). Cleared whenever the photo changes. The box placer
+  // auto-opens over the just-captured photo, so there is no separate "place the box" step.
   const [markup, setMarkup] = useState<RecceMarkup | null>(null);
   const [markupOpen, setMarkupOpen] = useState(false);
   const [markupUrl, setMarkupUrl] = useState<string | null>(null);
+  // When true, the CameraCapture jumps straight back into the live camera (after Retake). Reset to
+  // false the moment CameraCapture consumes it, so it fires exactly once per Retake.
+  const [cameraAutoOpen, setCameraAutoOpen] = useState(false);
 
   // A persistent object-URL of the captured photo, so once the Element box is placed we can show
   // the box drawn OVER the photo (not just a text chip). Tracks `file`; revoked on change/unmount.
@@ -165,6 +169,12 @@ export function PosmCaptureCard({
     setMarkup(null);
   }, [posmTypeId]);
 
+  // A DIMENSION box is shaped from the W×H at placement time, so editing W×H AFTER a box is placed
+  // would leave a stale-aspect box. `setDim` drops the box in the SAME update as the W×H change (so
+  // readiness never transiently reports a stale box) — the rep then re-places a correctly-shaped one.
+  // The functional updater no-ops when no box exists (initial entry, UNIT, resubmit prefill).
+  const clearPlacedBox = () => setMarkup((m) => (m ? null : m));
+
   // Keep the latest onChange without retriggering the report effect on every parent render.
   const onChangeRef = useRef(onChange);
   useEffect(() => {
@@ -187,8 +197,10 @@ export function PosmCaptureCard({
   // Footprint cap (DIMENSION). The backend hard-rejects too; this is the live client guard. Applies
   // on resubmit as well, since the dimensions are now editable there.
   const overMax = !isUnit && dimsValid && maxAreaSqFt != null && w * h > maxAreaSqFt;
-  // The Element box (marking WHERE it goes) is always required. In DIMENSION mode it is shaped from
-  // the W×H so it needs valid dims first; in UNIT mode it is a square box that needs no dims.
+  // The Element box (marking WHERE it goes) is always required and is placed the instant a photo is
+  // taken. In DIMENSION mode the box is shaped from the W×H, so shooting needs valid dims first —
+  // `canPlaceBox` therefore ALSO gates the camera (disabled until W×H is entered). In UNIT mode the
+  // box is a square that needs no dims, so the camera is always enabled.
   const canPlaceBox = isUnit || dimsValid;
   // Measurement is satisfied: UNIT (nothing to enter) OR a valid, within-cap W×H.
   const dimsReady = isUnit ? true : dimsValid && !overMax;
@@ -214,8 +226,14 @@ export function PosmCaptureCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [started, error, uploaded?.key, posmTypeId, width, height, unit, markup, measurement, overMax]);
 
+  // Monotonic token for the detached capture/upload. Bumped on every new capture AND on retake, so a
+  // SLOW upload from a since-discarded photo (e.g. the rep retook before it finished) can NEVER
+  // last-writer-win and bind its stale media key + GPS fix onto the current photo's line.
+  const uploadGenRef = useRef(0);
+
   /** Capture a fix and upload the photo. Called when a new photo file is taken. */
   const captureAndUpload = async (picked: File) => {
+    const gen = ++uploadGenRef.current;
     setError(null);
     setUploaded(null);
     setQuality(null);
@@ -224,17 +242,30 @@ export function PosmCaptureCard({
       // Grab the fix first so it is bound to THIS photo; geo failure blocks the line.
       const fix = await geo.capture();
       const { key, quality: q } = await uploadMedia(picked, fix);
+      if (gen !== uploadGenRef.current) return; // a newer shot/retake superseded this — drop the stale result
       setUploaded({ key, geo: fix });
       setQuality(q ?? null); // advisory only — never blocks the line
     } catch (e) {
+      if (gen !== uploadGenRef.current) return; // stale failure — ignore (a newer capture owns the state)
       const msg =
         (e as { message?: string })?.message ?? 'Could not attach location or upload the photo.';
       setError(msg);
       setUploaded(null);
       setQuality(null);
     } finally {
-      setUploading(false);
+      if (gen === uploadGenRef.current) setUploading(false);
     }
+  };
+
+  /** Open the aspect-box placer over an object-URL of the given photo. Revokes any prior placer URL
+   *  first so a re-open never leaks. A DIMENSION element needs valid dims (the box is shaped from
+   *  them); a UNIT element seeds a square box with no dims — both captured by `canPlaceBox`. */
+  const openPlacerFor = (picked: File) => {
+    if (!canPlaceBox) return;
+    if (markupUrl) URL.revokeObjectURL(markupUrl);
+    const url = URL.createObjectURL(picked);
+    setMarkupUrl(url);
+    setMarkupOpen(true);
   };
 
   const onPhoto = (picked: File | null) => {
@@ -242,32 +273,42 @@ export function PosmCaptureCard({
     setUploaded(null);
     setQuality(null);
     setMarkup(null); // a new/cleared photo invalidates any prior POSM-area markup
-    if (picked) void captureAndUpload(picked);
-    else setError(null);
+    if (picked) {
+      void captureAndUpload(picked); // GPS fix + upload run in the background
+      openPlacerFor(picked); // …while the box placer opens INSTANTLY over the just-shot photo
+    } else {
+      setError(null);
+    }
   };
 
   const retryGeoUpload = () => {
     if (file) void captureAndUpload(file);
   };
 
-  /** Discard the current photo so the capture zone reappears for a fresh shot. */
+  /** Discard the current photo + box and jump straight back into the live camera for a fresh shot.
+   *  Used by the placer's Retake, the placed-box Retake, and the quality-advisory Retake — one path,
+   *  so "Retake" always means re-shoot, never a dead stop on the tap-to-open zone. */
   const retakePhoto = () => {
+    uploadGenRef.current++; // invalidate any in-flight upload from the photo being discarded
+    if (markupUrl) URL.revokeObjectURL(markupUrl);
+    setMarkupUrl(null);
+    setMarkupOpen(false);
     setFile(null);
     setUploaded(null);
     setQuality(null);
     setError(null);
     setMarkup(null);
+    // The discarded upload's `finally` is gen-guarded off, so clear `uploading` here — otherwise a
+    // retake during a slow upload would leave the camera disabled (uploading) and strand the rep.
+    setUploading(false);
+    setCameraAutoOpen(true); // CameraCapture re-mounts (file→null) and opens straight away
   };
 
   // ── Element-box placement lifecycle ─────────────────────────────────────────
-  /** Open the aspect-box placer over an object-URL of the captured photo. A DIMENSION element needs
-   *  valid dims first (the box is shaped from them); a UNIT element can place its square box with no
-   *  dims — both captured by `canPlaceBox`, which also gates the trigger below. */
+  /** Re-open the placer over the current photo (Edit box / recovery "Place box"). */
   const openMarkup = () => {
     if (!file || !canPlaceBox) return;
-    const url = URL.createObjectURL(file);
-    setMarkupUrl(url);
-    setMarkupOpen(true);
+    openPlacerFor(file);
   };
   /** Revoke the object-URL and close the annotator. */
   const closeMarkup = () => {
@@ -374,7 +415,10 @@ export function PosmCaptureCard({
               inputMode="decimal"
               min={0}
               value={width}
-              onChange={(e) => setWidth(e.target.value)}
+              onChange={(e) => {
+                setWidth(e.target.value);
+                clearPlacedBox(); // a W×H change invalidates a placed box's aspect
+              }}
               placeholder="Width"
               aria-invalid={overMax || undefined}
               className="w-full rounded-xl border-2 border-gray-200 px-3 py-3 text-sm text-gray-900 focus:border-[var(--brand-primary)] focus:outline-none aria-[invalid=true]:border-red-400"
@@ -384,7 +428,10 @@ export function PosmCaptureCard({
               inputMode="decimal"
               min={0}
               value={height}
-              onChange={(e) => setHeight(e.target.value)}
+              onChange={(e) => {
+                setHeight(e.target.value);
+                clearPlacedBox(); // a W×H change invalidates a placed box's aspect
+              }}
               placeholder="Height"
               aria-invalid={overMax || undefined}
               className="w-full rounded-xl border-2 border-gray-200 px-3 py-3 text-sm text-gray-900 focus:border-[var(--brand-primary)] focus:outline-none aria-[invalid=true]:border-red-400"
@@ -406,11 +453,27 @@ export function PosmCaptureCard({
 
       {/* Photo */}
       <label className="mb-1.5 block text-xs font-medium text-gray-600">Photo</label>
-      {/* The raw camera preview is shown only BEFORE a box is placed. Once `markup` is set we
-          render a single box-overlay image (below) instead, so the same photo is not shown twice.
-          The box-overlay image carries its own Retake control, so no capture affordance is lost. */}
-      {!markup && (
-        <CameraCapture value={file} onChange={onPhoto} disabled={uploading} label="Take Element photo" />
+      {/* The camera capture zone shows only until a photo is taken. Shooting drops straight into the
+          box placer (auto-opened over the shot); from then on the photo lives as the box-overlay
+          image below, so it is never shown twice. For a DIMENSION element the shutter is DISABLED
+          until a valid W×H is entered (the box is shaped from it) — a one-line hint says so; a UNIT
+          element has no dimensions so its camera is always enabled. */}
+      {!file && (
+        <>
+          <CameraCapture
+            value={null}
+            onChange={onPhoto}
+            disabled={uploading || !canPlaceBox}
+            autoOpen={cameraAutoOpen}
+            onAutoOpened={() => setCameraAutoOpen(false)}
+            label="Take Element photo"
+          />
+          {!canPlaceBox && (
+            <p className="mt-1.5 text-xs text-[var(--brand-primary)]">
+              Enter the Width × Height above first — the box is shaped from them.
+            </p>
+          )}
+        </>
       )}
 
       {/* Status line */}
@@ -466,9 +529,11 @@ export function PosmCaptureCard({
         </div>
       )}
 
-      {/* Element box — available once a photo is captured. REQUIRED (gates submit). The box is
-          shaped from the entered dimensions, so it needs valid Width × Height first. */}
-      {file && !uploading && (
+      {/* Captured photo — rendered once the shot is taken and the placer is closed (while the placer
+          is open it owns the full screen, so nothing is drawn here behind it). With the box placed
+          (the normal path: shoot → adjust → Done) it shows the box drawn over the photo; after a
+          Clear it falls back to a recovery prompt to re-place the required box. */}
+      {file && !markupOpen && (
         <div className="mt-3">
           {markup ? (
             <div className="overflow-hidden rounded-xl border border-[var(--brand-primary)]/30">
@@ -487,10 +552,9 @@ export function PosmCaptureCard({
                   <MarkupOverlay markup={markup} />
                 </div>
               )}
-              {/* Controls for the single box-overlay image: Retake (discard photo + box → the
-                  camera capture zone reappears), Edit (re-open the box placer), Clear (drop the
-                  box but keep the photo). flex-wrap keeps all three legible/tappable at phone
-                  width. */}
+              {/* Controls for the placed box-overlay image: Retake (discard photo + box → straight
+                  back into the live camera), Edit box (re-open the placer to adjust), Clear (drop the
+                  box but keep the photo). flex-wrap keeps all three legible/tappable at phone width. */}
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 bg-[var(--brand-primary-light)] px-3 py-2 text-xs text-gray-800">
                 <span className="inline-flex items-center gap-1.5 font-medium">
                   <PenSquare className="h-3.5 w-3.5 shrink-0 text-[var(--brand-primary)]" />
@@ -508,10 +572,11 @@ export function PosmCaptureCard({
                   <button
                     type="button"
                     onClick={openMarkup}
-                    className="inline-flex shrink-0 items-center gap-1 font-semibold text-[var(--brand-primary)] underline active:scale-95 transition-transform"
+                    disabled={!canPlaceBox}
+                    className="inline-flex shrink-0 items-center gap-1 font-semibold text-[var(--brand-primary)] underline active:scale-95 transition-transform disabled:text-gray-400 disabled:no-underline disabled:active:scale-100"
                   >
                     <PenSquare className="h-3.5 w-3.5" />
-                    Edit
+                    Edit box
                   </button>
                   <button
                     type="button"
@@ -526,21 +591,41 @@ export function PosmCaptureCard({
               </div>
             </div>
           ) : (
-            <div>
-              <button
-                type="button"
-                onClick={openMarkup}
-                disabled={!canPlaceBox}
-                className="inline-flex items-center gap-1.5 rounded-xl border-2 border-[var(--brand-primary)] px-3 py-2 text-xs font-semibold text-[var(--brand-primary)] active:scale-95 transition-transform disabled:border-gray-200 disabled:text-gray-400"
-              >
-                <PenSquare className="h-4 w-4" />
-                Place Element box
-              </button>
-              <p className="mt-1.5 text-xs text-[var(--brand-primary)]">
-                {canPlaceBox
-                  ? 'Required — position the box where the Element will go on the photo.'
-                  : 'Enter the Width × Height above first — the box is shaped from them.'}
-              </p>
+            // Recovery: the box was cleared (or the placer dismissed) but the photo is kept and the
+            // box is compulsory. Show the photo with a prompt to re-place it, plus Retake. This is
+            // NOT the primary path — a fresh shot always auto-opens the placer.
+            <div className="overflow-hidden rounded-xl border border-amber-200">
+              {photoUrl && (
+                /* eslint-disable-next-line @next/next/no-img-element */
+                <img src={photoUrl} alt="Captured photo — box not yet placed" className="block h-auto w-full" />
+              )}
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-2 bg-amber-50 px-3 py-2.5 text-xs text-amber-800">
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                  {canPlaceBox
+                    ? 'The Element box is required.'
+                    : 'Enter the Width × Height above to place the required box.'}
+                </span>
+                <span className="ml-auto inline-flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={openMarkup}
+                    disabled={!canPlaceBox}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--brand-primary)] px-2.5 py-1 font-semibold text-[var(--brand-primary)] active:scale-95 transition-transform disabled:border-gray-200 disabled:text-gray-400 disabled:active:scale-100"
+                  >
+                    <PenSquare className="h-3.5 w-3.5" />
+                    Place box
+                  </button>
+                  <button
+                    type="button"
+                    onClick={retakePhoto}
+                    className="inline-flex shrink-0 items-center gap-1 font-semibold text-gray-600 active:scale-95 transition-transform"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Retake
+                  </button>
+                </span>
+              </div>
             </div>
           )}
         </div>
@@ -555,6 +640,7 @@ export function PosmCaptureCard({
           initial={markup}
           onSave={saveMarkup}
           onCancel={closeMarkup}
+          onRetake={retakePhoto}
         />
       )}
     </div>

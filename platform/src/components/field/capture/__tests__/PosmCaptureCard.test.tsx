@@ -1,27 +1,31 @@
 import { describe, it, expect, vi, afterEach, beforeAll, afterAll } from 'vitest';
 import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/react';
 import { PosmCaptureCard, type PosmTypeOption, type PosmCaptureState } from '../PosmCaptureCard';
+import { uploadMedia } from '@/lib/field/media-upload';
 
 // ── Child-component + IO mocks ───────────────────────────────────────────────
 // The real CameraCapture (getUserMedia) and ElementBoxPlacer (pointer/canvas) are not
 // drivable in jsdom, so we stub them with tiny buttons that invoke the same callbacks the
-// real components do: CameraCapture → onChange(file), ElementBoxPlacer → onSave(markup).
-// This lets us exercise the photo→box render transition deterministically.
+// real components do: CameraCapture → onChange(file), ElementBoxPlacer → onSave(markup)/onRetake().
+// This lets us exercise the new single-flow (shoot → placer auto-opens → Done) deterministically.
+// The mock reflects `disabled` on its shutter so the DIMENSION camera-gating is assertable.
 vi.mock('../CameraCapture', () => ({
-  CameraCapture: ({ value, onChange }: { value: File | null; onChange: (f: File | null) => void }) => (
+  CameraCapture: ({
+    onChange,
+    disabled,
+  }: {
+    value: File | null;
+    onChange: (f: File | null) => void;
+    disabled?: boolean;
+  }) => (
     <div data-testid="camera-capture">
       <button
         type="button"
+        disabled={disabled}
         onClick={() => onChange(new File(['x'], 'posm.jpg', { type: 'image/jpeg' }))}
       >
         mock-take-photo
       </button>
-      {/* The raw camera preview image — the thing that used to be shown alongside the
-          box-overlay. Present only while CameraCapture itself is rendered. */}
-      {value && (
-        // eslint-disable-next-line @next/next/no-img-element
-        <img data-testid="camera-raw-preview" src="blob:camera" alt="camera raw preview" />
-      )}
     </div>
   ),
 }));
@@ -29,11 +33,13 @@ vi.mock('../CameraCapture', () => ({
 vi.mock('../ElementBoxPlacer', () => ({
   ElementBoxPlacer: ({
     onSave,
+    onRetake,
     square,
     width,
     height,
   }: {
     onSave: (m: unknown) => void;
+    onRetake?: () => void;
     square?: boolean;
     width?: number;
     height?: number;
@@ -46,6 +52,11 @@ vi.mock('../ElementBoxPlacer', () => ({
       >
         mock-save-box
       </button>
+      {onRetake && (
+        <button type="button" onClick={onRetake}>
+          mock-placer-retake
+        </button>
+      )}
     </div>
   ),
 }));
@@ -141,99 +152,77 @@ describe('PosmCaptureCard — resubmit (pre-filled, editable) mode', () => {
   });
 });
 
-describe('PosmCaptureCard — single photo image once a box is placed', () => {
-  it('shows only the box-overlay image (not the camera preview) and exposes Retake/Edit/Clear', async () => {
-    render(
-      <PosmCaptureCard
-        slot={1}
-        posmTypes={TYPES}
-        onChange={vi.fn()}
-        initialPosmTypeId="gsb"
-        initialWidth={4}
-        initialHeight={2}
-      />,
-    );
+describe('PosmCaptureCard — single-flow capture (shoot → placer → Done)', () => {
+  it('DIMENSION: the shutter is disabled until a valid W×H is entered (with a hint)', async () => {
+    render(<PosmCaptureCard slot={1} posmTypes={TYPES} onChange={vi.fn()} />);
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'poster' } });
 
-    // Take a photo (mock CameraCapture) and wait for the upload to settle so the
-    // "Place Element box" affordance appears.
+    // No dims yet → the shutter is disabled and a one-line hint explains why.
+    expect(screen.getByText('mock-take-photo')).toBeDisabled();
+    expect(screen.getByText(/Enter the Width × Height above first/i)).toBeInTheDocument();
+    // Nothing captured, so the placer is NOT open.
+    expect(screen.queryByTestId('box-placer')).toBeNull();
+
+    // Enter a valid W×H → the shutter enables and the hint disappears.
+    fireEvent.change(screen.getByPlaceholderText('Width'), { target: { value: '4' } });
+    fireEvent.change(screen.getByPlaceholderText('Height'), { target: { value: '2' } });
+    await waitFor(() => expect(screen.getByText('mock-take-photo')).not.toBeDisabled());
+    expect(screen.queryByText(/Enter the Width × Height above first/i)).toBeNull();
+  });
+
+  it('DIMENSION: a shot AUTO-OPENS the placer (W×H-shaped, no "Place Element box" button) and Done makes the line ready', async () => {
+    const onChange = vi.fn();
+    render(<PosmCaptureCard slot={1} posmTypes={TYPES} onChange={onChange} />);
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'poster' } });
+    fireEvent.change(screen.getByPlaceholderText('Width'), { target: { value: '4' } });
+    fireEvent.change(screen.getByPlaceholderText('Height'), { target: { value: '2' } });
+
+    // Shoot → the box placer opens INSTANTLY, pre-shaped from the W×H. There is no separate
+    // "Place Element box" button / preview-then-open step.
     fireEvent.click(screen.getByText('mock-take-photo'));
-    const placeBtn = await screen.findByText('Place Element box');
+    const placer = await screen.findByTestId('box-placer');
+    expect(placer).toHaveAttribute('data-square', 'false');
+    expect(placer).toHaveAttribute('data-dims', '4x2');
+    expect(screen.queryByText('Place Element box')).toBeNull();
+    // While the placer owns the screen, the camera zone is gone.
+    expect(screen.queryByTestId('camera-capture')).toBeNull();
 
-    // BEFORE a box is placed: the camera preview IS shown (the raw image), and there is NO
-    // box-overlay image yet.
-    expect(screen.getByTestId('camera-capture')).toBeInTheDocument();
-    expect(screen.getByTestId('camera-raw-preview')).toBeInTheDocument();
-    expect(screen.queryByAltText('Captured photo with the Element box')).toBeNull();
-
-    // Open the placer and save a box.
-    fireEvent.click(placeBtn);
-    fireEvent.click(await screen.findByText('mock-save-box'));
-
+    // ONE Done → the box is saved; once the (mocked) upload settles the line is ready.
+    fireEvent.click(screen.getByText('mock-save-box'));
     await waitFor(() => {
-      expect(screen.getByAltText('Captured photo with the Element box')).toBeInTheDocument();
+      const line = lastReadyLine(onChange);
+      expect(line).toBeTruthy();
+      expect(line!.dimensions).toEqual({ width: 4, height: 2, unit: 'ft' });
     });
 
-    // The CameraCapture (and its raw preview) is now HIDDEN — so the photo is shown exactly once.
+    // Placed state: the photo with the box drawn over it + Retake / Edit box / Clear, shown once.
+    expect(screen.getByAltText('Captured photo with the Element box')).toBeInTheDocument();
+    expect(screen.queryByTestId('box-placer')).toBeNull();
     expect(screen.queryByTestId('camera-capture')).toBeNull();
-    expect(screen.queryByTestId('camera-raw-preview')).toBeNull();
-    const imgs = screen.getAllByRole('img');
-    expect(imgs).toHaveLength(1);
-    expect(imgs[0]).toHaveAttribute('alt', 'Captured photo with the Element box');
-
-    // All three controls are present on the single box-overlay image.
     expect(screen.getByRole('button', { name: /retake/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /edit/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /edit box/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /clear element box/i })).toBeInTheDocument();
   });
 
-  it('Retake discards the photo + box, bringing the camera capture zone back', async () => {
-    render(
-      <PosmCaptureCard
-        slot={1}
-        posmTypes={TYPES}
-        onChange={vi.fn()}
-        initialPosmTypeId="gsb"
-        initialWidth={4}
-        initialHeight={2}
-      />,
-    );
-
-    fireEvent.click(screen.getByText('mock-take-photo'));
-    fireEvent.click(await screen.findByText('Place Element box'));
-    fireEvent.click(await screen.findByText('mock-save-box'));
-    await screen.findByAltText('Captured photo with the Element box');
-
-    // Retake clears file + markup → CameraCapture reappears and the overlay image is gone.
-    fireEvent.click(screen.getByRole('button', { name: /retake/i }));
-    await waitFor(() => {
-      expect(screen.getByTestId('camera-capture')).toBeInTheDocument();
-    });
-    expect(screen.queryByAltText('Captured photo with the Element box')).toBeNull();
-  });
-});
-
-describe('PosmCaptureCard — measurement: UNIT vs DIMENSION', () => {
-  it('UNIT element hides the W×H input, uses a SQUARE box, and reports null dimensions', async () => {
+  it('UNIT: no W×H, the shutter is always enabled, the placer is a SQUARE box, and dimensions are null', async () => {
     const onChange = vi.fn();
     render(<PosmCaptureCard slot={1} posmTypes={TYPES} onChange={onChange} />);
 
-    // Pick the UNIT element → the Dimension (in Ft.) input disappears entirely.
     fireEvent.change(screen.getByRole('combobox'), { target: { value: 'sticker' } });
+    // The Dimension (in Ft.) input disappears entirely; no gating hint, shutter enabled.
     expect(screen.queryByPlaceholderText('Width')).toBeNull();
     expect(screen.queryByPlaceholderText('Height')).toBeNull();
     expect(screen.queryByText('Dimension (in Ft.)')).toBeNull();
+    expect(screen.getByText('mock-take-photo')).not.toBeDisabled();
+    expect(screen.queryByText(/Enter the Width × Height above first/i)).toBeNull();
 
-    // Take a photo; the box affordance appears and is enabled WITHOUT any dimensions (UNIT).
+    // Shoot → the placer opens with a SQUARE box.
     fireEvent.click(screen.getByText('mock-take-photo'));
-    const placeBtn = await screen.findByText('Place Element box');
-    expect(placeBtn.closest('button')).not.toBeDisabled();
+    const placer = await screen.findByTestId('box-placer');
+    expect(placer).toHaveAttribute('data-square', 'true');
 
-    // The placer is told to draw a SQUARE box (not a W×H-seeded one).
-    fireEvent.click(placeBtn);
-    expect(screen.getByTestId('box-placer')).toHaveAttribute('data-square', 'true');
+    // Done → the ready line carries null dimensions (UNIT elements send no W×H).
     fireEvent.click(screen.getByText('mock-save-box'));
-
-    // The ready line carries null dimensions (UNIT elements send no W×H).
     await waitFor(() => {
       const line = lastReadyLine(onChange);
       expect(line).toBeTruthy();
@@ -242,29 +231,85 @@ describe('PosmCaptureCard — measurement: UNIT vs DIMENSION', () => {
     });
   });
 
-  it('DIMENSION element keeps the W×H inputs and seeds the box from them (and gates the box on valid dims)', async () => {
-    render(<PosmCaptureCard slot={1} posmTypes={TYPES} onChange={vi.fn()} />);
+  it('Retake on the placed box clears the photo + box and returns to the camera zone', async () => {
+    render(
+      <PosmCaptureCard
+        slot={1}
+        posmTypes={TYPES}
+        onChange={vi.fn()}
+        initialPosmTypeId="gsb"
+        initialWidth={4}
+        initialHeight={2}
+      />,
+    );
 
-    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'poster' } });
-    expect(screen.getByPlaceholderText('Width')).toBeInTheDocument();
-    expect(screen.getByPlaceholderText('Height')).toBeInTheDocument();
-
-    // Photo taken but no dims yet → the box cannot be placed.
     fireEvent.click(screen.getByText('mock-take-photo'));
-    const placeBtn = await screen.findByText('Place Element box');
-    expect(placeBtn.closest('button')).toBeDisabled();
+    fireEvent.click(await screen.findByText('mock-save-box'));
+    await screen.findByAltText('Captured photo with the Element box');
 
-    // Enter dims → the box enables and is seeded as a DIMENSION (non-square) box.
-    fireEvent.change(screen.getByPlaceholderText('Width'), { target: { value: '4' } });
-    fireEvent.change(screen.getByPlaceholderText('Height'), { target: { value: '2' } });
-    await waitFor(() => expect(placeBtn.closest('button')).not.toBeDisabled());
-    fireEvent.click(placeBtn);
-    const placer = screen.getByTestId('box-placer');
-    expect(placer).toHaveAttribute('data-square', 'false');
-    expect(placer).toHaveAttribute('data-dims', '4x2');
+    fireEvent.click(screen.getByRole('button', { name: /retake/i }));
+    await waitFor(() => expect(screen.getByTestId('camera-capture')).toBeInTheDocument());
+    expect(screen.queryByAltText('Captured photo with the Element box')).toBeNull();
   });
 
-  it('over-max W×H shows an inline error and BLOCKS the line until dims are within the cap', async () => {
+  it('Retake inside the placer discards the just-shot photo and re-opens the camera zone', async () => {
+    render(
+      <PosmCaptureCard
+        slot={1}
+        posmTypes={TYPES}
+        onChange={vi.fn()}
+        initialPosmTypeId="gsb"
+        initialWidth={4}
+        initialHeight={2}
+      />,
+    );
+
+    fireEvent.click(screen.getByText('mock-take-photo'));
+    await screen.findByTestId('box-placer');
+
+    // The placer exposes a Retake (because the card passed onRetake) — it closes the placer and
+    // brings the camera zone back for a fresh shot.
+    fireEvent.click(screen.getByText('mock-placer-retake'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('box-placer')).toBeNull();
+      expect(screen.getByTestId('camera-capture')).toBeInTheDocument();
+    });
+  });
+
+  it('Clear drops the box (keeping the photo) into a recovery prompt, which can re-place the box', async () => {
+    const onChange = vi.fn();
+    render(
+      <PosmCaptureCard
+        slot={1}
+        posmTypes={TYPES}
+        onChange={onChange}
+        initialPosmTypeId="gsb"
+        initialWidth={4}
+        initialHeight={2}
+      />,
+    );
+
+    fireEvent.click(screen.getByText('mock-take-photo'));
+    fireEvent.click(await screen.findByText('mock-save-box'));
+    await screen.findByAltText('Captured photo with the Element box');
+    await waitFor(() => expect(lastReadyLine(onChange)).toBeTruthy());
+
+    // Clear → box gone, photo kept, recovery prompt shown, line no longer ready.
+    fireEvent.click(screen.getByRole('button', { name: /clear element box/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/The Element box is required/i)).toBeInTheDocument();
+      expect(latest(onChange).line).toBeNull();
+    });
+
+    // "Place box" re-opens the placer (still W×H-shaped); a new Done re-arms the line.
+    fireEvent.click(screen.getByRole('button', { name: /place box/i }));
+    fireEvent.click(await screen.findByText('mock-save-box'));
+    await waitFor(() => expect(lastReadyLine(onChange)).toBeTruthy());
+  });
+});
+
+describe('PosmCaptureCard — max-area cap', () => {
+  it('over-max W×H shows an inline error and BLOCKS the line (even with a placed box) until within the cap', async () => {
     const onChange = vi.fn();
     render(<PosmCaptureCard slot={1} posmTypes={TYPES} onChange={onChange} />);
 
@@ -276,19 +321,91 @@ describe('PosmCaptureCard — measurement: UNIT vs DIMENSION', () => {
     const err = await screen.findByTestId('posm-overmax-1');
     expect(err).toHaveTextContent('10 sq ft');
 
-    // Even with a photo + placed box, the line stays blocked while over the cap.
+    // Dims are still "valid" (positive), so the shutter is enabled and a box can be placed — but the
+    // line stays blocked by the cap.
+    expect(screen.getByText('mock-take-photo')).not.toBeDisabled();
     fireEvent.click(screen.getByText('mock-take-photo'));
-    fireEvent.click(await screen.findByText('Place Element box'));
-    fireEvent.click(screen.getByText('mock-save-box'));
+    fireEvent.click(await screen.findByText('mock-save-box'));
     await waitFor(() => expect(latest(onChange).line).toBeNull());
 
-    // Reduce to within the cap (4 × 2 = 8 ≤ 10) → the error clears and the line becomes ready.
+    // Reduce to within the cap (4 × 2 = 8 ≤ 10). The W×H change clears the stale-aspect box, so the
+    // error clears immediately but the line is NOT ready until the box is re-placed.
     fireEvent.change(screen.getByPlaceholderText('Height'), { target: { value: '2' } });
+    await waitFor(() => expect(screen.queryByTestId('posm-overmax-1')).toBeNull());
+    expect(latest(onChange).line).toBeNull(); // box was dropped by the W×H change
+    // Re-place the box (now within-cap) → the line becomes ready at the new dimensions.
+    fireEvent.click(screen.getByRole('button', { name: /place box/i }));
+    fireEvent.click(await screen.findByText('mock-save-box'));
     await waitFor(() => {
-      expect(screen.queryByTestId('posm-overmax-1')).toBeNull();
       const line = lastReadyLine(onChange);
       expect(line).toBeTruthy();
       expect(line!.dimensions).toEqual({ width: 4, height: 2, unit: 'ft' });
     });
+  });
+});
+
+describe('PosmCaptureCard — audit-fix coverage (W×H reset, gated re-place, stale-upload guard)', () => {
+  it('editing W×H after a box is placed drops the stale box and blocks the line until re-placed', async () => {
+    const onChange = vi.fn();
+    render(
+      <PosmCaptureCard slot={1} posmTypes={TYPES} onChange={onChange} initialPosmTypeId="poster" initialWidth={4} initialHeight={2} />,
+    );
+    fireEvent.click(screen.getByText('mock-take-photo'));
+    fireEvent.click(await screen.findByText('mock-save-box'));
+    await waitFor(() => expect(lastReadyLine(onChange)).toBeTruthy());
+
+    // Change Width → the placed box's aspect is now stale, so it is dropped (recovery), line blocked.
+    fireEvent.change(screen.getByPlaceholderText('Width'), { target: { value: '8' } });
+    await waitFor(() => {
+      expect(screen.queryByAltText('Captured photo with the Element box')).toBeNull();
+      expect(screen.getByText(/The Element box is required/i)).toBeInTheDocument();
+      expect(latest(onChange).line).toBeNull();
+    });
+  });
+
+  it('switching UNIT→DIMENSION after capture requires a W×H before the box can be re-placed (no silent no-op)', async () => {
+    render(<PosmCaptureCard slot={1} posmTypes={TYPES} onChange={vi.fn()} />);
+    // UNIT: shoot + place a square box.
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'sticker' } });
+    fireEvent.click(screen.getByText('mock-take-photo'));
+    fireEvent.click(await screen.findByText('mock-save-box'));
+    await screen.findByAltText('Captured photo with the Element box');
+
+    // Switch to a DIMENSION element → the type change clears the box; with no W×H yet the re-place is
+    // GATED: the prompt asks for W×H and "Place box" is DISABLED (not an enabled button that no-ops).
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'poster' } });
+    await waitFor(() => {
+      expect(screen.getByText(/Enter the Width × Height above to place the required box/i)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /place box/i })).toBeDisabled();
+    });
+    // Entering a valid W×H enables the re-place.
+    fireEvent.change(screen.getByPlaceholderText('Width'), { target: { value: '3' } });
+    fireEvent.change(screen.getByPlaceholderText('Height'), { target: { value: '3' } });
+    await waitFor(() => expect(screen.getByRole('button', { name: /place box/i })).not.toBeDisabled());
+  });
+
+  it('a slow upload from a RETAKEN photo cannot bind its stale media key onto the new photo', async () => {
+    const onChange = vi.fn();
+    const uploadMock = vi.mocked(uploadMedia);
+    let resolveA!: (v: Awaited<ReturnType<typeof uploadMedia>>) => void;
+    uploadMock
+      .mockImplementationOnce(() => new Promise((res) => { resolveA = res; })) // photo A — held open
+      .mockResolvedValueOnce({ key: 'key-B', quality: undefined }); // photo B — resolves promptly
+
+    render(
+      <PosmCaptureCard slot={1} posmTypes={TYPES} onChange={onChange} initialPosmTypeId="poster" initialWidth={4} initialHeight={2} />,
+    );
+    // Shoot A (its upload is held), Retake, then shoot B (upload resolves) and place its box.
+    fireEvent.click(screen.getByText('mock-take-photo'));
+    fireEvent.click(await screen.findByText('mock-placer-retake'));
+    await screen.findByTestId('camera-capture');
+    fireEvent.click(screen.getByText('mock-take-photo'));
+    fireEvent.click(await screen.findByText('mock-save-box'));
+    await waitFor(() => expect(lastReadyLine(onChange)?.photo.key).toBe('key-B'));
+
+    // The STALE A upload finally resolves — the sequence guard must DROP it (not overwrite B's key).
+    resolveA({ key: 'key-A-STALE', quality: undefined });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(lastReadyLine(onChange)?.photo.key).toBe('key-B');
   });
 });

@@ -19,7 +19,7 @@
  */
 
 import { useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import { Check, X, RotateCcw, Move } from 'lucide-react';
+import { Check, X, RotateCcw, Move, RefreshCw } from 'lucide-react';
 import {
   buildMarkup,
   clamp01,
@@ -51,6 +51,13 @@ interface ElementBoxPlacerProps {
   initial?: RecceMarkup | null;
   onSave: (markup: RecceMarkup | null) => void;
   onCancel: () => void;
+  /**
+   * Discard the photo + box and re-shoot. When provided (the recce single-flow), the placer shows a
+   * **Retake** control in place of Cancel and this is the ONE way out besides Done — there is no
+   * intermediate "placed, now decide" step. Escape still falls back to {@link onCancel}. When
+   * omitted, the placer keeps its plain Cancel button (other callers).
+   */
+  onRetake?: () => void;
 }
 
 /** Pull the first rect out of an existing markup (edit re-open) — else null to seed a default. */
@@ -59,7 +66,7 @@ function firstRect(m: RecceMarkup | null | undefined): MarkupRect | null {
   return s && s.type === 'rect' ? s : null;
 }
 
-export function ElementBoxPlacer({ imageUrl, width, height, square, initial, onSave, onCancel }: ElementBoxPlacerProps) {
+export function ElementBoxPlacer({ imageUrl, width, height, square, initial, onSave, onCancel, onRetake }: ElementBoxPlacerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
 
@@ -266,13 +273,23 @@ export function ElementBoxPlacer({ imageUrl, width, height, square, initial, onS
         >
           <RotateCcw className="h-5 w-5" /> Reset
         </button>
-        <button
-          type="button"
-          onClick={onCancel}
-          className="flex flex-col items-center justify-center gap-1 rounded-xl bg-white/10 py-3 text-xs font-semibold text-white active:scale-95 transition-transform"
-        >
-          <X className="h-5 w-5" /> Cancel
-        </button>
+        {onRetake ? (
+          <button
+            type="button"
+            onClick={onRetake}
+            className="flex flex-col items-center justify-center gap-1 rounded-xl bg-white/10 py-3 text-xs font-semibold text-white active:scale-95 transition-transform"
+          >
+            <RefreshCw className="h-5 w-5" /> Retake
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={onCancel}
+            className="flex flex-col items-center justify-center gap-1 rounded-xl bg-white/10 py-3 text-xs font-semibold text-white active:scale-95 transition-transform"
+          >
+            <X className="h-5 w-5" /> Cancel
+          </button>
+        )}
         <button
           type="button"
           onClick={done}

@@ -32,6 +32,16 @@ interface CameraCaptureProps {
   disabled?: boolean;
   /** Accessible label for the capture control. */
   label?: string;
+  /**
+   * Controlled auto-open trigger. When the parent flips this to `true`, the full-screen camera
+   * opens immediately (unless `disabled`) — used by the recce flow so "Retake" jumps straight back
+   * to a live shot instead of leaving the rep on a tap-to-open zone. The parent should reset it to
+   * `false` in {@link onAutoOpened}; opening the camera once per true-transition. Survives a remount
+   * (opens on mount when true), which is how Retake-from-the-placed-box reopens the camera.
+   */
+  autoOpen?: boolean;
+  /** Called right after an `autoOpen` was consumed, so the parent can reset `autoOpen` to false. */
+  onAutoOpened?: () => void;
 }
 
 type Facing = 'environment' | 'user';
@@ -58,6 +68,8 @@ export function CameraCapture({
   overlay,
   disabled = false,
   label = 'Take photo',
+  autoOpen = false,
+  onAutoOpened,
 }: CameraCaptureProps) {
   const [open, setOpen] = useState(false); // full-screen camera visible
   const [viewerOpen, setViewerOpen] = useState(false); // full-screen image lightbox visible
@@ -167,6 +179,21 @@ export function CameraCapture({
 
   // Release the camera if the component unmounts while open.
   useEffect(() => () => stopStream(), [stopStream]);
+
+  // Controlled auto-open: when the parent flips `autoOpen` true (e.g. after Retake), jump straight
+  // into the live camera, then tell the parent to reset the flag. Keeping a ref to the callback
+  // avoids re-firing on every parent re-render; the `autoOpen` edge is the only trigger. On a remount
+  // with `autoOpen` already true (Retake from the placed-box state unmounts+remounts this), it opens
+  // on mount — exactly the desired behaviour.
+  const onAutoOpenedRef = useRef(onAutoOpened);
+  useEffect(() => {
+    onAutoOpenedRef.current = onAutoOpened;
+  }, [onAutoOpened]);
+  useEffect(() => {
+    if (!autoOpen) return;
+    if (!disabled) openCamera();
+    onAutoOpenedRef.current?.();
+  }, [autoOpen, disabled, openCamera]);
 
   // A11y for both full-screen overlays: trap focus + restore on close (shared hook), and close
   // on Escape (the hook leaves Escape to the caller). Matches the auditor/ASM lightboxes.
