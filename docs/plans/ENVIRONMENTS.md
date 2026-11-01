@@ -167,8 +167,14 @@ if the API is made IAM-only, the frontend SA has `roles/run.invoker` on it.
 
 ## Status log (serving SHAs — keep current on every deploy/cutover)
 
-- **2026-10-31** — prod serving `caec0d8` (`kwalityvisibility.gifsy.in/version` confirms); staging serving
-  `1bb8863` on all three services (`posm-api-staging` `00056-w7n`, `posm-frontend-staging` `00056-92p`,
-  `posm-frontend-e2e` `00043-8vt`), api `/health` ok. `main` = `caec0d8` (= prod).
+- **2026-10-31 (cutover)** — **prod cut over to `0841784`** (`main == develop == 0841784`). Promoted
+  `caec0d8 → 0841784` (16 commits: distance-sort + batch #1 + batch #2 + the docs overhaul; runtime-
+  identical to the staging-verified `1bb8863`). The 2 additive migrations (`20261029120000_element_type_config`,
+  `20261030090000_recce_observed_outlet_name`) applied by `posm-migrate-prod-hwn82` (succeeded) before
+  the services rolled. Verified: `posm-api-prod` `00010-p6c` + `posm-frontend-prod` `00009-mfj` serve
+  `0841784` @100%, prod api `/health` ok, `kwalityvisibility.gifsy.in/version` = `0841784`. Pre-cutover
+  on-demand DB backup taken on the shared `opshub-db`.
+- **2026-10-31** — (pre-cutover) prod `caec0d8`; staging `1bb8863` on all three services
+  (`posm-api-staging` `00056-w7n`, `posm-frontend-staging` `00056-92p`, `posm-frontend-e2e` `00043-8vt`).
 - 2026-10-04: staging + production first deployed, seeded, login-verified (see GO-LIVE-OWNER-CHECKLIST).
 - 2026-10-01: topology scaffolded (workstream E).
