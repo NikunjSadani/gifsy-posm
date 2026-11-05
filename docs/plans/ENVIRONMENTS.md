@@ -167,6 +167,11 @@ if the API is made IAM-only, the frontend SA has `roles/run.invoker` on it.
 
 ## Status log (serving SHAs — keep current on every deploy/cutover)
 
+- **2026-11-05 (cutover)** — **prod cut over to `3a20459`** (`main == develop == 3a20459`). FE-only fix:
+  the field app's fixed bottom nav was hidden behind iOS Safari's toolbar on `/field/nearby` (`100vh`
+  → `100dvh`/`min-h-dvh`). **No migrations** (migrate job was a no-op). Verified: `posm-api-prod`
+  `00011-9sr` + `posm-frontend-prod` `00010-9ch` serve `3a20459` @100%, api `/health` ok,
+  `kwalityvisibility.gifsy.in/version` = `3a20459`.
 - **2026-10-31 (cutover)** — **prod cut over to `0841784`** (`main == develop == 0841784`). Promoted
   `caec0d8 → 0841784` (16 commits: distance-sort + batch #1 + batch #2 + the docs overhaul; runtime-
   identical to the staging-verified `1bb8863`). The 2 additive migrations (`20261029120000_element_type_config`,
