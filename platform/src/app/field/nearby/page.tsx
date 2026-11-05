@@ -131,7 +131,12 @@ export default function NearbyPage() {
   }, [visibleSites, selected]);
 
   return (
-    <div className="relative h-[calc(100vh_-_8rem)]">
+    // Fill the viewport between the sticky header and the fixed bottom nav. Uses dvh (the DYNAMIC
+    // viewport) not vh, so on iOS Safari the map shrinks when the bottom toolbar shows instead of
+    // running under it; the extra env(safe-area-inset-bottom) keeps the legend clear of the nav's
+    // home-indicator padding. 8.25rem = header (~4.5rem) + nav (~3.75rem) so the map's bottom edge
+    // meets the nav's top exactly rather than hiding a few px of tiles behind it.
+    <div className="relative" style={{ height: 'calc(100dvh - 8.25rem - env(safe-area-inset-bottom))' }}>
       <NearbyMap sites={visibleSites} userLocation={userLocation} onSelect={setSelected} selectedId={selected?.id ?? null} recenterKey={fixNonce} filter={filter} />
 
       {/* Recenter / locate control */}

@@ -32,7 +32,10 @@ const NAV: NavItem[] = [
 export default function FieldLayout({ children }: { children: React.ReactNode }) {
   return (
     <RequireAuth allowedRoles={[...FIELD_ROLES]}>
-      <div className="min-h-screen flex flex-col bg-gray-50">
+      {/* min-h-dvh (NOT the large 100vh): on iOS Safari 100vh ignores the visible bottom toolbar, which
+          anchors the fixed bottom nav BEHIND the toolbar. The dynamic viewport tracks the visible area so
+          the nav sits at the real bottom. */}
+      <div className="min-h-dvh flex flex-col bg-gray-50">
         <FieldHeader />
         <main
           className="flex-1 w-full max-w-md mx-auto"
