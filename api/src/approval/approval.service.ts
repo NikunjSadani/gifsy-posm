@@ -8,10 +8,11 @@ import {
 } from '@nestjs/common';
 import { Prisma, RejectReasonCode, RecceMode } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { ReportsService } from '../reports/reports.service';
+import { ListOutletReportDto } from '../reports/dto/list-outlet-report.dto';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { tenantScope } from '../common/tenant-scope';
 import { readMediaValue } from '../capture/visibility-types';
-import { streamXlsx, type HyperlinkCell } from '../common/xlsx';
 import {
   type DrilldownRecordItem,
   type ElementTypeCount,
@@ -21,8 +22,6 @@ import {
   recceLifecycleLabel,
   installLifecycleLabel,
   siteStatusLabel,
-  DRILLDOWN_XLSX_HEADERS,
-  drilldownXlsxRow,
 } from '../common/drilldown-record';
 import { ListRecceQueueDto } from './dto/list-recce-queue.dto';
 import { RejectRecceDto } from './dto/reject-recce.dto';
@@ -101,7 +100,12 @@ export interface ReccePosmQualityFlags {
  */
 @Injectable()
 export class ApprovalService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    // The approval-queue records export now reuses the shared full-column Outlet Execution Report
+    // builder (one 56-column contract across admin / vendor-HO / drill-down / records exports).
+    private readonly reports: ReportsService,
+  ) {}
 
   // ── Scoping helpers ──────────────────────────────────────────────────────────
 
@@ -701,26 +705,25 @@ export class ApprovalService {
   }
 
   /**
-   * The ENRICHED records drill-down for one stage as a streamed .xlsx (NO row cap). Same scope +
-   * predicate as {@link records} (via the shared {@link recordsPlan}), so an ASM export is
-   * territory-only and a tenant admin tenant-only. Rows are pulled in batches by a stable `id`
-   * cursor and written straight to the response. Columns = {@link DRILLDOWN_XLSX_HEADERS}.
+   * The records drill-down for one stage as a streamed .xlsx (NO row cap) — now the FULL 56-column
+   * Outlet Execution Report, confined to the OUTLETS the stage matches under THIS caller's scope.
+   * The stage's matched outlet ids are resolved via the SAME scoped {@link recordsPlan} as
+   * {@link records} (so scope + predicate can never diverge), then handed to the shared report
+   * builder, which ANDs its OWN tenant/vendor scope on top — the export can never exceed the stage's
+   * scope, and an empty match → `id in []` → a header-only sheet (never "export everything"). The
+   * install stage uses the installed-mode report (filters rows to installed recces); every other
+   * stage uses the recce-mode report. Filename + roles unchanged.
+   *
+   * (The thin {@link drilldownXlsxRow}/{@link DRILLDOWN_XLSX_HEADERS} path stays in
+   * common/drilldown-record for any non-outlet surface, but is no longer used for THIS export.)
    */
-  recordsXlsx(user: JwtPayload, q: RecordsQueryDto): StreamableFile {
+  async recordsXlsx(user: JwtPayload, q: RecordsQueryDto): Promise<StreamableFile> {
     const plan = this.recordsPlan(user, q.stage);
-    let cursorId: string | undefined;
-    let exhausted = false;
-
-    const nextBatch = async (): Promise<Record<string, string | HyperlinkCell>[]> => {
-      if (exhausted) return [];
-      const items = await this.recordsXlsxBatch(plan, cursorId);
-      if (items.length < ApprovalService.XLSX_BATCH) exhausted = true;
-      if (items.length > 0) cursorId = items[items.length - 1].id;
-      return items.map(drilldownXlsxRow);
-    };
-
+    const siteIds = await this.resolveStageSiteIds(plan);
+    const mode = q.stage === RecordsStage.INSTALLED ? 'installed' : 'recce';
+    const reportQ = { mode } as ListOutletReportDto;
     return new StreamableFile(
-      streamXlsx({ sheetName: 'Drill-down', headers: [...DRILLDOWN_XLSX_HEADERS], nextBatch }),
+      this.reports.outletExecutionXlsxStream(user, reportQ, { siteIds }),
       {
         type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         disposition: `attachment; filename="posm-records-${q.stage}.xlsx"`,
@@ -728,39 +731,33 @@ export class ApprovalService {
     );
   }
 
-  private static readonly XLSX_BATCH = 500;
-
-  private async recordsXlsxBatch(
+  /**
+   * The DISTINCT outlet (Site) ids the stage matches under the caller's scope — the exact set handed
+   * to the report builder's `siteIds` narrowing. The outlet stage yields the site ids directly; the
+   * recce / install stages yield the siteIds of the matched records. Scope rides the plan's own
+   * `where`, so this can never exceed the drill-down's confinement.
+   */
+  private async resolveStageSiteIds(
     plan: ReturnType<ApprovalService['recordsPlan']>,
-    cursorId: string | undefined,
-  ): Promise<DrilldownRecordItem[]> {
-    const paging = {
-      take: ApprovalService.XLSX_BATCH,
-      orderBy: { id: 'asc' as const },
-      ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
-    };
+  ): Promise<Set<string>> {
     if (plan.kind === 'site') {
-      const rows = await this.prisma.site.findMany({
-        where: plan.where,
-        select: ApprovalService.SITE_DRILL_SELECT,
-        ...paging,
-      });
-      return rows.map((s) => this.siteItem(s));
+      const rows = await this.prisma.site.findMany({ where: plan.where, select: { id: true } });
+      return new Set(rows.map((r) => r.id));
     }
     if (plan.kind === 'install') {
       const rows = await this.prisma.installation.findMany({
         where: plan.where,
-        select: ApprovalService.INSTALL_DRILL_SELECT,
-        ...paging,
+        select: { siteId: true },
+        distinct: ['siteId'],
       });
-      return rows.map((i) => this.installItem(i));
+      return new Set(rows.map((r) => r.siteId));
     }
     const rows = await this.prisma.recce.findMany({
       where: plan.where,
-      select: ApprovalService.RECCE_DRILL_SELECT,
-      ...paging,
+      select: { siteId: true },
+      distinct: ['siteId'],
     });
-    return rows.map((r) => this.recceItem(r));
+    return new Set(rows.map((r) => r.siteId));
   }
 
   /**

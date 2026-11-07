@@ -11,11 +11,11 @@ import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import {
   Search, SlidersHorizontal, ShieldCheck, RefreshCw, ChevronLeft, ChevronRight,
-  MapPin, User, AlertTriangle, ChevronRight as Arrow,
+  MapPin, User, AlertTriangle, Replace, ChevronRight as Arrow,
 } from 'lucide-react';
 import { Spinner } from '@/components/ui/spinner';
 import { pageCount } from '@/components/audit/pagination';
-import { fetchHoQueue, type HoQueueItem } from '@/lib/ho-review/api';
+import { fetchHoQueue, kindLabel, type HoQueueItem } from '@/lib/ho-review/api';
 import { reasonLabel } from '@/lib/audit/api';
 import { formatDateTime } from '@/lib/utils';
 
@@ -68,7 +68,7 @@ export default function HoReviewQueuePage() {
         <div>
           <h1 className="text-xl font-bold text-gray-900">HO review</h1>
           <p className="text-sm text-gray-500 mt-0.5">
-            Audit-rejected installations escalated for Head-Office review.
+            Audit rejections and auditor element-changes awaiting Head-Office review.
             {!loading && !error && (
               <> {' · '}{total} pending{totalPages > 1 && ` · page ${page} of ${totalPages}`}</>
             )}
@@ -165,9 +165,22 @@ export default function HoReviewQueuePage() {
               >
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <p className="text-sm font-bold text-gray-900 truncate">
-                      {item.site.name} <span className="font-mono text-xs text-gray-400">{item.site.code}</span>
-                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-sm font-bold text-gray-900 truncate">
+                        {item.site.name} <span className="font-mono text-xs text-gray-400">{item.site.code}</span>
+                      </p>
+                      {/* Distinguish an element-change (reclassify) item from an audit-reject escalation. */}
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+                          item.kind === 'RECLASSIFY'
+                            ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                            : 'bg-amber-50 text-amber-700 border border-amber-200'
+                        }`}
+                      >
+                        {item.kind === 'RECLASSIFY' ? <Replace className="h-3 w-3" /> : <AlertTriangle className="h-3 w-3" />}
+                        {kindLabel(item.kind)}
+                      </span>
+                    </div>
                     <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-gray-500">
                       {item.site.town && (
                         <span className="inline-flex items-center gap-1"><MapPin className="h-3 w-3" />{item.site.town}</span>
@@ -175,18 +188,39 @@ export default function HoReviewQueuePage() {
                       {item.submittedBy && (
                         <span className="inline-flex items-center gap-1"><User className="h-3 w-3" />By {item.submittedBy.name}</span>
                       )}
-                      {item.auditedAt && <span>Rejected {formatDateTime(item.auditedAt)}</span>}
+                      {item.kind === 'RECLASSIFY'
+                        ? item.reclassifyProposedBy && (
+                            <span className="inline-flex items-center gap-1">
+                              <Replace className="h-3 w-3" />Proposed by {item.reclassifyProposedBy.name}
+                            </span>
+                          )
+                        : item.auditedAt && <span>Rejected {formatDateTime(item.auditedAt)}</span>}
                     </div>
-                    {item.auditRejection.reasonCode && (
-                      <div className="mt-2 inline-flex items-start gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-semibold text-amber-800">
-                        <AlertTriangle className="h-3.5 w-3.5 mt-px shrink-0" />
-                        <span>
-                          Auditor: {reasonLabel(item.auditRejection.reasonCode)}
-                          {item.auditRejection.reason && (
-                            <span className="font-normal text-amber-700"> — {item.auditRejection.reason}</span>
-                          )}
-                        </span>
+
+                    {item.kind === 'RECLASSIFY' ? (
+                      <div className="mt-2 rounded-lg border border-indigo-200 bg-indigo-50 px-2 py-1 text-[11px] font-semibold text-indigo-800">
+                        {item.compare
+                          .filter((row) => row.proposedPosmType)
+                          .map((row) => (
+                            <div key={row.installPosmId}>
+                              Element {row.slotNo}:{' '}
+                              <span className="line-through font-normal text-indigo-600">{row.posmType.name}</span>{' '}
+                              → <span>{row.proposedPosmType?.name}</span>
+                            </div>
+                          ))}
                       </div>
+                    ) : (
+                      item.auditRejection.reasonCode && (
+                        <div className="mt-2 inline-flex items-start gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-semibold text-amber-800">
+                          <AlertTriangle className="h-3.5 w-3.5 mt-px shrink-0" />
+                          <span>
+                            Auditor: {reasonLabel(item.auditRejection.reasonCode)}
+                            {item.auditRejection.reason && (
+                              <span className="font-normal text-amber-700"> — {item.auditRejection.reason}</span>
+                            )}
+                          </span>
+                        </div>
+                      )
                     )}
                   </div>
                   <Arrow className="h-5 w-5 text-gray-300 shrink-0 mt-0.5" />

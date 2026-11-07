@@ -1,28 +1,29 @@
 /**
- * outlet-execution.helper.ts — the PURE column contract + row builder for the admin "Recce Report"
- * (curated redesign, 2026-10-24; supersedes the flat 39-column string sheet). No Nest/Prisma imports
- * so it is trivially unit-testable; the service loads the Sites with the right includes and hands
- * each one here.
+ * outlet-execution.helper.ts — the PURE column contract + row builder for the Outlet Execution
+ * Report. No Nest/Prisma imports so it is trivially unit-testable; the service loads the Sites with
+ * the right includes and hands each one here.
  *
- * NEW CONTRACT — the report is now a `{ columns: ReportColumn[], rows: ReportRow[] }` pair the FE
- * table renders verbatim. A row's `cells` is a map keyed by the column `key`; each cell is a small
- * discriminated union ({@link Cell}) so the FE can render text, a toned status chip, or a tappable
- * photo (with its geotag) without re-deriving anything. One ROW PER RECCE (unchanged grain):
+ * COLUMN OVERHAUL (2026-11-06): the report is now ONE fixed ~56-column layout (the owner's
+ * `Book3` contract — see docs/plans/REPORT-COLUMNS-AND-AUDIT-RECLASSIFY-PLAN.md §2). The same
+ * builder feeds the admin xlsx, the vendor-HO xlsx (fleet-scoped, same endpoint), the analytics
+ * drill-down xlsx (which delegates here) AND the ASM approval-queue records export. There is no
+ * longer a separate "recce" vs "installed" column set — every row carries both the recce columns
+ * and the installation columns, blank when that stage has not happened.
+ *
+ * A row's `cells` is a map keyed by the column `key`; each cell is a small discriminated union
+ * ({@link Cell}) so the FE can render text, a toned status chip, or a tappable photo (with its
+ * geotag) without re-deriving anything. One ROW PER RECCE (unchanged grain):
  *   - an app-only outlet (1 app recce)       → 1 row;
  *   - an outlet with 1 app + N manual recces → 1 + N rows (outlet-identity cells repeat; each row's
  *                                                element + status cells are THAT recce's own facts);
  *   - an outlet with NO recce yet            → still 1 row (a neutral "Not started" recce status).
  *
- * Column ORDER is the order of {@link CURATED_COLUMNS}; the FE reads that array for the header. The
- * EXCEL-ONLY `audit` group (excelOnly:true) carries the approval audit trail — the FE table skips
- * those columns, but the .xlsx export includes them so the download is a self-contained audit record.
+ * Column ORDER is the order of {@link CURATED_COLUMNS}; the FE reads that array for the header.
  */
 
 // ── Column + cell contract (authoritative — the FE builds to this verbatim) ────────────────────
 
-/** The display group a column belongs to (drives the FE's grouped header). `install` is the
- *  installed-variant group (appended after the element groups, before `overall`); it is absent from
- *  the recce-mode column set. */
+/** The display group a column belongs to (drives the FE's grouped header). */
 export type ColumnGroup =
   | 'outlet'
   | 'location'
@@ -33,12 +34,13 @@ export type ColumnGroup =
   | 'overall'
   | 'audit';
 
-/** The report variant. `recce` = the original recce report; `installed` = the installed variant that
- *  adds the per-element install status + photo, the install metadata and the install audit trail. */
+/** The report variant. Retained for signature compatibility with the service / PPT export; both
+ *  values now resolve to the SAME full column layout (see {@link columnsForMode}). `installed`
+ *  additionally filters the ROWS to recces that have an installation (see
+ *  {@link buildOutletExecutionRows}). */
 export type ReportMode = 'recce' | 'installed';
 
-/** One column of the report. `pinned` freezes the outlet identity to the left; `excelOnly` columns
- *  are omitted by the on-screen table but ALWAYS written to the .xlsx export. */
+/** One column of the report. */
 export interface ReportColumn {
   key: string;
   label: string;
@@ -71,99 +73,97 @@ export interface ReportRow {
   cells: Record<string, Cell>;
 }
 
-/** The curated column set, in display order + group. (The FE renders exactly this.) */
+/**
+ * The ONE ordered column contract (owner's Book3 spec §2). Applies verbatim to the admin / vendor-HO
+ * / analytics-drill-down xlsx AND the repointed ASM approval-queue export. Per-element recce columns,
+ * then the installation columns, then the approval/audit trail, then the per-element photo links.
+ */
 export const CURATED_COLUMNS: ReportColumn[] = [
-  // Outlet identity — pinned left.
-  { key: 'outletCode', label: 'Outlet Code', group: 'outlet', pinned: true },
-  { key: 'outletName', label: 'Outlet Name', group: 'outlet', pinned: true },
-  // Location. `outletStatus` (the outlet-master status chip) sits first here, immediately after the
-  // pinned identity, so it reads right next to the outlet — WITHOUT un-pinning the identity group
-  // (adding a non-pinned column to the `outlet` group would flip that group off `pinned`).
+  // Outlet master identity + geography.
+  { key: 'region', label: 'Region', group: 'outlet' },
+  { key: 'state', label: 'State', group: 'outlet' },
+  { key: 'cluster', label: 'Cluster', group: 'outlet' },
+  { key: 'asmId', label: 'ASM Id', group: 'outlet' },
+  { key: 'rsCode', label: 'RS Code', group: 'outlet' },
+  { key: 'rsName', label: 'RS Name', group: 'outlet' },
+  { key: 'outletCode', label: 'Outlet Code', group: 'outlet' },
+  { key: 'outletName', label: 'Outlet Name', group: 'outlet' },
+  { key: 'nameToPrint', label: 'Name to be Printed', group: 'outlet' },
   { key: 'outletStatus', label: 'Outlet Status', group: 'location' },
-  { key: 'town', label: 'Town', group: 'location' },
-  { key: 'state', label: 'State', group: 'location' },
-  { key: 'rs', label: 'RS', group: 'location' },
+  { key: 'lat', label: 'Lat', group: 'location' },
+  { key: 'lng', label: 'Long', group: 'location' },
+  { key: 'outletUploadDate', label: 'Outlet Upload Date', group: 'location' },
   { key: 'vendor', label: 'Vendor', group: 'location' },
-  // Profile.
-  { key: 'outletType', label: 'Outlet Type', group: 'profile' },
   { key: 'source', label: 'Source', group: 'profile' },
-  { key: 'recceDate', label: 'Recce Date', group: 'profile' },
-  { key: 'promoter', label: 'Promoter ID', group: 'profile' },
-  // Element 1.
-  { key: 'el1Type', label: 'Element 1', group: 'element1' },
-  { key: 'el1Dims', label: 'Element 1 W×H', group: 'element1' },
-  { key: 'el1RecceStatus', label: 'Element 1 Status', group: 'element1' },
-  { key: 'el1Photo', label: 'Element 1 Image', group: 'element1' },
-  // Element 2.
-  { key: 'el2Type', label: 'Element 2', group: 'element2' },
-  { key: 'el2Dims', label: 'Element 2 W×H', group: 'element2' },
-  { key: 'el2RecceStatus', label: 'Element 2 Status', group: 'element2' },
-  { key: 'el2Photo', label: 'Element 2 Image', group: 'element2' },
-  // Overall. `activityStatus` sits next to `recceStatus` — the execution-pipeline rollup (see
-  // activityStatusCell). In installed mode the `install` group is spliced in BEFORE `recceStatus`,
-  // so these two stay together at the end of the on-screen groups.
-  { key: 'recceStatus', label: 'Recce Status', group: 'overall' },
-  { key: 'activityStatus', label: 'Activity Status', group: 'overall' },
-  // Audit trail — EXCEL ONLY (FE table skips these; the .xlsx includes them).
-  { key: 'capturedOn', label: 'Captured On', group: 'audit', excelOnly: true },
-  { key: 'asmApprovedBy', label: 'ASM Approved By', group: 'audit', excelOnly: true },
-  { key: 'asmApprovedOn', label: 'ASM Approved On', group: 'audit', excelOnly: true },
-  { key: 'hoApprovedBy', label: 'HO Approved By', group: 'audit', excelOnly: true },
-  { key: 'hoApprovedOn', label: 'HO Approved On', group: 'audit', excelOnly: true },
+  { key: 'recceStatus', label: 'Recce Status', group: 'profile' },
+  // Element 1 — recce.
+  { key: 'el1Type', label: 'Element 1 Recce', group: 'element1' },
+  { key: 'el1Dims', label: 'Element 1 Dimm (LXH) / Unit', group: 'element1' },
+  { key: 'el1TotalDimm', label: 'Element 1 Total Dimm(sqft)/unit', group: 'element1' },
+  { key: 'el1RecceDate', label: 'Element 1 Recce Date', group: 'element1' },
+  { key: 'el1RecceLatLong', label: 'Element 1 Recce Lat Long', group: 'element1' },
+  { key: 'el1RecceId', label: 'Element 1 Recce ID', group: 'element1' },
+  // Element 2 — recce.
+  { key: 'el2Type', label: 'Element 2 Recce', group: 'element2' },
+  { key: 'el2Dims', label: 'Element 2 Dimm (LXH) / Unit', group: 'element2' },
+  { key: 'el2TotalDimm', label: 'Element 2 Total Dimm(sqft)/unit', group: 'element2' },
+  { key: 'el2RecceDate', label: 'Element 2 Recce Date', group: 'element2' },
+  { key: 'el2RecceLatLong', label: 'Element 2 Recce Lat Long', group: 'element2' },
+  { key: 'el2RecceId', label: 'Element 2 Recce ID', group: 'element2' },
+  // Installation.
+  { key: 'installStatus', label: 'Installation Status', group: 'install' },
+  { key: 'el1InstallDate', label: 'Element 1 Installation Date', group: 'install' },
+  { key: 'el1InstallLatLong', label: 'Element 1 Installation Lat Long', group: 'install' },
+  { key: 'el1InstallId', label: 'Element 1 Installation ID', group: 'install' },
+  { key: 'el2InstallDate', label: 'Element 2 Installation Date', group: 'install' },
+  { key: 'el2InstallLatLong', label: 'Element 2 Installation Lat Long', group: 'install' },
+  { key: 'el2InstallId', label: 'Element 2 Installation ID', group: 'install' },
+  // Variation distances (recce photo ↔ outlet; install photo ↔ recce).
+  { key: 'el1RecceVar', label: 'Element 1 Recce Variation Distance', group: 'install' },
+  { key: 'el2RecceVar', label: 'Element 2 Recce Variation Distance', group: 'install' },
+  { key: 'el1InstallVar', label: 'Element 1 Installation Variation Distance', group: 'install' },
+  { key: 'el2InstallVar', label: 'Element 2 Installation Variation Distance', group: 'install' },
+  // Approval / audit trail.
+  { key: 'asmApprovalDate', label: 'ASM Approval Date', group: 'audit' },
+  { key: 'asmApprovedBy', label: 'ASM Approved By', group: 'audit' },
+  { key: 'hoApprovalDate', label: 'HO Approval Date', group: 'audit' },
+  { key: 'hoApprovalBy', label: 'HO Approval By', group: 'audit' },
+  { key: 'auditApprovalDate', label: 'Audit Approval Date', group: 'audit' },
+  { key: 'auditApprovalBy', label: 'Audit Approval By', group: 'audit' },
+  { key: 'auditStatus', label: 'Audit Status', group: 'audit' },
+  { key: 'el1Audited', label: 'Element 1 Audited', group: 'audit' },
+  { key: 'el2Audited', label: 'Element 2 Audited', group: 'audit' },
+  { key: 'installHoApprovalDate', label: 'Install HO Approval Date', group: 'audit' },
+  { key: 'installHoApprovalBy', label: 'Install HO Approval By', group: 'audit' },
+  // Overall.
+  { key: 'directInstall', label: 'Direct Installation', group: 'overall' },
+  { key: 'remarks', label: 'Remarks', group: 'overall' },
+  // Per-element photo links (trailing, matching the spec's "Image Link", split per element).
+  { key: 'el1RecceImage', label: 'Element 1 Recce Image', group: 'element1' },
+  { key: 'el2RecceImage', label: 'Element 2 Recce Image', group: 'element2' },
+  { key: 'el1InstallImage', label: 'Element 1 Install Image', group: 'install' },
+  { key: 'el2InstallImage', label: 'Element 2 Install Image', group: 'install' },
 ];
 
 /**
- * The installed-variant columns — a new `install` group inserted BEFORE the `overall` column, with
- * per-element install status + photo, then the install metadata (date / installer / audit status /
- * before↔after geo). Element 1/2 map to the recce POSM slots 1/2 (install photo via the 1:1
- * InstallPosm linked to each ReccePosm).
+ * The column contract. Both modes now return the SAME full layout {@link CURATED_COLUMNS}
+ * (the report is always the full layout). The `mode` is kept only for call-site compatibility
+ * (and to drive the row filter in {@link buildOutletExecutionRows}).
  */
-export const INSTALL_COLUMNS: ReportColumn[] = [
-  { key: 'el1InstallStatus', label: 'Element 1 Install', group: 'install' },
-  { key: 'el1InstallPhoto', label: 'Element 1 Install Image', group: 'install' },
-  { key: 'el2InstallStatus', label: 'Element 2 Install', group: 'install' },
-  { key: 'el2InstallPhoto', label: 'Element 2 Install Image', group: 'install' },
-  { key: 'installDate', label: 'Install Date', group: 'install' },
-  { key: 'installer', label: 'Installer ID', group: 'install' },
-  { key: 'auditStatus', label: 'Audit Status', group: 'install' },
-  // HO override outcome — read INDEPENDENTLY of `auditStatus` (the auditor verdict). An auditor-
-  // rejected-then-HO-accepted install shows a red "Audit rejected" here AND a green "HO approved".
-  { key: 'installHoStatus', label: 'Install HO Review', group: 'install' },
-  { key: 'beforeAfterGeo', label: 'Before/After Geo', group: 'install' },
-];
-
-/** The install audit trail — EXCEL ONLY, appended to the `audit` group after the recce approvers. */
-export const INSTALL_AUDIT_COLUMNS: ReportColumn[] = [
-  { key: 'installAuditedBy', label: 'Install Audited By', group: 'audit', excelOnly: true },
-  { key: 'installAuditedOn', label: 'Install Audited On', group: 'audit', excelOnly: true },
-  { key: 'installHoReviewedBy', label: 'Install HO Reviewed By', group: 'audit', excelOnly: true },
-  { key: 'installHoReviewedOn', label: 'Install HO Reviewed On', group: 'audit', excelOnly: true },
-];
-
-/**
- * The column contract for a given mode. `recce` → exactly {@link CURATED_COLUMNS} (unchanged).
- * `installed` → the same, with the `install` group spliced in right before the `overall` column and
- * the install audit columns appended after the recce audit trail.
- */
-export function columnsForMode(mode: ReportMode): ReportColumn[] {
-  if (mode !== 'installed') return CURATED_COLUMNS;
-  const out: ReportColumn[] = [];
-  for (const col of CURATED_COLUMNS) {
-    if (col.key === 'recceStatus') out.push(...INSTALL_COLUMNS); // install group → before `overall`
-    out.push(col);
-    if (col.key === 'hoApprovedOn') out.push(...INSTALL_AUDIT_COLUMNS); // after the recce audit trail
-  }
-  return out;
+export function columnsForMode(_mode: ReportMode): ReportColumn[] {
+  return CURATED_COLUMNS;
 }
 
 // ── Minimal source shapes (a subset of the Prisma includes the service passes) ────────────────
 
 export interface RepPosmType {
   name: string | null;
+  /** DIMENSION (W×H) vs UNIT (count only) — drives the "Total Dimm(sqft)/unit" derivation. */
+  measurement?: string | null;
 }
-/** The installed-POSM photo linked 1:1 to its ReccePosm (installed mode only). Optional so recce-mode
- *  fixtures/queries can omit it entirely. */
+/** The installed-POSM photo linked 1:1 to its ReccePosm. Optional so recce-only fixtures can omit it. */
 export interface RepInstallPosm {
+  id?: string;
   photo: unknown; // MediaValue { key, geo? }
   captureLat?: unknown;
   captureLng?: unknown;
@@ -173,37 +173,35 @@ export interface RepInstallPosm {
 export interface RepReccePosm {
   slotNo: number;
   posmType: RepPosmType | null;
-  dimensions: unknown; // {width,height,unit} entered by the rep
+  /** Snapshot of the AS-RECCED type name, set the first time an auditor reclassifies the element. When
+   *  present it feeds "Element N Recce" (what the rep originally recced); `posmType.name` then carries
+   *  the corrected/audited type for "Element N Audited". Null = never reclassified. */
+  originalElementName?: string | null;
+  dimensions: unknown; // {width,height,unit} entered by the rep, or null for a UNIT element
   photo: unknown; // MediaValue { key, geo? }
-  /** The normalised on-image install-area annotation (rect/path, 0..1). Read by the PPT export and the
-   *  on-screen report (the recce photo cell + lightbox draw the box); the xlsx path ignores it.
-   *  Optional so pure fixtures can omit it. */
+  /** The normalised on-image install-area annotation (rect/path, 0..1). The recce photo cell + the
+   *  lightbox draw the box; the xlsx path ignores it. Optional so pure fixtures can omit it. */
   markup?: unknown;
-  /** The install photo that fulfils this recce element (installed mode). Null/absent when the element
-   *  has not been installed yet. */
+  /** The install photo that fulfils this recce element. Null/absent when not installed yet. */
   installPosm?: RepInstallPosm | null;
 }
-/** One installation of a recce (installed mode only). Optional on RepRecce so recce-mode omits it. */
+/** One installation of a recce. Optional on RepRecce (null until the outlet is installed). */
 export interface RepInstallation {
-  // `status` + `hoReviewStatus` are the ONLY fields the recce-report lean select loads (and all the
-  // activity-status rollup reads). The rest are loaded only by the installed-mode include, so they are
-  // OPTIONAL — a recce-mode read of one is then a compile error, not a silent runtime `undefined`.
   status: string; // SUBMITTED | AUDIT_APPROVED | AUDIT_REJECTED
   capturedAt?: Date | string | null;
   receivedAt?: Date | string | null;
   submittedBy?: { promoterCode: string | null } | null; // the installer (VENDOR_FIELD)
   auditedBy?: { name: string | null } | null;
   auditedAt?: Date | string | null;
-  /**
-   * The HO/Admin escalation outcome, ORTHOGONAL to `status`. On an audit REJECT the row escalates to
-   * HO and `status` stays AUDIT_REJECTED while this moves PENDING → APPROVED/REJECTED — so the report
-   * must surface it INDEPENDENTLY of the auditor verdict (see {@link installHoStatusCell}). NONE =
-   * not escalated (auditor approved / not yet audited). Optional so recce-mode fixtures can omit it.
-   */
-  hoReviewStatus?: string | null; // NONE | PENDING | APPROVED | REJECTED
-  /** The HO/Admin reviewer (install HO-override audit trail). Prefers `name`, falls back to promoterCode. */
+  rejectionReasonCode?: string | null;
+  rejectionReason?: string | null;
+  /** HO/Admin escalation outcome, ORTHOGONAL to `status` (NONE | PENDING | APPROVED | REJECTED). */
+  hoReviewStatus?: string | null;
   hoReviewedBy?: { name?: string | null; promoterCode?: string | null } | null;
   hoReviewedAt?: Date | string | null;
+  hoRejectionReason?: string | null;
+  /** Direct-install flag — drives the "Direct Installation" column (Yes/No). */
+  isDirect?: boolean | null;
 }
 export interface RepRecce {
   id: string;
@@ -211,38 +209,48 @@ export interface RepRecce {
   recceMode: string;
   status: string;
   hoReviewStatus: string;
+  /** Outlet name as observed by the rep at recce time → "Name to be Printed" (falls back to site). */
+  observedOutletName?: string | null;
   capturedAt: Date | string | null;
   receivedAt: Date | string | null;
-  /** Representative capture geotag (Prisma Decimal | number | null). PPT export GPS-link fallback
-   *  when a photo carries no geo. Optional so pure fixtures can omit it. */
+  /** Representative capture geotag (Prisma Decimal | number | null). Optional (pure fixtures). */
   captureLat?: unknown;
   captureLng?: unknown;
-  // Approval audit stamps (for the excel-only audit group).
+  // Approval audit stamps.
   reviewedAt: Date | string | null;
   hoReviewedAt: Date | string | null;
+  rejectionReasonCode?: string | null;
+  rejectionReason?: string | null;
+  hoRejectionReasonCode?: string | null;
+  hoRejectionReason?: string | null;
   submittedBy: { promoterCode: string | null } | null;
   approvedBy: { name: string | null } | null;
   hoReviewedBy: { name: string | null } | null;
   posms: (RepReccePosm & { id: string })[];
-  /** The installation fulfilling this recce (installed mode). Null/absent until the outlet is
-   *  installed; the installed report filters to recces that HAVE one. */
+  /** The installation fulfilling this recce. Null/absent until the outlet is installed. */
   installation?: RepInstallation | null;
 }
 export interface RepSite {
   id: string;
   code: string;
   name: string;
-  town: string | null;
-  state: string | null;
+  region?: string | null;
+  state?: string | null;
+  cluster?: string | null;
+  town?: string | null;
   rsCode: string | null;
   rsName: string | null;
-  channel: string | null;
-  /** The vendor (fleet) servicing this outlet — the "Vendor" report column + filter dimension.
-   *  Optional so pure fixtures can omit it; the service always includes it (null when unassigned). */
+  /** External ASM identifier (owner-supplied passthrough) → the "ASM Id" column. */
+  asmIdCode?: string | null;
+  channel?: string | null;
+  /** Outlet reference geotag (the geo-fence anchor) → "Lat"/"Long" + recce variation distance. */
+  lat?: unknown;
+  lng?: unknown;
+  /** Outlet-master create time → "Outlet Upload Date". */
+  createdAt?: Date | string | null;
+  /** The vendor (fleet) servicing this outlet. Optional (pure fixtures); null when unassigned. */
   vendor?: { name: string | null } | null;
-  /** The outlet-master status (SiteStatus — today ACTIVE | INACTIVE; SUSPENDED handled defensively
-   *  for the future). Drives the "Outlet Status" column. Optional so pure fixtures can omit it (then
-   *  the cell reads a neutral "Unknown"); the service loads it as a Site scalar. */
+  /** The outlet-master status (SiteStatus). Optional (pure fixtures → neutral "Unknown"). */
   status?: string | null;
   /** All recces for the outlet (1 app + N manual). Each becomes one report row. */
   recces: RepRecce[];
@@ -270,9 +278,22 @@ export function fmtDateTime(d: Date | string | null | undefined): string {
   return `${g('day')}-${g('month')}-${g('year')} ${g('hour')}:${g('minute')}`;
 }
 
+/** Deterministic IST calendar date ("DD-MM-YYYY"), or "" when absent/invalid. */
+export function fmtDate(d: Date | string | null | undefined): string {
+  if (!d) return '';
+  const date = typeof d === 'string' ? new Date(d) : d;
+  if (Number.isNaN(date.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit', month: '2-digit', year: 'numeric',
+  }).formatToParts(date);
+  const g = (t: string) => parts.find((p) => p.type === t)?.value ?? '';
+  return `${g('day')}-${g('month')}-${g('year')}`;
+}
+
 /**
  * Format a stored ReccePosm `dimensions` JSON ({width,height,unit}) as "{w} × {h} {unit}". Returns
- * 'NA' when dimensions are absent / malformed / branding-not-required (no numeric width+height).
+ * 'NA' when dimensions are absent / malformed / a UNIT element (no numeric width+height).
  */
 export function dimsLabel(dims: unknown): string {
   if (dims && typeof dims === 'object' && !Array.isArray(dims)) {
@@ -287,12 +308,46 @@ export function dimsLabel(dims: unknown): string {
   return 'NA';
 }
 
-/** Read {key, lat?, lng?} out of a stored MediaValue (bare key string OR {key, geo}), defensively. */
-export function readPhoto(photo: unknown): { key: string; lat?: number; lng?: number } {
+/** Linear conversion → feet for every dimension unit (mirrors recce.service AREA_UNIT_TO_FT). */
+const AREA_UNIT_TO_FT: Record<string, number> = {
+  ft: 1, feet: 1, foot: 1,
+  in: 1 / 12, inch: 1 / 12, inches: 1 / 12,
+  cm: 0.0328084, mm: 0.00328084,
+  m: 3.28084, meter: 3.28084, metre: 3.28084,
+};
+
+/**
+ * "Total Dimm(sqft)/unit" — for a DIMENSION element the total area in square feet (W×H normalised to
+ * feet, mirroring the recce max-area math), rounded to 2 dp; for a UNIT element the unit count ("1"
+ * per element line — a UNIT element stores no dimensions). "" when nothing renderable.
+ */
+export function totalDimmLabel(dimensions: unknown, measurement: string | null | undefined): string {
+  if (measurement === 'UNIT') return '1'; // one unit per element line (UNIT stores no W×H)
+  if (dimensions && typeof dimensions === 'object' && !Array.isArray(dimensions)) {
+    const d = dimensions as Record<string, unknown>;
+    const w = num(d.width);
+    const h = num(d.height);
+    if (w != null && h != null) {
+      const unit = typeof d.unit === 'string' ? d.unit.trim().toLowerCase() : 'ft';
+      const factor = AREA_UNIT_TO_FT[unit] ?? 1; // default to feet for an unknown/blank unit
+      const sqft = w * factor * (h * factor);
+      return String(Math.round(sqft * 100) / 100);
+    }
+  }
+  return '';
+}
+
+/**
+ * Read {key, lat?, lng?, capturedAt?} out of a stored MediaValue (bare key string OR {key, geo}),
+ * defensively. `capturedAt` is the photo's own shutter time (ISO string) when the geo carried one.
+ */
+export function readPhoto(
+  photo: unknown,
+): { key: string; lat?: number; lng?: number; capturedAt?: string } {
   if (typeof photo === 'string') return { key: photo };
   if (photo && typeof photo === 'object') {
     const key = (photo as { key?: unknown }).key;
-    const out: { key: string; lat?: number; lng?: number } = {
+    const out: { key: string; lat?: number; lng?: number; capturedAt?: string } = {
       key: typeof key === 'string' ? key : '',
     };
     const geo = (photo as { geo?: unknown }).geo;
@@ -301,22 +356,68 @@ export function readPhoto(photo: unknown): { key: string; lat?: number; lng?: nu
       const lng = num((geo as { lng?: unknown }).lng);
       if (lat != null) out.lat = lat;
       if (lng != null) out.lng = lng;
+      const capturedAt = (geo as { capturedAt?: unknown }).capturedAt;
+      if (typeof capturedAt === 'string' && capturedAt.trim()) out.capturedAt = capturedAt;
     }
     return out;
   }
   return { key: '' };
 }
 
+/** A "lat, lng" label (6 dp each), or "" when either coordinate is absent. */
+export function geoLatLngLabel(lat: unknown, lng: unknown): string {
+  const la = num(lat);
+  const ln = num(lng);
+  if (la == null || ln == null) return '';
+  return `${la.toFixed(6)}, ${ln.toFixed(6)}`;
+}
+
+/** A single coordinate formatted to 6 dp (the "Lat"/"Long" columns), or "" when absent. */
+export function coordLabel(v: unknown): string {
+  const n = num(v);
+  return n == null ? '' : n.toFixed(6);
+}
+
+/**
+ * Great-circle distance (metres) between an outlet reference point and a photo's geotag, or null
+ * when any coordinate is missing. Used for the per-element Recce Variation Distance.
+ */
+export function haversineMeters(
+  siteLat: unknown,
+  siteLng: unknown,
+  photoGeo: { lat?: number; lng?: number } | null | undefined,
+): number | null {
+  const lat1 = num(siteLat);
+  const lng1 = num(siteLng);
+  const lat2 = photoGeo ? num(photoGeo.lat) : null;
+  const lng2 = photoGeo ? num(photoGeo.lng) : null;
+  if (lat1 == null || lng1 == null || lat2 == null || lng2 == null) return null;
+  const R = 6_371_000; // metres
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+/** A distance in metres → "<n> m" (1 dp), or "" when null. */
+function metresLabel(m: number | null): string {
+  return m == null ? '' : `${m.toFixed(1)} m`;
+}
+
 // ── Cell constructors ───────────────────────────────────────────────────────────────────────
 
 const text = (v: string | null | undefined): Cell => ({ t: 'text', v: v ?? '' });
 const empty = (): Cell => ({ t: 'empty' });
+const statusCell = (v: string, tone: StatusTone): Cell => ({ t: 'status', v, tone });
 
 /**
  * A `photo` cell (auth-gated view path, same shape the approval/analytics services build), or
  * `empty` when there is no stored key. The geotag (lat/lng) rides along when the photo carried one.
  * `markup` (RECCE photos only) is attached ONLY when present, so an install / un-annotated photo
- * cell stays byte-identical to before (no `markup` key) — the FE then draws no box over it.
+ * cell stays identical to before (no `markup` key) — the FE then draws no box over it.
  */
 function photoCell(photo: unknown, markup?: unknown): Cell {
   const { key, lat, lng } = readPhoto(photo);
@@ -334,129 +435,121 @@ function photoCell(photo: unknown, markup?: unknown): Cell {
 
 /**
  * The outlet-master status chip (Site.status). ACTIVE → green "Active"; INACTIVE → neutral
- * "Inactive"; SUSPENDED → red "Suspended" (a future SiteStatus value, mapped defensively — today
- * the schema only has ACTIVE/INACTIVE). An absent/unknown status → neutral "Unknown" (never a crash).
+ * "Inactive"; SUSPENDED → red "Suspended" (future value, mapped defensively). Absent/unknown →
+ * neutral "Unknown" (never a crash).
  */
 export function outletStatusCell(status: string | null | undefined): Cell {
   switch (status) {
     case 'ACTIVE':
-      return { t: 'status', v: 'Active', tone: 'approved' };
+      return statusCell('Active', 'approved');
     case 'INACTIVE':
-      return { t: 'status', v: 'Inactive', tone: 'neutral' };
+      return statusCell('Inactive', 'neutral');
     case 'SUSPENDED':
-      return { t: 'status', v: 'Suspended', tone: 'rejected' };
+      return statusCell('Suspended', 'rejected');
     default:
-      return { t: 'status', v: status && status.trim() ? status.trim() : 'Unknown', tone: 'neutral' };
+      return statusCell(status && status.trim() ? status.trim() : 'Unknown', 'neutral');
   }
 }
 
 /**
- * The outlet's execution-pipeline position for the row's OWN recce, as a one-glance rollup chip —
- * the FURTHEST stage reached along:
- *   Not started → Recce submitted → ASM approved → HO approved → Installed → Audited
- * A recce that was REJECTED and went no further reads "Recce rejected"; an installation the auditor
- * rejected AND HO upheld reads the terminal "Install rejected".
- *
- * ⚠️ INTERPRETATION: the owner specified "activity status" only loosely; this reads it as the furthest
- * pipeline milestone. Labels are kept clean + literal so the ladder is trivial to re-order/re-label.
- * Install state is read from the recce's own `installation` (loaded in BOTH modes — a lean
- * status/hoReviewStatus select on the recce report, the full relation in installed mode), so an
- * installed/audited outlet rolls up correctly even on the recce report.
+ * The Recce Status label (owner's vocabulary): Not started (no recce) / Pending (SUBMITTED, awaiting
+ * ASM — an APP recce still in the ASM stage) / In-process (awaiting HO — hoReviewStatus PENDING) /
+ * Approved (HO signed off) / Rejected.
  */
-export function activityStatusCell(recce: RepRecce | null): Cell {
-  if (!recce) return { t: 'status', v: 'Not started', tone: 'neutral' };
-  const inst = recce.installation ?? null;
-  if (inst) {
-    // "Audited" once the install is audit-approved OR HO-overruled to approved.
-    if (inst.status === 'AUDIT_APPROVED' || inst.hoReviewStatus === 'APPROVED')
-      return { t: 'status', v: 'Audited', tone: 'approved' };
-    // Terminal fail — the auditor rejected AND HO upheld the rejection. A distinct rung so the recce
-    // report (where this is the ONLY install signal in the row) can't read a dead install as in-flight.
-    if (inst.status === 'AUDIT_REJECTED' && inst.hoReviewStatus === 'REJECTED')
-      return { t: 'status', v: 'Install rejected', tone: 'rejected' };
-    // Otherwise the install exists but isn't signed off yet (SUBMITTED / audit-rejected-pending-HO).
-    return { t: 'status', v: 'Installed', tone: 'pending' };
-  }
-  // No installation yet — the recce stage it has reached.
-  if (recce.status === 'REJECTED') return { t: 'status', v: 'Recce rejected', tone: 'rejected' };
-  if (recce.hoReviewStatus === 'APPROVED') return { t: 'status', v: 'HO approved', tone: 'approved' };
-  if (recce.status === 'APPROVED') return { t: 'status', v: 'ASM approved', tone: 'pending' };
-  return { t: 'status', v: 'Recce submitted', tone: 'pending' };
+export function recceStatusLabel(recce: RepRecce | null): string {
+  if (!recce) return 'Not started';
+  if (recce.status === 'REJECTED') return 'Rejected';
+  if (recce.hoReviewStatus === 'APPROVED') return 'Approved';
+  if (recce.hoReviewStatus === 'PENDING') return 'In-process';
+  return 'Pending'; // SUBMITTED, awaiting ASM (hoReviewStatus NONE)
 }
 
-/**
- * Per-element recce approval chip for a PRESENT element; `empty` when the slot has no element.
- * Recce approval is PER-RECCE (not per-element) today, so Element 1 & 2 always read the same chip
- * — they only diverge on the future installed report. This mirrors {@link recceStatusCell}'s
- * status+hoReviewStatus nuance so an ASM-approved-but-HO-pending recce reads amber "ASM approved"
- * here too, instead of a premature green "Approved" while the overall status still says "ASM approved".
- */
-function elementStatusCell(recce: RepRecce | null, present: boolean): Cell {
-  if (!recce || !present) return empty();
-  if (recce.status === 'REJECTED') return { t: 'status', v: 'Rejected', tone: 'rejected' };
-  if (recce.status === 'APPROVED' && recce.hoReviewStatus === 'APPROVED')
-    return { t: 'status', v: 'Approved', tone: 'approved' }; // HO sign-off — terminal good
-  if (recce.status === 'APPROVED') return { t: 'status', v: 'ASM approved', tone: 'pending' }; // awaiting HO
-  return { t: 'status', v: 'Submitted', tone: 'pending' }; // SUBMITTED
-}
-
-/**
- * The overall recce-lifecycle chip. Neutral "Not started" when the outlet has no recce; otherwise
- * Rejected → "HO approved" (terminal good) → "ASM approved" (mid-pipeline, awaiting HO) → "Submitted".
- * A MANUAL recce (no ASM stage) reads "HO approved" once HO signs off, "Submitted" before that.
- */
+/** The Recce Status chip (label + tone). */
 export function recceStatusCell(recce: RepRecce | null): Cell {
-  if (!recce) return { t: 'status', v: 'Not started', tone: 'neutral' };
-  if (recce.status === 'REJECTED') return { t: 'status', v: 'Rejected', tone: 'rejected' };
-  if (recce.hoReviewStatus === 'APPROVED') return { t: 'status', v: 'HO approved', tone: 'approved' };
-  if (recce.status === 'APPROVED') return { t: 'status', v: 'ASM approved', tone: 'pending' };
-  return { t: 'status', v: 'Submitted', tone: 'pending' }; // SUBMITTED, HO not yet approved
+  const v = recceStatusLabel(recce);
+  const tone: StatusTone =
+    v === 'Approved' ? 'approved' : v === 'Rejected' ? 'rejected' : v === 'Not started' ? 'neutral' : 'pending';
+  return statusCell(v, tone);
+}
+
+/** The Installation Status chip: "Installed" when the recce has an installation, else "Not installed". */
+export function installStatusCell(inst: RepInstallation | null | undefined): Cell {
+  return inst
+    ? statusCell('Installed', 'approved')
+    : statusCell('Not installed', 'pending');
 }
 
 /**
- * Per-element INSTALL status chip (installed mode). "Installed" (green) when the element has an
- * install photo; "Not installed" (amber) when the recce element exists but has no install yet;
- * `empty` when the slot has no recce element at all.
+ * The Audit Status label (owner's vocabulary): "" when there is no installation; Pending (SUBMITTED,
+ * awaiting audit); Audit Completed (AUDIT_APPROVED); Rejected (AUDIT_REJECTED).
  */
-export function elementInstallStatusCell(elementPresent: boolean, installed: boolean): Cell {
-  if (!elementPresent) return { t: 'empty' };
-  return installed
-    ? { t: 'status', v: 'Installed', tone: 'approved' }
-    : { t: 'status', v: 'Not installed', tone: 'pending' };
+export function auditStatusLabel(inst: RepInstallation | null | undefined): string {
+  if (!inst) return '';
+  if (inst.status === 'AUDIT_APPROVED') return 'Audit Completed';
+  if (inst.status === 'AUDIT_REJECTED') return 'Rejected';
+  return 'Pending'; // SUBMITTED
+}
+
+/** The Audit Status chip (empty when no installation). */
+export function auditStatusCell(inst: RepInstallation | null | undefined): Cell {
+  if (!inst) return empty();
+  const v = auditStatusLabel(inst);
+  const tone: StatusTone = v === 'Audit Completed' ? 'approved' : v === 'Rejected' ? 'rejected' : 'pending';
+  return statusCell(v, tone);
+}
+
+/** Human labels for the controlled reject-reason vocabulary (keeps "POSM" casing). */
+const REJECT_REASON_LABELS: Record<string, string> = {
+  BLURRY: 'Blurry',
+  WRONG_SITE: 'Wrong Site',
+  POSM_NOT_VISIBLE: 'POSM not visible',
+  GEO_MISMATCH: 'Geo Mismatch',
+  DUPLICATE_PHOTO: 'Duplicate Photo',
+  WRONG_POSM: 'Wrong POSM',
+  DIMENSIONS_MISMATCH: 'Dimensions Mismatch',
+  OTHER: 'Other',
+};
+
+/** A reject reason → its human label: the coded label preferred, else the free-text note, else "". */
+function reasonText(code: string | null | undefined, free: string | null | undefined): string {
+  if (code && REJECT_REASON_LABELS[code]) return REJECT_REASON_LABELS[code];
+  if (code && code.trim()) return code.trim();
+  return (free ?? '').trim();
 }
 
 /**
- * The installation audit chip (installed mode): AUDIT_REJECTED → red "Audit rejected",
- * AUDIT_APPROVED → green "Audited", else (SUBMITTED) → amber "Submitted". `empty` with no installation.
+ * The "Remarks" column — every ACTIVE rejection reason across the stages, each tagged with its stage,
+ * joined by "; ". e.g. "Audit: Wrong POSM". Empty when nothing is currently rejected.
  */
-export function installAuditStatusCell(inst: RepInstallation | null | undefined): Cell {
-  if (!inst) return { t: 'empty' };
-  if (inst.status === 'AUDIT_REJECTED') return { t: 'status', v: 'Audit rejected', tone: 'rejected' };
-  if (inst.status === 'AUDIT_APPROVED') return { t: 'status', v: 'Audited', tone: 'approved' };
-  return { t: 'status', v: 'Submitted', tone: 'pending' };
-}
-
-/**
- * The install HO-override chip (installed mode) — the SECOND, independent axis next to
- * {@link installAuditStatusCell}. `hoReviewStatus` is orthogonal to `status`: an auditor-rejected
- * install that HO overrules keeps `status = AUDIT_REJECTED` (so `auditStatus` still reads red "Audit
- * rejected") while THIS reads green "HO approved" — the two columns read side by side, honouring the
- * schema contract that Audit Status and HO Approval Status are shown independently.
- *   APPROVED → green "HO approved"; PENDING → amber "HO review pending"; REJECTED → red "HO rejected";
- *   NONE / not escalated → neutral "Not escalated"; no installation → empty.
- */
-export function installHoStatusCell(inst: RepInstallation | null | undefined): Cell {
-  if (!inst) return { t: 'empty' };
-  switch (inst.hoReviewStatus) {
-    case 'APPROVED':
-      return { t: 'status', v: 'HO approved', tone: 'approved' };
-    case 'PENDING':
-      return { t: 'status', v: 'HO review pending', tone: 'pending' };
-    case 'REJECTED':
-      return { t: 'status', v: 'HO rejected', tone: 'rejected' };
-    default: // NONE / undefined — not escalated to HO
-      return { t: 'status', v: 'Not escalated', tone: 'neutral' };
+export function remarksLabel(
+  recce: RepRecce | null,
+  installation: RepInstallation | null | undefined,
+): string {
+  const parts: string[] = [];
+  // FIX 5: only emit a stage segment when that stage actually has a reason text. An HO-stage recce
+  // reject sets status=REJECTED with the reason in the HO fields (recce-level reasonCode/reason null),
+  // so the recce branch below would otherwise push a dangling "Recce:" alongside the real "HO: …".
+  if (recce) {
+    if (recce.status === 'REJECTED') {
+      const r = reasonText(recce.rejectionReasonCode, recce.rejectionReason);
+      if (r) parts.push(`Recce: ${r}`);
+    }
+    if (recce.hoReviewStatus === 'REJECTED') {
+      const r = reasonText(recce.hoRejectionReasonCode, recce.hoRejectionReason);
+      if (r) parts.push(`HO: ${r}`);
+    }
   }
+  if (installation) {
+    if (installation.status === 'AUDIT_REJECTED') {
+      const r = reasonText(installation.rejectionReasonCode, installation.rejectionReason);
+      if (r) parts.push(`Audit: ${r}`);
+    }
+    if (installation.hoReviewStatus === 'REJECTED') {
+      const r = reasonText(null, installation.hoRejectionReason);
+      if (r) parts.push(`Install HO: ${r}`);
+    }
+  }
+  return parts.join('; ');
 }
 
 /** A reviewer's display name — `name` preferred, promoterCode as fallback, "" when neither. */
@@ -468,42 +561,19 @@ export function reviewerLabel(
 }
 
 /**
- * The before↔after geo summary: "<distance> m" + the geo-fence verdict ("Geo-fence pass"/"fail"),
- * joined with " · ". "" when the install posm is absent or carries neither datum (a null geoFenceOk
- * means unverifiable, so no verdict is shown).
- */
-export function beforeAfterGeoLabel(ip: RepInstallPosm | null | undefined): string {
-  if (!ip) return '';
-  const parts: string[] = [];
-  const d = num(ip.distanceFromRecce);
-  // Round to 1 dp (like the lat/lng displays) so a raw Decimal/float never renders as e.g. "3.19999 m".
-  if (d != null) parts.push(`${d.toFixed(1)} m`);
-  if (ip.geoFenceOk === true) parts.push('Geo-fence pass');
-  else if (ip.geoFenceOk === false) parts.push('Geo-fence fail');
-  return parts.join(' · ');
-}
-
-/**
  * A browser-supplied origin is trusted for building an xlsx hyperlink only when it is a plausible
- * bare `http(s)://host[:port]` — scheme + authority, no path / query / fragment / whitespace. This
- * is NOT an allow-list (the backend can't know the public origin — it sits behind the Next proxy),
- * just a sanity guard so a malformed / injected value never lands in a cell's link target.
+ * bare `http(s)://host[:port]` — scheme + authority, no path / query / fragment / whitespace.
  */
 export function isPlausibleOrigin(origin: unknown): origin is string {
   if (typeof origin !== 'string') return false;
-  // scheme + authority, with at most a single trailing slash (normalised away by the caller). No
-  // path segment, query or fragment — those mark a crafted value, not a browser's own origin.
   return /^https?:\/\/[^/\s?#]+\/?$/.test(origin.trim());
 }
 
 /**
  * Build the .xlsx photo hyperlink target. Excel cannot resolve a relative URL, so when the FE passes
  * its own `origin` (validated by {@link isPlausibleOrigin}) this returns an ABSOLUTE link on the
- * public app origin and the `/api` surface — `<origin>/api/media/view?key=…` — which a user already
- * logged in to that app, in the same browser, can click straight from Excel: the request is same-
- * origin so the session cookie rides along, and the `/api`→`/v1` proxy injects the bearer. The
- * `/v1`→`/api` remap mirrors the FE's `reportMediaSrc`. With no / an invalid origin it DEGRADES to
- * the original relative `viewPath` (not clickable from Excel, but never a crash or a bad absolute URL).
+ * public app origin and the `/api` surface — `<origin>/api/media/view?key=…`. With no / an invalid
+ * origin it DEGRADES to the original relative `viewPath`.
  */
 export function mediaHyperlinkTarget(viewPath: string, origin: unknown): string {
   const p = (viewPath ?? '').trim();
@@ -523,20 +593,11 @@ export function sourceLabel(recce: RepRecce | null): string {
   return recce.recceMode === 'MANUAL' ? 'Manual' : 'App';
 }
 
-/** "<rsCode> — <rsName>" (code preferred, name appended when present); either alone, or "". */
-export function rsLabel(rsCode: string | null, rsName: string | null): string {
-  const code = rsCode?.trim() ?? '';
-  const name = rsName?.trim() ?? '';
-  if (code && name) return `${code} — ${name}`;
-  return code || name;
-}
-
 // ── The row builder ─────────────────────────────────────────────────────────────────────────
 
 /**
- * Deterministic row order within an outlet: the APP recce first (so an app-only outlet renders the
- * exact same single row as before), then MANUAL recces oldest-first by `receivedAt` (server time,
- * always present), with `id` as the final tiebreaker so paging can never skip or duplicate a row.
+ * Deterministic row order within an outlet: the APP recce first, then MANUAL recces oldest-first by
+ * `receivedAt`, with `id` as the final tiebreaker so paging can never skip or duplicate a row.
  */
 function recceSortKey(r: RepRecce): [number, number, string] {
   const modeRank = r.recceMode === 'MANUAL' ? 1 : 0; // APP before MANUAL
@@ -551,15 +612,12 @@ function recceSortKey(r: RepRecce): [number, number, string] {
  * `installed` mode: ONE ROW PER RECCE THAT HAS AN INSTALLATION — recces without an installation are
  * filtered out, so an outlet with no installed recce yields zero rows.
  *
- * Rows are ordered by {@link recceSortKey}.
+ * `onlyRecceIds` (optional, record-strict): keep only rows for these recce ids (the analytics
+ * drill-down status tiles). When set, a no-recce outlet contributes NO row.
  */
 export function buildOutletExecutionRows(
   site: RepSite,
   mode: ReportMode = 'recce',
-  // Optional RECORD-STRICT filter: keep only rows for these recce ids. Used by the analytics
-  // drill-down export so a status tile (e.g. "Rejected recces") yields EXACTLY its matched recces,
-  // not every recce at those outlets. When set, a no-recce outlet contributes NO row (no synthetic
-  // "Not started" row). Absent → the full per-recce report (what the Recce Report screen renders).
   onlyRecceIds?: ReadonlySet<string>,
 ): ReportRow[] {
   let recces = [...site.recces].sort((a, b) => {
@@ -574,8 +632,6 @@ export function buildOutletExecutionRows(
     recces = recces.filter((r) => !!r.installation);
     return recces.map((r) => buildRecceRow(site, r, mode));
   }
-  // A no-recce outlet gets one "Not started" row ONLY in the full report — never when record-filtering
-  // (a status-tile export lists matched recces, not a synthetic Not-started row for an unmatched site).
   if (recces.length === 0) return onlyRecceIds ? [] : [buildRecceRow(site, null, mode)];
   return recces.map((r) => buildRecceRow(site, r, mode));
 }
@@ -583,89 +639,101 @@ export function buildOutletExecutionRows(
 /**
  * Build one report row for a single recce of a site (or `null` for a no-recce outlet). Every
  * per-recce cell reflects the row's OWN recce — never a sibling's. Element 1/2 map to recce POSM
- * slots 1/2. In `installed` mode the row additionally carries the `install` group cells + the
- * excel-only install audit trail; in `recce` mode the cells are exactly as before (no install keys).
+ * slots 1/2, each with its own InstallPosm (1:1). The row carries ALL 56 columns; installation /
+ * approval cells are blank when that stage has not happened.
  */
-export function buildRecceRow(site: RepSite, recce: RepRecce | null, mode: ReportMode = 'recce'): ReportRow {
-  // Recce POSMs indexed by slot (1 / 2).
+export function buildRecceRow(
+  site: RepSite,
+  recce: RepRecce | null,
+  _mode: ReportMode = 'recce',
+): ReportRow {
   const bySlot = new Map<number, RepReccePosm & { id: string }>();
   for (const p of recce?.posms ?? []) bySlot.set(p.slotNo, p);
 
-  const recceDate = recce ? fmtDateTime(recce.capturedAt ?? recce.receivedAt) : '';
-  // ASM audit: the approver relation is set ONLY on ASM approve (reject stamps reviewedAt but no
-  // approvedById), so its presence gates the "ASM Approved By/On" pair — blank for rejects + manual.
+  const inst = recce?.installation ?? null;
+
+  // ASM audit: the approver relation is set ONLY on ASM approve, so its presence gates the ASM
+  // pair — blank for rejects + manual. HO audit: the HO reviewer relation is set on approve AND
+  // reject, so gate the HO pair on an APPROVED outcome specifically.
   const asmApproved = !!recce?.approvedBy;
-  // HO audit: the HO reviewer relation is set on BOTH approve and reject, so gate the "HO Approved
-  // By/On" pair on an APPROVED outcome specifically.
   const hoApproved = recce?.hoReviewStatus === 'APPROVED';
+  // Install audit / install-HO pairs: gate on a terminal outcome.
+  const installAudited =
+    !!inst?.auditedBy && (inst.status === 'AUDIT_APPROVED' || inst.status === 'AUDIT_REJECTED');
+  const installHoApproved = inst?.hoReviewStatus === 'APPROVED';
 
   const cells: Record<string, Cell> = {
+    // Outlet master identity + geography.
+    region: text(site.region),
+    state: text(site.state),
+    cluster: text(site.cluster),
+    asmId: text(site.asmIdCode),
+    rsCode: text(site.rsCode),
+    rsName: text(site.rsName),
     outletCode: text(site.code),
     outletName: text(site.name),
+    nameToPrint: text((recce?.observedOutletName ?? '').trim() || site.name),
     outletStatus: outletStatusCell(site.status),
-    town: text(site.town),
-    state: text(site.state),
-    rs: text(rsLabel(site.rsCode, site.rsName)),
+    lat: text(coordLabel(site.lat)),
+    lng: text(coordLabel(site.lng)),
+    outletUploadDate: text(fmtDate(site.createdAt ?? null)),
     vendor: text(site.vendor?.name),
-    outletType: text(site.channel),
     source: recce ? text(sourceLabel(recce)) : empty(),
-    recceDate: recce ? text(recceDate) : empty(),
-    promoter: recce ? text(recce.submittedBy?.promoterCode) : empty(),
     recceStatus: recceStatusCell(recce),
-    // The execution-pipeline rollup (both modes). Reads the recce's own installation (lean-loaded on
-    // the recce report), so an installed/audited outlet rolls up past the recce stages here too.
-    activityStatus: activityStatusCell(recce),
-    // Audit trail (excel-only).
-    capturedOn: recce ? text(recceDate) : empty(),
+    // Installation + approval/audit trail.
+    installStatus: installStatusCell(inst),
+    asmApprovalDate: asmApproved ? text(fmtDateTime(recce!.reviewedAt)) : empty(),
     asmApprovedBy: asmApproved ? text(recce!.approvedBy?.name) : empty(),
-    asmApprovedOn: asmApproved ? text(fmtDateTime(recce!.reviewedAt)) : empty(),
-    hoApprovedBy: hoApproved ? text(recce!.hoReviewedBy?.name) : empty(),
-    hoApprovedOn: hoApproved ? text(fmtDateTime(recce!.hoReviewedAt)) : empty(),
+    hoApprovalDate: hoApproved ? text(fmtDateTime(recce!.hoReviewedAt)) : empty(),
+    hoApprovalBy: hoApproved ? text(recce!.hoReviewedBy?.name) : empty(),
+    auditApprovalDate: installAudited ? text(fmtDateTime(inst!.auditedAt ?? null)) : empty(),
+    auditApprovalBy: installAudited ? text(inst!.auditedBy?.name) : empty(),
+    auditStatus: auditStatusCell(inst),
+    installHoApprovalDate: installHoApproved ? text(fmtDateTime(inst!.hoReviewedAt ?? null)) : empty(),
+    installHoApprovalBy: installHoApproved ? text(reviewerLabel(inst!.hoReviewedBy)) : empty(),
+    directInstall: inst ? text(inst.isDirect ? 'Yes' : 'No') : empty(),
+    remarks: text(remarksLabel(recce, inst)),
   };
 
-  // Per-element (slot 1 / slot 2) cells.
+  // Per-element (slot 1 / slot 2) recce + install cells.
   for (const slot of [1, 2]) {
     const rp = bySlot.get(slot) ?? null;
     const present = rp !== null;
     const k = `el${slot}`;
-    cells[`${k}Type`] = present ? text(rp!.posmType?.name) : empty();
-    cells[`${k}Dims`] = present ? text(dimsLabel(rp!.dimensions)) : empty();
-    cells[`${k}RecceStatus`] = elementStatusCell(recce, present);
-    // RECCE photo carries its markup so the FE draws the element-placement box over it.
-    cells[`${k}Photo`] = present ? photoCell(rp!.photo, rp!.markup) : empty();
-  }
+    const recceGeo = present ? readPhoto(rp!.photo) : null;
+    const ip = rp?.installPosm ?? null;
+    const installGeo = ip ? readPhoto(ip.photo) : null;
 
-  // Installed-variant cells — the `install` group + the excel-only install audit trail. Only added in
-  // installed mode so a recce-mode row is byte-identical to before.
-  if (mode === 'installed') {
-    const inst = recce?.installation ?? null;
-    for (const slot of [1, 2]) {
-      const rp = bySlot.get(slot) ?? null;
-      const ip = rp?.installPosm ?? null;
-      const k = `el${slot}`;
-      cells[`${k}InstallStatus`] = elementInstallStatusCell(rp !== null, ip != null);
-      cells[`${k}InstallPhoto`] = ip ? photoCell(ip.photo) : empty();
-    }
-    // The representative install posm for the before↔after geo summary: the lowest-slot one present.
-    const repIp = bySlot.get(1)?.installPosm ?? bySlot.get(2)?.installPosm ?? null;
-    cells.installDate = inst ? text(fmtDateTime(inst.capturedAt ?? inst.receivedAt ?? null)) : empty();
-    cells.installer = inst ? text(inst.submittedBy?.promoterCode) : empty();
-    cells.auditStatus = installAuditStatusCell(inst);
-    // HO override axis — independent of the auditor verdict above (see installHoStatusCell).
-    cells.installHoStatus = installHoStatusCell(inst);
-    cells.beforeAfterGeo = text(beforeAfterGeoLabel(repIp));
-    // Excel-only install audit trail: the auditor relation is set on BOTH approve and reject, so gate
-    // the pair on a terminal audit outcome (not still-SUBMITTED).
-    const installAudited =
-      !!inst?.auditedBy && (inst.status === 'AUDIT_APPROVED' || inst.status === 'AUDIT_REJECTED');
-    cells.installAuditedBy = installAudited ? text(inst!.auditedBy?.name) : empty();
-    cells.installAuditedOn = installAudited ? text(fmtDateTime(inst!.auditedAt ?? null)) : empty();
-    // Excel-only HO-override audit trail: the HO reviewer relation is set on BOTH approve and reject,
-    // so gate the pair on a terminal HO outcome (APPROVED / REJECTED), blank for PENDING / NONE.
-    const installHoReviewed =
-      inst?.hoReviewStatus === 'APPROVED' || inst?.hoReviewStatus === 'REJECTED';
-    cells.installHoReviewedBy = installHoReviewed ? text(reviewerLabel(inst!.hoReviewedBy)) : empty();
-    cells.installHoReviewedOn = installHoReviewed ? text(fmtDateTime(inst!.hoReviewedAt ?? null)) : empty();
+    // Recce side. "Element N Recce" shows what the rep ORIGINALLY recced: the originalElementName
+    // snapshot when the element was later reclassified, else the live type name (FIX 5). "Element N
+    // Audited" below keeps reading the live posmType.name, so the two columns diverge after a reclassify.
+    cells[`${k}Type`] = present ? text(rp!.originalElementName ?? rp!.posmType?.name) : empty();
+    cells[`${k}Dims`] = present ? text(dimsLabel(rp!.dimensions)) : empty();
+    cells[`${k}TotalDimm`] = present ? text(totalDimmLabel(rp!.dimensions, rp!.posmType?.measurement)) : empty();
+    cells[`${k}RecceDate`] = present
+      ? text(fmtDateTime(recceGeo!.capturedAt ?? recce!.capturedAt ?? null))
+      : empty();
+    cells[`${k}RecceLatLong`] = present ? text(geoLatLngLabel(recceGeo!.lat, recceGeo!.lng)) : empty();
+    cells[`${k}RecceId`] = present ? text(rp!.id) : empty();
+    cells[`${k}RecceVar`] = present
+      ? text(metresLabel(haversineMeters(site.lat, site.lng, recceGeo)))
+      : empty();
+    // "Element N Audited" = the element's CURRENT recce type name (never blank while present; a
+    // committed reclassification naturally flows through posmType.name).
+    cells[`${k}Audited`] = present ? text(rp!.posmType?.name) : empty();
+    cells[`${k}RecceImage`] = present ? photoCell(rp!.photo, rp!.markup) : empty();
+
+    // Install side.
+    cells[`${k}InstallDate`] = ip
+      ? text(fmtDateTime(installGeo!.capturedAt ?? inst?.capturedAt ?? null))
+      : empty();
+    // Lat/Long from the install photo geo, falling back to the InstallPosm capture coordinates.
+    const ilat = installGeo?.lat ?? num(ip?.captureLat) ?? undefined;
+    const ilng = installGeo?.lng ?? num(ip?.captureLng) ?? undefined;
+    cells[`${k}InstallLatLong`] = ip ? text(geoLatLngLabel(ilat, ilng)) : empty();
+    cells[`${k}InstallId`] = ip ? text(ip.id ?? '') : empty();
+    cells[`${k}InstallVar`] = ip ? text(metresLabel(num(ip.distanceFromRecce))) : empty();
+    cells[`${k}InstallImage`] = ip ? photoCell(ip.photo) : empty();
   }
 
   return {

@@ -59,6 +59,12 @@ export class UpdateUserDto {
   @MaxLength(60)
   promoterCode?: string;
 
+  /** External ASM identifier ("ASM Id" report column) — optional, non-unique passthrough. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  asmIdCode?: string;
+
   @IsOptional()
   @IsBoolean()
   isActive?: boolean;

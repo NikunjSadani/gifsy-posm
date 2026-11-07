@@ -148,6 +148,14 @@ describe('UsersService', () => {
         service.create(clientAdmin, { email: 'dupe@kw.in', name: 'A', role: 'ASM' } as any),
       ).rejects.toThrow(/email "dupe@kw.in" already exists/i);
     });
+
+    it('persists an optional asmIdCode (null when omitted)', async () => {
+      mockPrisma.user.create.mockResolvedValue({ id: 'u1', clientId: 'kwality', role: 'ASM', vendorId: null, isActive: true, createdAt: new Date(), updatedAt: new Date() });
+      await service.create(clientAdmin, { email: 'asm@kw.in', name: 'A', role: 'ASM', asmIdCode: 'ASM-42' } as any);
+      expect(mockPrisma.user.create.mock.calls[0][0].data.asmIdCode).toBe('ASM-42');
+      await service.create(clientAdmin, { email: 'asm2@kw.in', name: 'B', role: 'ASM' } as any);
+      expect(mockPrisma.user.create.mock.calls[1][0].data.asmIdCode).toBeNull();
+    });
   });
 
   describe('update — invariant re-checked against the resulting role', () => {
@@ -187,6 +195,20 @@ describe('UsersService', () => {
       await expect(service.update(owner, 'u1', { password: 'x1234567' })).rejects.toBeInstanceOf(BadRequestException);
       expect(mockPrisma.user.findFirst).not.toHaveBeenCalled();
       expect(mockPrisma.user.update).not.toHaveBeenCalled();
+    });
+
+    it('writes asmIdCode when provided, and leaves it untouched when omitted', async () => {
+      const existingAsm = { id: 'u1', clientId: 'kwality', phone: '+919876543210', name: 'A', role: 'ASM', vendorId: null, isActive: true, createdAt: new Date(), updatedAt: new Date() };
+      mockPrisma.user.findFirst.mockResolvedValue(existingAsm);
+      mockPrisma.user.update.mockResolvedValue({ ...existingAsm });
+      await service.update(clientAdmin, 'u1', { asmIdCode: 'ASM-9' } as any);
+      expect(mockPrisma.user.update.mock.calls[0][0].data).toMatchObject({ asmIdCode: 'ASM-9' });
+
+      jest.clearAllMocks();
+      mockPrisma.user.findFirst.mockResolvedValue(existingAsm);
+      mockPrisma.user.update.mockResolvedValue({ ...existingAsm });
+      await service.update(clientAdmin, 'u1', { name: 'Renamed' });
+      expect(mockPrisma.user.update.mock.calls[0][0].data).not.toHaveProperty('asmIdCode');
     });
   });
 

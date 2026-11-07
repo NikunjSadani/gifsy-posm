@@ -65,11 +65,25 @@ export interface QualityFlags {
   [key: string]: unknown;
 }
 
+/** A minimal element-type reference (as embedded in a compare row). */
+export interface ElementTypeRef {
+  id: string;
+  code: string;
+  name: string;
+}
+
 /** One recce-vs-install comparison row — the per-image review unit. */
 export interface CompareRow {
   installPosmId: string;
   reccePosmId: string;
-  posmType: { id: string; code: string; name: string };
+  /** The recce slot (1 or 2) — the target key for a reclassification. */
+  slotNo: number;
+  posmType: ElementTypeRef;
+  /**
+   * Workstream C: the auditor-proposed NEW element type when a reclassification is pending for this
+   * element (null otherwise). While set, the element's type change is awaiting install-HO approval.
+   */
+  proposedPosmType: ElementTypeRef | null;
   dimensions: unknown;
   reccePhoto: MediaRef | null;
   installPhoto: MediaRef | null;
@@ -89,10 +103,18 @@ export interface CompareRow {
   qualityFlags: QualityFlags | null;
 }
 
+/** The reclassify lifecycle on an installation (mirrors the Prisma `HoReviewStatus` enum). */
+export type ReclassifyStatus = 'NONE' | 'PENDING' | 'APPROVED' | 'REJECTED';
+
 /** One installation awaiting audit, with its full compare payload. */
 export interface QueueItem {
   id: string;
   status: string;
+  /**
+   * Workstream C: PENDING while an auditor-proposed element reclassification is awaiting install-HO
+   * review. The detail view goes read-only (no new proposal, no approve/reject) while PENDING.
+   */
+  reclassifyStatus: ReclassifyStatus;
   version: number;
   site: {
     id: string;
@@ -134,6 +156,26 @@ export interface QueueFilters {
 export interface RejectBody {
   reasonCode: RejectReasonCode;
   reason?: string;
+}
+
+/** One per-element reclassification instruction (type-only; dimensions auto-clear on HO commit). */
+export interface ReclassifyChange {
+  slotNo: number;
+  posmTypeId: string;
+}
+
+/** Body for the reclassify endpoint — at least one change (one per changed slot). */
+export interface ReclassifyBody {
+  changes: ReclassifyChange[];
+}
+
+/** An active element type as offered in the reclassification picker. */
+export interface ElementTypeOption {
+  id: string;
+  code: string;
+  name: string;
+  isGsb: boolean;
+  isActive: boolean;
 }
 
 // ── Reject-reason presentation ────────────────────────────────────────────────
@@ -270,4 +312,26 @@ export function approveInstallation(id: string): Promise<ApiResponse<unknown>> {
 /** Reject an installation (SUBMITTED → AUDIT_REJECTED) with a required reason code. */
 export function rejectInstallation(id: string, body: RejectBody): Promise<ApiResponse<unknown>> {
   return api.post<unknown>(`/api/audit/installations/${encodeURIComponent(id)}/reject`, body);
+}
+
+/**
+ * Workstream C — propose an element reclassification during audit. Sends one `{ slotNo, posmTypeId }`
+ * per changed element. The backend validates tenant/active + the GSB gate, stages the proposal, and
+ * routes the installation to the install-side HO queue (it does NOT approve/reject the audit).
+ */
+export function reclassifyInstallation(id: string, body: ReclassifyBody): Promise<ApiResponse<unknown>> {
+  return api.post<unknown>(`/api/audit/installations/${encodeURIComponent(id)}/reclassify`, body);
+}
+
+/**
+ * The active element-type catalogue for the reclassification picker. Reads the shared
+ * `/api/posm-types` reference endpoint (the AUDITOR role is permitted; the service returns ACTIVE
+ * types only for non-admins). Already-inactive types are filtered defensively here too.
+ */
+export async function fetchElementTypes(): Promise<ApiResponse<ElementTypeOption[]>> {
+  const res = await api.get<ElementTypeOption[]>('/api/posm-types');
+  if (res.success) {
+    return { ...res, data: res.data.filter((t) => t.isActive) };
+  }
+  return res;
 }

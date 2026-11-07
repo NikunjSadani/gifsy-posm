@@ -81,6 +81,15 @@ export class CreateSiteDto {
   @MaxLength(200)
   rsName?: string;
 
+  /**
+   * External ASM identifier (the report's "ASM Id" column). A plain, OPTIONAL, NON-UNIQUE
+   * passthrough label — owner-supplied, not an identity key (no collision / uniqueness check).
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  asmIdCode?: string;
+
   @IsOptional()
   @IsString()
   @MaxLength(60)

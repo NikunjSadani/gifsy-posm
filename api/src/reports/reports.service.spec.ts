@@ -621,16 +621,19 @@ describe('ReportsService.runAsmRecceReminders', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 const sampleRecce = (): RepRecce => ({
   id: 'recA', recceMode: 'APP', status: 'APPROVED', hoReviewStatus: 'APPROVED',
+  observedOutletName: 'Kalyan MM (as seen)',
   capturedAt: new Date('2026-08-28T02:30:00Z'), receivedAt: new Date('2026-08-28T02:30:00Z'),
   reviewedAt: new Date('2026-08-28T03:30:00Z'), hoReviewedAt: new Date('2026-08-28T04:30:00Z'),
   submittedBy: { promoterCode: 'P100' }, approvedBy: { name: 'Asha ASM' }, hoReviewedBy: { name: 'Hari HO' },
   posms: [
-    { id: 'rp1', slotNo: 1, posmType: { name: 'Standard Board' }, dimensions: { width: 24, height: 12, unit: 'in' }, photo: { key: 'r1', geo: { lat: 19.2401, lng: 73.1301 } } },
+    { id: 'rp1', slotNo: 1, posmType: { name: 'Standard Board', measurement: 'DIMENSION' }, dimensions: { width: 24, height: 12, unit: 'in' }, photo: { key: 'r1', geo: { lat: 19.2401, lng: 73.1301 } } },
   ],
 });
 const sampleSite = (): RepSite => ({
   id: 'siteA', code: 'A8', name: 'Kalyan Mega Mart',
-  town: 'Kalyan', state: 'MH', rsCode: 'WB2.09', rsName: 'Das', channel: 'GT',
+  region: 'West', state: 'MH', cluster: 'Thane', town: 'Kalyan',
+  rsCode: 'WB2.09', rsName: 'Das', asmIdCode: 'ASM-77', channel: 'GT',
+  lat: 19.24, lng: 73.13, createdAt: new Date('2026-08-01T00:00:00Z'),
   status: 'ACTIVE',
   vendor: { name: 'Prime Fleet' },
   recces: [sampleRecce()],
@@ -644,8 +647,8 @@ const streamToBuffer = (s: Readable): Promise<Buffer> =>
     s.on('error', reject);
   });
 
-describe('ReportsService.outletExecution (curated contract)', () => {
-  it('returns the curated columns — incl. the excel-only audit group — and one row per recce with cells', async () => {
+describe('ReportsService.outletExecution (full-layout contract)', () => {
+  it('returns the full 56-column contract and one row per recce with cells', async () => {
     const { service, fns } = makeService();
     fns.site.findMany.mockResolvedValue([sampleSite()]);
     fns.site.count.mockResolvedValue(1);
@@ -655,20 +658,22 @@ describe('ReportsService.outletExecution (curated contract)', () => {
     expect(res.columns).toBe(CURATED_COLUMNS);
     expect(res.total).toBe(1);
     expect(res.page).toBe(1);
-    // Audit columns are present and flagged excel-only; outlet identity is pinned.
-    const audit = res.columns.filter((c) => c.group === 'audit');
-    expect(audit.map((c) => c.key)).toEqual(['capturedOn', 'asmApprovedBy', 'asmApprovedOn', 'hoApprovedBy', 'hoApprovedOn']);
-    expect(audit.every((c) => c.excelOnly === true)).toBe(true);
-    expect(res.columns.filter((c) => c.pinned).map((c) => c.key)).toEqual(['outletCode', 'outletName']);
+    // New outlet-master + per-element + install + remark columns are all present.
+    const keys = res.columns.map((c) => c.key);
+    for (const k of ['region', 'asmId', 'nameToPrint', 'el1RecceId', 'el1RecceImage', 'installStatus', 'directInstall', 'remarks']) {
+      expect(keys).toContain(k);
+    }
 
-    // One recce → one row; the photo cell carries key + viewPath + geotag.
+    // One recce → one row; the recce photo cell carries key + viewPath + geotag.
     expect(res.rows).toHaveLength(1);
     expect(res.rows[0].id).toBe('recA');
-    expect(res.rows[0].cells.el1Photo).toEqual({ t: 'photo', key: 'r1', viewPath: '/v1/media/view?key=r1', lat: 19.2401, lng: 73.1301 });
-    expect(res.rows[0].cells.recceStatus).toEqual({ t: 'status', v: 'HO approved', tone: 'approved' });
-    // Outlet Status (from the Site scalar) + the Activity Status rollup both render.
+    expect(res.rows[0].cells.el1RecceImage).toEqual({ t: 'photo', key: 'r1', viewPath: '/v1/media/view?key=r1', lat: 19.2401, lng: 73.1301 });
+    expect(res.rows[0].cells.recceStatus).toEqual({ t: 'status', v: 'Approved', tone: 'approved' });
     expect(res.rows[0].cells.outletStatus).toEqual({ t: 'status', v: 'Active', tone: 'approved' });
-    expect(res.rows[0].cells.activityStatus).toEqual({ t: 'status', v: 'HO approved', tone: 'approved' });
+    // Outlet-master passthrough columns.
+    expect(res.rows[0].cells.region).toEqual({ t: 'text', v: 'West' });
+    expect(res.rows[0].cells.asmId).toEqual({ t: 'text', v: 'ASM-77' });
+    expect(res.rows[0].cells.nameToPrint).toEqual({ t: 'text', v: 'Kalyan MM (as seen)' });
   });
 
   it('keeps tenant scope + text filters on the Site query (unchanged)', async () => {
@@ -685,7 +690,7 @@ describe('ReportsService.outletExecution (curated contract)', () => {
 });
 
 describe('ReportsService.outletExecutionXlsxStream', () => {
-  it('writes the curated headers (incl. the excel-only audit columns) and renders the photo cell as a hyperlink', async () => {
+  it('writes the full 56-column headers IN ORDER and renders the recce photo cell as a hyperlink', async () => {
     const { service, fns } = makeService();
     // One batch then exhausted (1 site < the 1000-batch size ends the stream).
     fns.site.findMany.mockResolvedValueOnce([sampleSite()]).mockResolvedValue([]);
@@ -696,23 +701,22 @@ describe('ReportsService.outletExecutionXlsxStream', () => {
     const aoa = XLSX.utils.sheet_to_json<string[]>(ws, { header: 1 });
 
     const header = aoa[0];
-    // Every curated label is a header, excel-only audit columns included.
-    for (const label of CURATED_COLUMNS.map((c) => c.label)) expect(header).toContain(label);
+    // The header is EXACTLY the contract labels, in contract order.
+    expect(header).toEqual(CURATED_COLUMNS.map((c) => c.label));
     expect(header).toContain('ASM Approved By');
-    expect(header).toContain('Captured On');
+    expect(header).toContain('Element 1 Recce Image');
 
     const dataRow = aoa[1];
     // The photo cell rendered as hyperlink TEXT (never "[object Object]"), with the geotag inline.
-    const imageCol = header.indexOf('Element 1 Image');
+    const imageCol = header.indexOf('Element 1 Recce Image');
     expect(dataRow[imageCol]).toBe('Photo (19.24010, 73.13010)');
     expect(aoa.flat().some((v) => String(v).includes('[object Object]'))).toBe(false);
-    // The Vendor column is present and carries the servicing fleet (the vendor filter is no longer
-    // filtering on an invisible field).
+    // The Vendor column carries the servicing fleet.
     expect(header).toContain('Vendor');
     expect(dataRow[header.indexOf('Vendor')]).toBe('Prime Fleet');
-    // Audit-trail values are present in the Excel row.
+    // Approval-trail values are present in the Excel row.
     expect(dataRow[header.indexOf('ASM Approved By')]).toBe('Asha ASM');
-    expect(dataRow[header.indexOf('HO Approved By')]).toBe('Hari HO');
+    expect(dataRow[header.indexOf('HO Approval By')]).toBe('Hari HO');
   });
 
   it('with no origin, the photo hyperlink target DEGRADES to the relative backend view-path', async () => {
@@ -723,7 +727,7 @@ describe('ReportsService.outletExecutionXlsxStream', () => {
     const wb = XLSX.read(buf, { type: 'buffer' });
     const ws = wb.Sheets[wb.SheetNames[0]];
     const aoa = XLSX.utils.sheet_to_json<string[]>(ws, { header: 1 });
-    const imageCol = aoa[0].indexOf('Element 1 Image');
+    const imageCol = aoa[0].indexOf('Element 1 Recce Image');
     const addr = XLSX.utils.encode_cell({ r: 1, c: imageCol });
     expect((ws[addr] as XLSX.CellObject).l?.Target).toBe('/v1/media/view?key=r1');
   });
@@ -738,7 +742,7 @@ describe('ReportsService.outletExecutionXlsxStream', () => {
     const wb = XLSX.read(buf, { type: 'buffer' });
     const ws = wb.Sheets[wb.SheetNames[0]];
     const aoa = XLSX.utils.sheet_to_json<string[]>(ws, { header: 1 });
-    const imageCol = aoa[0].indexOf('Element 1 Image');
+    const imageCol = aoa[0].indexOf('Element 1 Recce Image');
     const addr = XLSX.utils.encode_cell({ r: 1, c: imageCol });
     expect((ws[addr] as XLSX.CellObject).l?.Target).toBe('https://app.kwality.in/api/media/view?key=r1');
   });
@@ -753,7 +757,7 @@ describe('ReportsService.outletExecutionXlsxStream', () => {
     const wb = XLSX.read(buf, { type: 'buffer' });
     const ws = wb.Sheets[wb.SheetNames[0]];
     const aoa = XLSX.utils.sheet_to_json<string[]>(ws, { header: 1 });
-    const imageCol = aoa[0].indexOf('Element 1 Image');
+    const imageCol = aoa[0].indexOf('Element 1 Recce Image');
     const addr = XLSX.utils.encode_cell({ r: 1, c: imageCol });
     expect((ws[addr] as XLSX.CellObject).l?.Target).toBe('/v1/media/view?key=r1');
   });
@@ -1031,32 +1035,32 @@ const installedSampleSite = (): RepSite => ({
         status: 'AUDIT_APPROVED',
         capturedAt: new Date('2026-09-02T04:00:00Z'), receivedAt: new Date('2026-09-02T04:00:00Z'),
         submittedBy: { promoterCode: 'INST9' }, auditedBy: { name: 'Auditor A' }, auditedAt: new Date('2026-09-03T04:00:00Z'),
+        isDirect: false,
       },
       posms: [
         {
-          id: 'rp1', slotNo: 1, posmType: { name: 'Standard Board' }, dimensions: { width: 24, height: 12, unit: 'in' },
+          id: 'rp1', slotNo: 1, posmType: { name: 'Standard Board', measurement: 'DIMENSION' }, dimensions: { width: 24, height: 12, unit: 'in' },
           photo: { key: 'r1', geo: { lat: 19.2401, lng: 73.1301 } },
           markup: { version: 1, shapes: [{ type: 'rect', x: 0.1, y: 0.2, w: 0.3, h: 0.25 }] },
-          installPosm: { photo: { key: 'i1', geo: { lat: 19.2402, lng: 73.1302 } }, geoFenceOk: true, distanceFromRecce: 3.2 },
+          installPosm: { id: 'ip1', photo: { key: 'i1', geo: { lat: 19.2402, lng: 73.1302 } }, geoFenceOk: true, distanceFromRecce: 3.2 },
         },
       ],
     } as RepRecce,
   ],
 });
 
-describe('ReportsService.outletExecution (installed mode)', () => {
-  it('returns the installed columns (install group + install audit) and install cells, filtering to installed recces', async () => {
+describe('ReportsService.outletExecution (installation columns in the full layout)', () => {
+  it('populates the installation + audit cells from the recce installation, filtering to installed recces in installed mode', async () => {
     const { service, fns } = makeService();
     fns.site.findMany.mockResolvedValue([installedSampleSite()]);
     fns.site.count.mockResolvedValue(1);
 
     const res = await service.outletExecution(admin(), { mode: 'installed' });
-    expect(res.columns).toEqual(columnsForMode('installed'));
-    expect(res.columns.map((c) => c.key)).toContain('el1InstallStatus');
-    expect(res.columns.map((c) => c.key)).toContain('installAuditedBy');
+    // Same 56-column contract regardless of mode.
+    expect(res.columns).toBe(CURATED_COLUMNS);
 
-    // The Site query is restricted to outlets with an installed recce, with the install include —
-    // which loads the installation's HO reviewer relation so the independent HO-override axis resolves.
+    // Installed mode restricts to outlets with an installed recce; the single full include loads the
+    // installation (with HO reviewer) + the per-element install posms.
     const call = fns.site.findMany.mock.calls[0][0];
     expect(call.where.recces).toEqual({ some: { installation: { isNot: null } } });
     expect(call.include.recces.include.installation).toBeDefined();
@@ -1064,22 +1068,23 @@ describe('ReportsService.outletExecution (installed mode)', () => {
     expect(call.include.recces.include.posms.include.installPosm).toBe(true);
 
     const { cells } = res.rows[0];
-    expect(cells.el1InstallStatus).toEqual({ t: 'status', v: 'Installed', tone: 'approved' });
-    expect(cells.el1InstallPhoto).toEqual({ t: 'photo', key: 'i1', viewPath: '/v1/media/view?key=i1', lat: 19.2402, lng: 73.1302 });
-    expect(cells.installer).toEqual({ t: 'text', v: 'INST9' });
-    expect(cells.auditStatus).toEqual({ t: 'status', v: 'Audited', tone: 'approved' });
-    // The HO-override axis reads independently — a never-escalated install is neutral "Not escalated".
-    expect(cells.installHoStatus).toEqual({ t: 'status', v: 'Not escalated', tone: 'neutral' });
-    expect(cells.beforeAfterGeo).toEqual({ t: 'text', v: '3.2 m · Geo-fence pass' });
+    expect(cells.installStatus).toEqual({ t: 'status', v: 'Installed', tone: 'approved' });
+    expect(cells.el1InstallImage).toEqual({ t: 'photo', key: 'i1', viewPath: '/v1/media/view?key=i1', lat: 19.2402, lng: 73.1302 });
+    expect(cells.el1InstallId).toEqual({ t: 'text', v: 'ip1' });
+    expect(cells.el1InstallVar).toEqual({ t: 'text', v: '3.2 m' });
+    expect(cells.auditStatus).toEqual({ t: 'status', v: 'Audit Completed', tone: 'approved' });
+    expect(cells.auditApprovalBy).toEqual({ t: 'text', v: 'Auditor A' });
+    expect(cells.directInstall).toEqual({ t: 'text', v: 'No' });
   });
 
-  it('surfaces an auditor-rejected-then-HO-approved install on BOTH axes (status + HO independently)', async () => {
+  it('an auditor-rejected-then-HO-approved install fills the Install HO columns and the Remarks reason', async () => {
     const { service, fns } = makeService();
     const site = installedSampleSite();
     site.recces[0].installation = {
       status: 'AUDIT_REJECTED',
       capturedAt: new Date('2026-09-02T04:00:00Z'), receivedAt: new Date('2026-09-02T04:00:00Z'),
       submittedBy: { promoterCode: 'INST9' }, auditedBy: { name: 'Auditor A' }, auditedAt: new Date('2026-09-03T04:00:00Z'),
+      rejectionReasonCode: 'WRONG_POSM',
       hoReviewStatus: 'APPROVED', hoReviewedBy: { name: 'Hari HO' }, hoReviewedAt: new Date('2026-09-04T04:00:00Z'),
     };
     fns.site.findMany.mockResolvedValue([site]);
@@ -1087,26 +1092,26 @@ describe('ReportsService.outletExecution (installed mode)', () => {
 
     const res = await service.outletExecution(admin(), { mode: 'installed' });
     const { cells } = res.rows[0];
-    expect(cells.auditStatus).toEqual({ t: 'status', v: 'Audit rejected', tone: 'rejected' });
-    expect(cells.installHoStatus).toEqual({ t: 'status', v: 'HO approved', tone: 'approved' });
+    expect(cells.auditStatus).toEqual({ t: 'status', v: 'Rejected', tone: 'rejected' });
+    expect(cells.installHoApprovalBy).toEqual({ t: 'text', v: 'Hari HO' });
+    expect(cells.remarks).toEqual({ t: 'text', v: 'Audit: Wrong POSM' });
   });
 
-  it('recce mode is lean: no install filter on the where, and only a LEAN installation select (for the activity rollup), no install posms', async () => {
+  it('recce mode: no install filter on the where, but the single full include still loads the install relations', async () => {
     const { service, fns } = makeService();
     fns.site.findMany.mockResolvedValue([sampleSite()]);
     await service.outletExecution(admin(), {});
     const call = fns.site.findMany.mock.calls[0][0];
     expect(call.where.recces).toBeUndefined();
-    // The recce report lean-loads the installation's status + HO outcome ONLY (so the Activity Status
-    // rollup can reach "Installed"/"Audited") — NOT the full install relation / user relations.
-    expect(call.include.recces.include.installation).toEqual({ select: { status: true, hoReviewStatus: true } });
-    // Still no install posms on the recce-mode posms include.
-    expect(call.include.recces.include.posms.include.installPosm).toBeUndefined();
+    // The report is always the full layout now → one include loads the installation + install posms
+    // in BOTH modes (install columns are blank when the recce has no installation).
+    expect(call.include.recces.include.installation.include).toBeDefined();
+    expect(call.include.recces.include.posms.include.installPosm).toBe(true);
   });
 });
 
-describe('ReportsService.outletExecutionXlsxStream (installed mode)', () => {
-  it('writes the install columns and renders the install photo as a hyperlink', async () => {
+describe('ReportsService.outletExecutionXlsxStream (installation columns)', () => {
+  it('writes the installation columns and renders the install photo as a hyperlink', async () => {
     const { service, fns } = makeService();
     fns.site.findMany.mockResolvedValueOnce([installedSampleSite()]).mockResolvedValue([]);
 
@@ -1116,13 +1121,13 @@ describe('ReportsService.outletExecutionXlsxStream (installed mode)', () => {
     const aoa = XLSX.utils.sheet_to_json<string[]>(ws, { header: 1 });
     const header = aoa[0];
 
-    for (const label of ['Element 1 Install', 'Element 1 Install Image', 'Install Date', 'Installer ID', 'Audit Status', 'Install HO Review', 'Before/After Geo', 'Install Audited By', 'Install HO Reviewed By', 'Install HO Reviewed On']) {
+    for (const label of ['Installation Status', 'Element 1 Installation ID', 'Element 1 Install Image', 'Audit Status', 'Audit Approval By', 'Install HO Approval By', 'Direct Installation']) {
       expect(header).toContain(label);
     }
     const instImgCol = header.indexOf('Element 1 Install Image');
     const addr = XLSX.utils.encode_cell({ r: 1, c: instImgCol });
     expect((ws[addr] as XLSX.CellObject).l?.Target).toBe('https://app.kwality.in/api/media/view?key=i1');
-    expect(aoa[1][header.indexOf('Installer ID')]).toBe('INST9');
+    expect(aoa[1][header.indexOf('Audit Approval By')]).toBe('Auditor A');
   });
 });
 

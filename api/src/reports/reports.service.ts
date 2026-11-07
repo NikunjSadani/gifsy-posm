@@ -73,16 +73,21 @@ function pptxDecoders() {
 }
 
 /**
- * Prisma include that feeds the curated Recce Report row builder. ONE ROW PER RECCE: load ALL of the
- * outlet's recces (1 app + N manual). `include` (not `select`) returns ALL Recce scalars — recceMode,
- * status, hoReviewStatus, capturedAt/receivedAt, and the ASM/HO approval stamps (reviewedAt,
- * hoReviewedAt) — so the RepRecce fields flow through without an explicit select. Only the USER
- * relations (submittedBy for the promoter id, approvedBy + hoReviewedBy for the excel-only audit
- * trail) and the per-element POSMs (with their dimensions + photo JSON) are pulled explicitly.
- * Recces are ordered app-first then manual oldest-first (matching the helper's sort) for a stable,
+ * The ONE Prisma include that feeds the full 56-column Outlet Execution Report row builder (column
+ * overhaul 2026-11-06 — the report is always the full layout now, so there is a single include for
+ * both modes). ONE ROW PER RECCE: load ALL of the outlet's recces (1 app + N manual). A Site
+ * `findMany` with this `include` returns ALL Site scalars (region/state/cluster/asmIdCode/lat/lng/
+ * createdAt/rsCode/rsName/status/…) so the outlet-master columns need no explicit select. `include`
+ * (not `select`) on the recce returns ALL Recce scalars — recceMode, status, hoReviewStatus,
+ * observedOutletName, capturedAt/receivedAt, the ASM/HO approval stamps + rejection reasons — so the
+ * RepRecce fields flow through. Loaded explicitly: the USER relations (submittedBy promoterCode,
+ * approvedBy + hoReviewedBy names), each ReccePosm's `posmType` (name + measurement) and its 1:1
+ * InstallPosm (all scalars — id, photo, capture geo, distanceFromRecce), and the installation (all
+ * scalars — status, dates, isDirect, hoReviewStatus, rejection reasons — plus the installer / auditor
+ * / HO-reviewer user relations). Recces are ordered app-first then manual oldest-first for a stable,
  * page-safe row order.
  */
-const OUTLET_REPORT_INCLUDE_RECCE = {
+const OUTLET_REPORT_INCLUDE = {
   // The servicing vendor's name feeds the "Vendor" report column (the vendorId filter targets this
   // relation) — select only `name`, never the whole Vendor row.
   vendor: { select: { name: true } },
@@ -92,35 +97,17 @@ const OUTLET_REPORT_INCLUDE_RECCE = {
       submittedBy: { select: { promoterCode: true } },
       approvedBy: { select: { name: true } },
       hoReviewedBy: { select: { name: true } },
-      // `include` (not select) returns ALL ReccePosm scalars — the `markup` JSON included — so the
-      // recce photo cells carry the element-placement annotation without an explicit select.
-      posms: { include: { posmType: { select: { name: true } } } },
-      // LEAN installation pull (status + HO outcome only) so the "Activity Status" rollup can reach
-      // "Installed"/"Audited" on the recce report too — WITHOUT the install posms / user relations the
-      // installed-mode include loads. A `select` here keeps the recce query lean (two scalar columns).
-      installation: { select: { status: true, hoReviewStatus: true } },
-    },
-  },
-} satisfies Prisma.SiteInclude;
-
-/**
- * The INSTALLED-mode include — the recce include PLUS the per-recce installation (status, dates, the
- * installer's promoterCode, the install auditor AND the HO reviewer) AND, on each recce POSM, its 1:1
- * InstallPosm (photo, geo, distance). Kept SEPARATE from the recce include so recce-mode queries stay
- * lean (they never load the install relations). The installation `include` returns ALL its scalars —
- * `status`, `hoReviewStatus`, `auditedAt`, `hoReviewedAt` — so the Audit-Status and the independent
- * HO-override columns both resolve; only the USER relations (installer, auditor, HO reviewer) are
- * pulled explicitly.
- */
-const OUTLET_REPORT_INCLUDE_INSTALLED = {
-  vendor: { select: { name: true } },
-  recces: {
-    orderBy: [{ recceMode: 'asc' }, { receivedAt: 'asc' }, { id: 'asc' }],
-    include: {
-      submittedBy: { select: { promoterCode: true } },
-      approvedBy: { select: { name: true } },
-      hoReviewedBy: { select: { name: true } },
-      posms: { include: { posmType: { select: { name: true } }, installPosm: true } },
+      // `include` returns ALL ReccePosm scalars (id + markup JSON included); posmType carries the
+      // name AND measurement (DIMENSION/UNIT) for the Total-Dimm column; installPosm (all scalars)
+      // gives the per-element install id, photo geo + distanceFromRecce.
+      posms: {
+        include: {
+          posmType: { select: { name: true, measurement: true } },
+          installPosm: true,
+        },
+      },
+      // The installation `include` returns ALL its scalars (status, capturedAt, auditedAt, isDirect,
+      // hoReviewStatus, hoReviewedAt, rejection reasons); only the USER relations are explicit.
       installation: {
         include: {
           submittedBy: { select: { promoterCode: true } },
@@ -132,10 +119,10 @@ const OUTLET_REPORT_INCLUDE_INSTALLED = {
   },
 } satisfies Prisma.SiteInclude;
 
-/** The report include for a mode: the lean recce include, or the installed include with the install
- *  relations folded in. */
-function outletReportInclude(mode: ReportMode): Prisma.SiteInclude {
-  return mode === 'installed' ? OUTLET_REPORT_INCLUDE_INSTALLED : OUTLET_REPORT_INCLUDE_RECCE;
+/** The report include — the single full include (both modes load everything the 56-column layout
+ *  needs; `mode` only drives the row filter in the helper). */
+function outletReportInclude(_mode: ReportMode): Prisma.SiteInclude {
+  return OUTLET_REPORT_INCLUDE;
 }
 
 /** Normalise the DTO's `mode` query param to the report variant (default `recce`). */
@@ -1061,11 +1048,11 @@ export class ReportsService {
       // No recce at all → an empty slide ("No recce captured"), for either layout.
       return mode === 'installed'
         ? planInstalledSlide({
-            outletName: site.name, town: site.town, state: site.state,
+            outletName: site.name, town: site.town ?? null, state: site.state ?? null,
             recceDate: null, installDate: null, geo: null, elements: [],
           })
         : planRecceSlide({
-            outletName: site.name, town: site.town, state: site.state,
+            outletName: site.name, town: site.town ?? null, state: site.state ?? null,
             recceDate: null, geo: null, elements: [],
           });
     }
@@ -1096,8 +1083,8 @@ export class ReportsService {
       const inst = recce.installation ?? null;
       return planInstalledSlide({
         outletName: site.name,
-        town: site.town,
-        state: site.state,
+        town: site.town ?? null,
+        state: site.state ?? null,
         recceDate: recce.capturedAt ?? recce.receivedAt,
         installDate: inst ? (inst.capturedAt ?? inst.receivedAt ?? null) : null,
         geo: this.resolveRecceGeo(recce),
@@ -1107,8 +1094,8 @@ export class ReportsService {
 
     return planRecceSlide({
       outletName: site.name,
-      town: site.town,
-      state: site.state,
+      town: site.town ?? null,
+      state: site.state ?? null,
       recceDate: recce.capturedAt ?? recce.receivedAt,
       geo: this.resolveRecceGeo(recce),
       elements,

@@ -82,6 +82,7 @@ model User {
   role                  UserRole
   vendorId              String? // set for VENDOR_FIELD / VENDOR_HO
   promoterCode          String? // field-user promoter/employee code (report ID column); owner-supplied
+  asmIdCode             String? // external ASM identifier (report "ASM Id" col); owner-supplied passthrough, not an identity key
   isActive              Boolean   @default(true)
   // Session kill-switch authority (chassis auth pattern, ported from loyalty). When a
   // "log out everywhere" / deactivation / refresh-reuse stamps this to `now`, every session
@@ -96,13 +97,14 @@ model User {
   sessions UserSession[]
 
   // reverse relations for actor stamps
-  asmSites           Site[]         @relation("SiteAsm")
-  approvedRecces     Recce[]        @relation("RecceApprover")
-  submittedRecces    Recce[]        @relation("RecceSubmitter")
-  auditedInstalls    Installation[] @relation("InstallAuditor")
-  submittedInstalls  Installation[] @relation("InstallSubmitter")
-  hoReviewedInstalls Installation[] @relation("InstallHoReviewer")
-  hoReviewedRecces   Recce[]        @relation("RecceHoReviewer")
+  asmSites             Site[]         @relation("SiteAsm")
+  approvedRecces       Recce[]        @relation("RecceApprover")
+  submittedRecces      Recce[]        @relation("RecceSubmitter")
+  auditedInstalls      Installation[] @relation("InstallAuditor")
+  submittedInstalls    Installation[] @relation("InstallSubmitter")
+  hoReviewedInstalls   Installation[] @relation("InstallHoReviewer")
+  hoReviewedRecces     Recce[]        @relation("RecceHoReviewer")
+  reclassifiedInstalls Installation[] @relation("InstallReclassifier")
 
   // Email is the login id — unique per tenant when set (Postgres NULLs are distinct, so pre-email
   // rows don't collide; a user can't log in until an admin assigns an email + password).
@@ -199,33 +201,34 @@ enum SiteStatus {
 /// First-class site master with its OWN authoritative geo (POSM does not
 /// bootstrap the fence reference off a KYC board-photo like loyalty does).
 model Site {
-  id        String     @id @default(cuid())
-  clientId  String
-  code      String
-  name      String
-  phone     String?
-  lat       Decimal?   @db.Decimal(10, 8) // authoritative reference for the geo-fence
-  lng       Decimal?   @db.Decimal(11, 8)
-  town      String?
-  rsCode    String? // "RS" filter dimension from the brief
-  rsName    String? // display name for the RS (distributor) — paired with rsCode
+  id         String     @id @default(cuid())
+  clientId   String
+  code       String
+  name       String
+  phone      String?
+  lat        Decimal?   @db.Decimal(10, 8) // authoritative reference for the geo-fence
+  lng        Decimal?   @db.Decimal(11, 8)
+  town       String?
+  rsCode     String? // "RS" filter dimension from the brief
+  rsName     String? // display name for the RS (distributor) — paired with rsCode
+  asmIdCode  String? // external ASM identifier (report "ASM Id" col); owner-supplied passthrough, captured on outlet add/upload
   // Outlet-master geography/classification (added for the Outlet Execution Report). All
   // nullable + populated from the outlet upload / create-edit form; report columns.
-  region    String?
-  state     String?
-  cluster   String?
-  beatName  String?
-  channel   String? // trade channel (e.g. GT / MT / …)
-  address   String?
-  pincode   String? // outlet postal PIN code
+  region     String?
+  state      String?
+  cluster    String?
+  beatName   String?
+  channel    String? // trade channel (e.g. GT / MT / …)
+  address    String?
+  pincode    String? // outlet postal PIN code
   // Per-outlet allow-list for the GSB element type: a recce may include the GSB PosmType (code
   // "GSB") only when this is true. Default FALSE — GSB is denied unless the outlet is approved for it.
-  gsbAllowed Boolean @default(false)
-  vendorId  String? // the vendor whose fleet services this site
-  asmUserId String? // approving ASM
-  status    SiteStatus @default(ACTIVE)
-  createdAt DateTime   @default(now())
-  updatedAt DateTime   @updatedAt
+  gsbAllowed Boolean    @default(false)
+  vendorId   String? // the vendor whose fleet services this site
+  asmUserId  String? // approving ASM
+  status     SiteStatus @default(ACTIVE)
+  createdAt  DateTime   @default(now())
+  updatedAt  DateTime   @updatedAt
 
   client   Client         @relation(fields: [clientId], references: [id])
   vendor   Vendor?        @relation(fields: [vendorId], references: [id])
@@ -268,8 +271,9 @@ model PosmType {
   measurement       ElementMeasurement @default(DIMENSION)
   maxAreaSqFt       Float?
 
-  client     Client      @relation(fields: [clientId], references: [id])
-  reccePosms ReccePosm[]
+  client               Client        @relation(fields: [clientId], references: [id])
+  reccePosms           ReccePosm[]
+  proposedInstallPosms InstallPosm[] @relation("InstallPosmProposedType")
 
   @@unique([clientId, code])
   @@map("posm_types")
@@ -403,6 +407,10 @@ model ReccePosm {
   photo        Json // MediaValue {key, geo?} — the marked recce photo
   markup       Json? // the on-image marked install-area annotation
   qualityFlags Json? // {blur,lowLight,overexposed,lowAccuracy} — soft, computed at submit (duplicate stays a recce-level flag)
+  // Snapshot of the element's AS-RECCED type name, captured the first time an auditor reclassifies
+  // this element (so posmTypeId can hold the corrected/audited type while the report's "Element N
+  // Recce" column still shows what the field rep originally recced). Null = never reclassified.
+  originalElementName String?
 
   recce       Recce        @relation(fields: [recceId], references: [id], onDelete: Cascade)
   posmType    PosmType     @relation(fields: [posmTypeId], references: [id])
@@ -441,37 +449,51 @@ model Installation {
   // the report's "Direct Installation" column reads "No" for the normal recce→install path today.
   isDirect Boolean @default(false)
 
+  // Auditor element-change (reclassify) proposal — SEPARATE from the audit-reject HO escalation above
+  // so the two never collide on the install-HO queue (that one keys on status=AUDIT_REJECTED). The
+  // auditor proposes a new element TYPE per element at audit (staged on InstallPosm.proposedPosmTypeId);
+  // it routes to the install-side HO; on approve the new type is committed to ReccePosm and the install
+  // returns to the auditor (status stays SUBMITTED). NONE until a reclassification is proposed.
+  reclassifyStatus       HoReviewStatus @default(NONE)
+  reclassifyProposedById String? // the AUDITOR who proposed the change
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  client       Client        @relation(fields: [clientId], references: [id])
-  site         Site          @relation(fields: [siteId], references: [id], onDelete: Cascade)
-  recce        Recce         @relation(fields: [recceId], references: [id])
-  submittedBy  User          @relation("InstallSubmitter", fields: [submittedById], references: [id])
-  auditedBy    User?         @relation("InstallAuditor", fields: [auditedById], references: [id])
-  hoReviewedBy User?         @relation("InstallHoReviewer", fields: [hoReviewedById], references: [id])
-  posms        InstallPosm[]
+  client               Client        @relation(fields: [clientId], references: [id])
+  site                 Site          @relation(fields: [siteId], references: [id], onDelete: Cascade)
+  recce                Recce         @relation(fields: [recceId], references: [id])
+  submittedBy          User          @relation("InstallSubmitter", fields: [submittedById], references: [id])
+  auditedBy            User?         @relation("InstallAuditor", fields: [auditedById], references: [id])
+  hoReviewedBy         User?         @relation("InstallHoReviewer", fields: [hoReviewedById], references: [id])
+  reclassifyProposedBy User?         @relation("InstallReclassifier", fields: [reclassifyProposedById], references: [id])
+  posms                InstallPosm[]
 
   @@index([clientId, status])
   @@index([clientId, hoReviewStatus])
+  @@index([clientId, reclassifyStatus])
   @@map("installations")
 }
 
 /// The actual installed-POSM photo, linked 1:1 to the recce POSM it fulfils.
 model InstallPosm {
-  id                String   @id @default(cuid())
-  installationId    String
-  reccePosmId       String   @unique
-  photo             Json // MediaValue {key, geo?}
-  captureLat        Decimal? @db.Decimal(10, 8)
-  captureLng        Decimal? @db.Decimal(11, 8)
-  geoFenceOk        Boolean?
-  distanceFromRecce Decimal? @db.Decimal(10, 2) // recce↔install distance (auditor input)
-  beforeAfterDiffOk Boolean? // perceptual-diff: install ≠ recce
-  qualityFlags      Json? // {blur, lowLight, overexposed, glare, blank, lowAccuracy}
+  id                 String   @id @default(cuid())
+  installationId     String
+  reccePosmId        String   @unique
+  photo              Json // MediaValue {key, geo?}
+  captureLat         Decimal? @db.Decimal(10, 8)
+  captureLng         Decimal? @db.Decimal(11, 8)
+  geoFenceOk         Boolean?
+  distanceFromRecce  Decimal? @db.Decimal(10, 2) // recce↔install distance (auditor input)
+  beforeAfterDiffOk  Boolean? // perceptual-diff: install ≠ recce
+  qualityFlags       Json? // {blur, lowLight, overexposed, glare, blank, lowAccuracy}
+  // Auditor-proposed new element type (reclassify), staged here until install-HO approves. The original
+  // ReccePosm.posmTypeId is untouched until commit; on HO approve it is written to ReccePosm and this clears. Null = no proposal.
+  proposedPosmTypeId String?
 
-  installation Installation @relation(fields: [installationId], references: [id], onDelete: Cascade)
-  reccePosm    ReccePosm    @relation(fields: [reccePosmId], references: [id])
+  installation     Installation @relation(fields: [installationId], references: [id], onDelete: Cascade)
+  reccePosm        ReccePosm    @relation(fields: [reccePosmId], references: [id])
+  proposedPosmType PosmType?    @relation("InstallPosmProposedType", fields: [proposedPosmTypeId], references: [id])
 
   @@map("install_posms")
 }

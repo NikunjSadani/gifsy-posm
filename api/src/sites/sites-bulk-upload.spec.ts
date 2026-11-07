@@ -111,7 +111,7 @@ describe('SitesService.bulkUpload', () => {
     // header + 3 error rows — mirrors the NEW template columns.
     expect(rows[0]).toEqual([
       'row_number', 'code', 'name', 'lat', 'lng',
-      'region', 'state', 'cluster', 'town', 'rs_code', 'rs_name',
+      'region', 'state', 'cluster', 'town', 'rs_code', 'rs_name', 'asm_id',
       'beat_name', 'channel', 'address', 'pincode',
       'vendor_code', 'asm_email', 'gsb_allowed', 'status', 'error_remarks',
     ]);
@@ -425,5 +425,56 @@ describe('SitesService.bulkUpload', () => {
     expect(upsert.mock.calls[0][0].create).not.toHaveProperty('phone');
     expect(upsert.mock.calls[0][0].create).toMatchObject({ asmUserId: null });
     expect(userFindUnique).not.toHaveBeenCalled();
+  });
+
+  // ── asm_id — optional non-unique external label (WS-B) ───────────────────────────
+  it('parses asm_id and writes it on CREATE', async () => {
+    const { prisma, upsert } = makePrisma({ existingCodes: [] });
+    const svc = new SitesService(prisma);
+    const buffer = buildXlsxBuffer([
+      { code: 'N1', name: 'Alpha', rs_code: 'RS1', beat_name: 'B1', asm_id: 'ASM-42' },
+    ]);
+    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
+    expect(res.successCount).toBe(1);
+    expect(upsert.mock.calls[0][0].create).toMatchObject({ asmIdCode: 'ASM-42' });
+  });
+
+  it('asm_id: a non-blank cell IS written on UPDATE; a blank cell PRESERVES the existing value', async () => {
+    const { prisma, upsert } = makePrisma({ existingCodes: ['U1', 'U2'] });
+    const svc = new SitesService(prisma);
+    const buffer = buildXlsxBuffer([
+      { code: 'U1', name: 'A', asm_id: 'ASM-9' }, // non-blank → written
+      { code: 'U2', name: 'B' }, // blank → preserved (not written)
+    ]);
+    await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
+    expect(upsert.mock.calls[0][0].update).toMatchObject({ name: 'A', asmIdCode: 'ASM-9' });
+    expect(upsert.mock.calls[1][0].update).toEqual({ name: 'B' });
+    expect(upsert.mock.calls[1][0].update).not.toHaveProperty('asmIdCode');
+  });
+
+  it('asm_id: a blank cell on CREATE stores null', async () => {
+    const { prisma, upsert } = makePrisma({ existingCodes: [] });
+    const svc = new SitesService(prisma);
+    const buffer = buildXlsxBuffer([{ code: 'N2', name: 'Alpha', rs_code: 'RS1', beat_name: 'B1' }]);
+    await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
+    expect(upsert.mock.calls[0][0].create).toMatchObject({ asmIdCode: null });
+  });
+
+  it('asm_id appears in the template + error-file column contract', async () => {
+    const { prisma } = makePrisma({ existingCodes: [] });
+    const svc = new SitesService(prisma);
+    // Template header carries asm_id (auto-derived from SITE_UPLOAD_HEADERS).
+    const tplWb = XLSX.read(svc.buildUploadTemplate(), { type: 'buffer' });
+    const tplHeader = (XLSX.utils.sheet_to_json<string[]>(
+      tplWb.Sheets[tplWb.SheetNames[0]], { header: 1, defval: '', raw: false },
+    ) as string[][])[0];
+    expect(tplHeader).toContain('asm_id');
+    // Error file (a rejected row) echoes asm_id back for in-place fixing.
+    const buffer = buildXlsxBuffer([{ name: 'NoCode', asm_id: 'ASM-7' }]); // missing code → rejected
+    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
+    const rows = readErrorFile(res.errorFileBase64 as string);
+    const asmIdx = rows[0].indexOf('asm_id');
+    expect(asmIdx).toBeGreaterThan(-1);
+    expect(rows[1][asmIdx]).toBe('ASM-7');
   });
 });

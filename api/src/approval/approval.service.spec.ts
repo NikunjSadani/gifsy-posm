@@ -2,13 +2,30 @@ import { ConflictException, ForbiddenException, NotFoundException, StreamableFil
 import { validate } from 'class-validator';
 import { plainToInstance } from 'class-transformer';
 import { Prisma } from '@prisma/client';
-import { type Readable } from 'node:stream';
+import { Readable } from 'node:stream';
 import * as XLSX from 'xlsx';
 import { ApprovalService } from './approval.service';
 import { RejectRecceDto } from './dto/reject-recce.dto';
 import { RecordsStage } from './dto/records-query.dto';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import type { PrismaService } from '../prisma/prisma.service';
+import type { ReportsService } from '../reports/reports.service';
+
+/**
+ * A stub ReportsService for the ApprovalService constructor. The records drill-down export now
+ * delegates to `reports.outletExecutionXlsxStream`; every other ApprovalService path ignores it.
+ * Returns a jest.fn so the recordsXlsx tests can assert the delegation (user / mode / siteIds).
+ */
+function makeReports() {
+  const outletExecutionXlsxStream = jest.fn(
+    (_user: JwtPayload, _q: { mode?: string }, _opts: { siteIds?: Set<string> }) =>
+      Readable.from(['stub-xlsx']),
+  );
+  return {
+    reports: { outletExecutionXlsxStream } as unknown as ReportsService,
+    outletExecutionXlsxStream,
+  };
+}
 
 /** Drain a streamed xlsx to its parsed rows (AOA of the first sheet). */
 function collect(stream: Readable): Promise<Buffer> {
@@ -72,7 +89,7 @@ const user = (over: Partial<JwtPayload>): JwtPayload => ({
 describe('ApprovalService.listQueue — scoping', () => {
   it('ASM: where pins the tenant AND site.asmUserId = user.sub, status SUBMITTED', async () => {
     const { prisma, fns } = makePrisma();
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await svc.listQueue(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), {});
     const where = fns.recce.findMany.mock.calls[0][0].where;
     expect(where.clientId).toBe('c1');
@@ -82,7 +99,7 @@ describe('ApprovalService.listQueue — scoping', () => {
 
   it('CLIENT_ADMIN: tenant-scoped, no site narrowing', async () => {
     const { prisma, fns } = makePrisma();
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await svc.listQueue(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), {});
     const where = fns.recce.findMany.mock.calls[0][0].where;
     expect(where.clientId).toBe('c1');
@@ -91,14 +108,14 @@ describe('ApprovalService.listQueue — scoping', () => {
 
   it('GIFSY_ADMIN un-assumed: platform-wide (no clientId filter)', async () => {
     const { prisma, fns } = makePrisma();
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await svc.listQueue(user({ role: 'GIFSY_ADMIN', clientId: 'gifsy', assumed: false }), {});
     expect(fns.recce.findMany.mock.calls[0][0].where.clientId).toBeUndefined();
   });
 
   it('ASM site filter merges into (never overwrites) the asm-territory pin', async () => {
     const { prisma, fns } = makePrisma();
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await svc.listQueue(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), { town: 'Pune' });
     const where = fns.recce.findMany.mock.calls[0][0].where;
     expect(where.site).toEqual({ asmUserId: 'asm-7', town: { contains: 'Pune', mode: 'insensitive' } });
@@ -110,7 +127,7 @@ describe('ApprovalService.approve — transition + scope re-check on the mutatio
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue({ id: 'r1', status: 'SUBMITTED', clientId: 'c1', site: { asmUserId: 'asm-7' } });
     fns.recce.update.mockResolvedValue({ id: 'r1', status: 'APPROVED' });
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await svc.approve(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), 'r1');
     const data = fns.recce.update.mock.calls[0][0].data;
     expect(data.status).toBe('APPROVED');
@@ -128,7 +145,7 @@ describe('ApprovalService.approve — transition + scope re-check on the mutatio
     const order: string[] = [];
     fns.recce.update.mockImplementation(async () => { order.push('update'); return { id: 'r1', status: 'APPROVED' }; });
     fns.auditLog.create.mockImplementation(async () => { order.push('audit'); return {}; });
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await svc.approve(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), 'r1');
     // A single transaction wraps both writes, in order (state change then append-only audit).
     expect(fns.$transaction).toHaveBeenCalledTimes(1);
@@ -138,7 +155,7 @@ describe('ApprovalService.approve — transition + scope re-check on the mutatio
   it('ASM cannot approve a FOREIGN-site recce → 403, never updates', async () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue({ id: 'r9', status: 'SUBMITTED', clientId: 'c1', site: { asmUserId: 'someone-else' } });
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await expect(
       svc.approve(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), 'r9'),
     ).rejects.toBeInstanceOf(ForbiddenException);
@@ -148,7 +165,7 @@ describe('ApprovalService.approve — transition + scope re-check on the mutatio
   it('a recce id outside the caller tenant → 404 (findFirst carried the clientId filter)', async () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue(null);
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await expect(svc.approve(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'other')).rejects.toBeInstanceOf(NotFoundException);
     expect(fns.recce.findFirst.mock.calls[0][0].where).toMatchObject({ id: 'other', clientId: 'c1' });
   });
@@ -156,7 +173,7 @@ describe('ApprovalService.approve — transition + scope re-check on the mutatio
   it('double-approve (already APPROVED) → 409, never updates', async () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue({ id: 'r1', status: 'APPROVED', clientId: 'c1', site: { asmUserId: 'asm-7' } });
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await expect(
       svc.approve(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), 'r1'),
     ).rejects.toBeInstanceOf(ConflictException);
@@ -169,7 +186,7 @@ describe('ApprovalService.approve — transition + scope re-check on the mutatio
     fns.recce.findFirst.mockResolvedValue({ id: 'r1', status: 'SUBMITTED', clientId: 'c1', site: { asmUserId: 'asm-7' } });
     // ...but the status-guarded update matches 0 rows because the winner already flipped it.
     fns.recce.update.mockRejectedValue(notFoundError());
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await expect(
       svc.approve(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), 'r1'),
     ).rejects.toBeInstanceOf(ConflictException);
@@ -182,7 +199,7 @@ describe('ApprovalService.approve — transition + scope re-check on the mutatio
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue({ id: 'r1', status: 'SUBMITTED', clientId: 'c1', site: { asmUserId: 'asm-7' } });
     fns.recce.update.mockRejectedValue(notFoundError());
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await expect(
       svc.reject(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), 'r1', { reasonCode: 'BLURRY' } as RejectRecceDto),
     ).rejects.toBeInstanceOf(ConflictException);
@@ -194,7 +211,7 @@ describe('ApprovalService.approve — transition + scope re-check on the mutatio
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue({ id: 'r1', status: 'SUBMITTED', clientId: 'cX', site: { asmUserId: null } });
     fns.recce.update.mockResolvedValue({ id: 'r1', status: 'APPROVED' });
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await svc.approve(user({ role: 'GIFSY_ADMIN', clientId: 'gifsy', assumed: false }), 'r1');
     expect(fns.recce.findFirst.mock.calls[0][0].where.clientId).toBeUndefined();
   });
@@ -205,7 +222,7 @@ describe('ApprovalService.reject — transition', () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue({ id: 'r1', status: 'SUBMITTED', clientId: 'c1', site: { asmUserId: 'asm-7' } });
     fns.recce.update.mockResolvedValue({ id: 'r1', status: 'REJECTED' });
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await svc.reject(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), 'r1', { reasonCode: 'BLURRY' } as RejectRecceDto);
     const data = fns.recce.update.mock.calls[0][0].data;
     expect(data.status).toBe('REJECTED');
@@ -216,7 +233,7 @@ describe('ApprovalService.reject — transition', () => {
   it('reject on an already-REJECTED recce → 409', async () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue({ id: 'r1', status: 'REJECTED', clientId: 'c1', site: { asmUserId: 'asm-7' } });
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await expect(
       svc.reject(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), 'r1', { reasonCode: 'OTHER' } as RejectRecceDto),
     ).rejects.toBeInstanceOf(ConflictException);
@@ -257,7 +274,7 @@ describe('ApprovalService.bulkApprove — scoped, approve-only, skips out-of-sco
         // 'missing' is absent from the result set entirely.
       ]);
     });
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     const res = await svc.bulkApprove(
       user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }),
       { ids: ['ok', 'foreign', 'done', 'missing'] },
@@ -279,7 +296,7 @@ describe('ApprovalService.bulkApprove — scoped, approve-only, skips out-of-sco
   it('approves nothing when every id is out of scope (no write, no audit)', async () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findMany.mockResolvedValue([{ id: 'foreign', status: 'SUBMITTED', site: { asmUserId: 'other' } }]);
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     const res = await svc.bulkApprove(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), { ids: ['foreign'] });
     expect(res.approvedCount).toBe(0);
     expect(fns.recce.updateMany).not.toHaveBeenCalled();
@@ -300,7 +317,7 @@ describe('ApprovalService.bulkApprove — scoped, approve-only, skips out-of-sco
     });
     // The guarded updateMany only flips the row still SUBMITTED.
     fns.recce.updateMany.mockResolvedValue({ count: 1 });
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     const res = await svc.bulkApprove(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), { ids: ['ok1', 'ok2'] });
 
     // Count + ids reflect only what THIS call transitioned — never the over-reported candidate list.
@@ -328,7 +345,7 @@ describe('ApprovalService.getRecce — scoped detail read (any status)', () => {
   it('ASM: findFirst pins tenant + site.asmUserId + id; returns the mapped item', async () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue(recceRow());
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     const item = await svc.getRecce(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), 'r1');
     const where = fns.recce.findFirst.mock.calls[0][0].where;
     expect(where).toMatchObject({ id: 'r1', clientId: 'c1', site: { asmUserId: 'asm-7' } });
@@ -353,7 +370,7 @@ describe('ApprovalService.getRecce — scoped detail read (any status)', () => {
         },
       ],
     });
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     const item = await svc.getRecce(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), 'r1');
     expect(item.posms[0].qualityFlags).toEqual({
       blur: true, blank: true, lowLight: false, overexposed: true, lowAccuracy: false,
@@ -364,7 +381,7 @@ describe('ApprovalService.getRecce — scoped detail read (any status)', () => {
   it('an id outside the caller scope (findFirst → null) → 404', async () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue(null);
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await expect(
       svc.getRecce(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'x'),
     ).rejects.toBeInstanceOf(NotFoundException);
@@ -373,7 +390,7 @@ describe('ApprovalService.getRecce — scoped detail read (any status)', () => {
   it('CLIENT_ADMIN: tenant-scoped, no site narrowing', async () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue(recceRow());
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await svc.getRecce(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'r1');
     const where = fns.recce.findFirst.mock.calls[0][0].where;
     expect(where.clientId).toBe('c1');
@@ -383,7 +400,7 @@ describe('ApprovalService.getRecce — scoped detail read (any status)', () => {
   it('un-assumed GIFSY_ADMIN: platform-wide (no clientId filter)', async () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue(recceRow());
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await svc.getRecce(user({ role: 'GIFSY_ADMIN', clientId: 'gifsy', assumed: false }), 'r1');
     expect(fns.recce.findFirst.mock.calls[0][0].where.clientId).toBeUndefined();
   });
@@ -392,7 +409,7 @@ describe('ApprovalService.getRecce — scoped detail read (any status)', () => {
 describe('ApprovalService.waterfall — scoped counts', () => {
   it('ASM: site/recce/install counts all carry the asm-territory pin', async () => {
     const { prisma, fns } = makePrisma();
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await svc.waterfall(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }));
     expect(fns.site.count.mock.calls[0][0].where).toEqual({ clientId: 'c1', asmUserId: 'asm-7' });
     expect(fns.recce.count.mock.calls[0][0].where).toEqual({ clientId: 'c1', site: { asmUserId: 'asm-7' } });
@@ -428,7 +445,7 @@ describe('ApprovalService.waterfall — scoped counts', () => {
     fns.installation.count
       .mockResolvedValueOnce(3) // installed
       .mockResolvedValueOnce(2); // audited
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     const res = await svc.waterfall(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }));
     expect(res).toEqual({
       totalSites: 10, recced: 8, approved: 6, hoApproved: 4, installed: 3, audited: 2, pendingInstall: 1,
@@ -443,7 +460,7 @@ describe('ApprovalService.waterfall — scoped counts', () => {
 describe('ApprovalService — R3: the ASM lane excludes MANUAL recces', () => {
   it('listQueue is APP-only (recceMode APP added to the queue where)', async () => {
     const { prisma, fns } = makePrisma();
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await svc.listQueue(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), {});
     expect(fns.recce.findMany.mock.calls[0][0].where.recceMode).toBe('APP');
   });
@@ -451,7 +468,7 @@ describe('ApprovalService — R3: the ASM lane excludes MANUAL recces', () => {
   it('getRecce filters to APP recces (a manual id → 404)', async () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue(null);
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await expect(
       svc.getRecce(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), 'x'),
     ).rejects.toBeInstanceOf(NotFoundException);
@@ -461,7 +478,7 @@ describe('ApprovalService — R3: the ASM lane excludes MANUAL recces', () => {
   it('approve on a MANUAL recce → 404 (it belongs to the HO console, never the ASM stage)', async () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue({ id: 'rM', status: 'SUBMITTED', clientId: 'c1', recceMode: 'MANUAL', site: { asmUserId: 'asm-7' } });
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await expect(
       svc.approve(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), 'rM'),
     ).rejects.toBeInstanceOf(NotFoundException);
@@ -471,7 +488,7 @@ describe('ApprovalService — R3: the ASM lane excludes MANUAL recces', () => {
   it('reject on a MANUAL recce → 404, never updates', async () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue({ id: 'rM', status: 'SUBMITTED', clientId: 'c1', recceMode: 'MANUAL', site: { asmUserId: 'asm-7' } });
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await expect(
       svc.reject(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), 'rM', { reasonCode: 'OTHER' } as RejectRecceDto),
     ).rejects.toBeInstanceOf(NotFoundException);
@@ -480,7 +497,7 @@ describe('ApprovalService — R3: the ASM lane excludes MANUAL recces', () => {
 
   it('bulkApprove candidate read is APP-only (manual ids never enter the candidate set)', async () => {
     const { prisma, fns } = makePrisma();
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await svc.bulkApprove(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), { ids: ['x'] });
     expect(fns.recce.findMany.mock.calls[0][0].where.recceMode).toBe('APP');
   });
@@ -489,7 +506,7 @@ describe('ApprovalService — R3: the ASM lane excludes MANUAL recces', () => {
 describe('ApprovalService — resubmitted (HO-bound) recces are excluded from the ASM lane', () => {
   it('listQueue pins hoReviewStatus NONE (a resubmitted SUBMITTED+APP recce is HO-bound, not ASM)', async () => {
     const { prisma, fns } = makePrisma();
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await svc.listQueue(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), {});
     expect(fns.recce.findMany.mock.calls[0][0].where.hoReviewStatus).toBe('NONE');
   });
@@ -498,7 +515,7 @@ describe('ApprovalService — resubmitted (HO-bound) recces are excluded from th
     const { prisma, fns } = makePrisma();
     // The hoReviewStatus:'NONE' predicate excludes the resubmitted recce → findFirst returns null.
     fns.recce.findFirst.mockResolvedValue(null);
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await expect(
       svc.approve(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), 'r1'),
     ).rejects.toBeInstanceOf(NotFoundException);
@@ -509,7 +526,7 @@ describe('ApprovalService — resubmitted (HO-bound) recces are excluded from th
   it('reject load guard also pins hoReviewStatus NONE', async () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue(null);
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await expect(
       svc.reject(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), 'r1', { reasonCode: 'BLURRY' } as RejectRecceDto),
     ).rejects.toBeInstanceOf(NotFoundException);
@@ -518,7 +535,7 @@ describe('ApprovalService — resubmitted (HO-bound) recces are excluded from th
 
   it('bulkApprove candidate read pins hoReviewStatus NONE (resubmitted recces never enter the set)', async () => {
     const { prisma, fns } = makePrisma();
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await svc.bulkApprove(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), { ids: ['x'] });
     expect(fns.recce.findMany.mock.calls[0][0].where.hoReviewStatus).toBe('NONE');
   });
@@ -531,7 +548,7 @@ describe('ApprovalService.records — scoped per-tile drill-down', () => {
       { id: 's1', code: 'A1', name: 'Site A1', town: 'Pune', status: 'ACTIVE' },
     ]);
     fns.site.count.mockResolvedValue(1);
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     const res = await svc.records(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), { stage: RecordsStage.OUTLETS });
     expect(fns.site.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', asmUserId: 'asm-7' });
     expect(res.items[0]).toMatchObject({ id: 's1', outletCode: 'A1', outletName: 'Site A1', town: 'Pune', recceId: null, status: 'ACTIVE' });
@@ -554,7 +571,7 @@ describe('ApprovalService.records — scoped per-tile drill-down', () => {
       { id: 'rM', status: 'SUBMITTED', recceMode: 'MANUAL', site: { code: 'A2', name: 'Site A2', town: null } },
     ]);
     fns.recce.count.mockResolvedValue(2);
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     const res = await svc.records(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), { stage: RecordsStage.RECCE });
     expect(fns.recce.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', site: { asmUserId: 'asm-7' } });
     // STABLE composite order: createdAt (newest-first) + an `id` tiebreaker so pagination is
@@ -567,21 +584,21 @@ describe('ApprovalService.records — scoped per-tile drill-down', () => {
 
   it('asm-approved: status APPROVED && approvedById set (manual + resubmitted-then-HO-approved APP excluded)', async () => {
     const { prisma, fns } = makePrisma();
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await svc.records(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), { stage: RecordsStage.ASM_APPROVED });
     expect(fns.recce.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', site: { asmUserId: 'asm-7' }, status: 'APPROVED', approvedById: { not: null } });
   });
 
   it('ho-approved: adds status APPROVED && hoReviewStatus APPROVED', async () => {
     const { prisma, fns } = makePrisma();
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await svc.records(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), { stage: RecordsStage.HO_APPROVED });
     expect(fns.recce.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', status: 'APPROVED', hoReviewStatus: 'APPROVED' });
   });
 
   it('pending-install: recce-level installation:null with the ASM site pin preserved; breakdown rides the same where', async () => {
     const { prisma, fns } = makePrisma();
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await svc.records(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), { stage: RecordsStage.PENDING_INSTALL });
     const where = {
       clientId: 'c1', site: { asmUserId: 'asm-7' },
@@ -598,7 +615,7 @@ describe('ApprovalService.records — scoped per-tile drill-down', () => {
       { id: 'i1', status: 'SUBMITTED', site: { code: 'A1', name: 'Site A1', town: 'Pune' } },
     ]);
     fns.installation.count.mockResolvedValue(1);
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     const res = await svc.records(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), { stage: RecordsStage.INSTALLED });
     const installWhere = { clientId: 'c1', site: { asmUserId: 'asm-7' } };
     expect(fns.installation.findMany.mock.calls[0][0].where).toEqual(installWhere);
@@ -617,7 +634,7 @@ describe('ApprovalService.records — scoped per-tile drill-down', () => {
       { id: 't1', code: 'A', name: 'Board' },
       { id: 't2', code: 'B', name: 'Shelf' },
     ]);
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     const res = await svc.records(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), { stage: RecordsStage.RECCE });
     expect(res.byElementType).toEqual([
       { code: 'B', name: 'Shelf', count: 5 },
@@ -627,7 +644,7 @@ describe('ApprovalService.records — scoped per-tile drill-down', () => {
 
   it('pagination: defaults limit 50, caps limit at 200, and the first page has no cursor/skip', async () => {
     const { prisma, fns } = makePrisma();
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     const res = await svc.records(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), { stage: RecordsStage.RECCE, limit: 9999 });
     expect(res.limit).toBe(200);
     // Keyset first page: a bare `take`, no offset `skip` and no `cursor`.
@@ -643,7 +660,7 @@ describe('ApprovalService.records — scoped per-tile drill-down', () => {
       { id: 'r9', status: 'SUBMITTED', recceMode: 'APP', site: { code: 'A9', name: 'Site A9', town: 't' } },
     ]);
     fns.recce.count.mockResolvedValue(10);
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     const res = await svc.records(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), {
       stage: RecordsStage.RECCE,
       afterId: 'r5',
@@ -663,7 +680,7 @@ describe('ApprovalService.records — scoped per-tile drill-down', () => {
 
   it('un-assumed GIFSY_ADMIN: platform-wide (no clientId filter) on a records stage', async () => {
     const { prisma, fns } = makePrisma();
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     await svc.records(user({ role: 'GIFSY_ADMIN', clientId: 'gifsy', assumed: false }), { stage: RecordsStage.RECCE });
     expect(fns.recce.findMany.mock.calls[0][0].where.clientId).toBeUndefined();
   });
@@ -683,7 +700,7 @@ describe('ApprovalService.records — scoped per-tile drill-down', () => {
       },
     ]);
     fns.recce.count.mockResolvedValue(1);
-    const svc = new ApprovalService(prisma);
+    const svc = new ApprovalService(prisma, makeReports().reports);
     const res = await svc.records(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), { stage: RecordsStage.RECCE });
     expect(res.items[0]).toEqual({
       id: 'r1',
@@ -701,35 +718,49 @@ describe('ApprovalService.records — scoped per-tile drill-down', () => {
   });
 });
 
-describe('ApprovalService.recordsXlsx — scoped enriched export', () => {
-  it('streams the enriched columns + rows for the recce stage (uncapped, id-cursor batches)', async () => {
+describe('ApprovalService.recordsXlsx — delegates to the shared full-column report builder', () => {
+  it('a recce stage resolves the matched outlet siteIds and hands them to the report builder (recce mode)', async () => {
     const { prisma, fns } = makePrisma();
-    fns.recce.findMany.mockResolvedValueOnce([
-      {
-        id: 'r1',
-        status: 'REJECTED',
-        recceMode: 'APP',
-        hoReviewStatus: 'NONE',
-        capturedAt: new Date('2026-10-18T00:00:00.000Z'),
-        site: { code: 'A1', name: 'Site A1', town: 'Pune', vendor: { name: 'Vendor One' } },
-        posms: [{ dimensions: { width: 4, height: 3, unit: 'ft' }, posmType: { name: 'Glow Sign Board' } }],
-      },
-    ]);
-    const svc = new ApprovalService(prisma);
-    const file = svc.recordsXlsx(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), { stage: RecordsStage.RECCE });
+    // The stage's matched recces resolve to a DISTINCT siteId set (the outlets the export covers).
+    fns.recce.findMany.mockResolvedValueOnce([{ siteId: 's1' }, { siteId: 's2' }]);
+    const { reports, outletExecutionXlsxStream } = makeReports();
+    const svc = new ApprovalService(prisma, reports);
+
+    const u = user({ role: 'CLIENT_ADMIN', clientId: 'c1' });
+    const file = await svc.recordsXlsx(u, { stage: RecordsStage.RECCE });
     expect(file).toBeInstanceOf(StreamableFile);
-    const rows = await readStreamedRows(file);
-    expect(rows[0]).toEqual(['Outlet Code', 'Outlet Name', 'Town', 'Vendor', 'Element(s)', 'W × H', 'Recce Date', 'Status']);
-    expect(rows[1]).toEqual(['A1', 'Site A1', 'Pune', 'Vendor One', 'Glow Sign Board', '4 × 3 ft', '2026-10-18', 'Rejected']);
-    expect(fns.recce.findMany.mock.calls[0][0].take).toBe(500);
-    expect(fns.recce.findMany.mock.calls[0][0].orderBy).toEqual({ id: 'asc' });
+
+    // The siteId resolution runs against the SAME scoped recce `where` (select siteId, distinct).
+    const resolveCall = fns.recce.findMany.mock.calls[0][0];
+    expect(resolveCall.select).toEqual({ siteId: true });
+    expect(resolveCall.distinct).toEqual(['siteId']);
+
+    // The builder is invoked with the caller, recce mode, and the resolved siteIds set.
+    expect(outletExecutionXlsxStream).toHaveBeenCalledTimes(1);
+    const [callUser, reportQ, opts] = outletExecutionXlsxStream.mock.calls[0];
+    expect(callUser).toBe(u);
+    expect(reportQ).toEqual({ mode: 'recce' });
+    expect([...opts.siteIds!].sort()).toEqual(['s1', 's2']);
   });
 
-  it('ASM export is TERRITORY-SCOPED (isolation): query pinned to site.asmUserId', async () => {
+  it('the install stage uses installed mode and resolves siteIds from the installations', async () => {
     const { prisma, fns } = makePrisma();
-    const svc = new ApprovalService(prisma);
-    const file = svc.recordsXlsx(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), { stage: RecordsStage.RECCE });
-    await readStreamedRows(file); // drain so the cursor batch runs
+    fns.installation.findMany.mockResolvedValueOnce([{ siteId: 's9' }]);
+    const { reports, outletExecutionXlsxStream } = makeReports();
+    const svc = new ApprovalService(prisma, reports);
+
+    await svc.recordsXlsx(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), { stage: RecordsStage.INSTALLED });
+    const [, reportQ, opts] = outletExecutionXlsxStream.mock.calls[0];
+    expect(reportQ).toEqual({ mode: 'installed' });
+    expect([...opts.siteIds!]).toEqual(['s9']);
+    expect(fns.installation.findMany.mock.calls[0][0].select).toEqual({ siteId: true });
+  });
+
+  it('ASM export is TERRITORY-SCOPED (isolation): the siteId resolution query is pinned to site.asmUserId', async () => {
+    const { prisma, fns } = makePrisma();
+    const { reports } = makeReports();
+    const svc = new ApprovalService(prisma, reports);
+    await svc.recordsXlsx(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), { stage: RecordsStage.RECCE });
     expect(fns.recce.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', site: { asmUserId: 'asm-7' } });
   });
 });

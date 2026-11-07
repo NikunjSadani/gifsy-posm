@@ -81,6 +81,8 @@ export interface AdminUser {
   email: string | null;
   vendorId: string | null;
   promoterCode: string | null;
+  /** External ASM identifier (report "ASM Id" column) — optional, non-unique passthrough. */
+  asmIdCode: string | null;
   isActive: boolean;
   createdAt: string;
   updatedAt: string;
@@ -104,6 +106,8 @@ export interface Site {
   rsCode: string | null;
   /** Human RS/distributor name (sits alongside the RS code). */
   rsName: string | null;
+  /** External ASM identifier (report "ASM Id" column) — optional, non-unique passthrough. */
+  asmIdCode: string | null;
   beatName: string | null;
   channel: string | null;
   address: string | null;
@@ -177,6 +181,7 @@ export const USER_UPLOAD_HEADERS = [
   'phone',
   'vendor_code',
   'promoter_code',
+  'asm_id',
   'password',
 ] as const;
 export const USER_UPLOAD_REQUIRED_HEADERS = ['email', 'name', 'role'] as const;

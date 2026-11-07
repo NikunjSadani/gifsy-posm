@@ -38,7 +38,7 @@ import { displayPhone } from '@/lib/admin/format';
 
 type Editing = { mode: 'create' } | { mode: 'edit'; user: AdminUser } | null;
 
-const emptyForm = { name: '', email: '', password: '', phone: '', role: '' as '' | ManagedRole, vendorId: '', promoterCode: '' };
+const emptyForm = { name: '', email: '', password: '', phone: '', role: '' as '' | ManagedRole, vendorId: '', promoterCode: '', asmIdCode: '' };
 
 export default function UsersPage() {
   const [users, setUsers] = useState<AdminUser[]>([]);
@@ -117,7 +117,7 @@ export default function UsersPage() {
     // Stored phone is +91XXXXXXXXXX — show the bare 10 digits for editing (may be absent now).
     const bare = u.phone ? (/^\+91(\d{10})$/.exec(u.phone)?.[1] ?? u.phone) : '';
     // Password is never shown; a blank field on edit leaves the current password unchanged.
-    setForm({ name: u.name, email: u.email ?? '', password: '', phone: bare, role: u.role, vendorId: u.vendorId ?? '', promoterCode: u.promoterCode ?? '' });
+    setForm({ name: u.name, email: u.email ?? '', password: '', phone: bare, role: u.role, vendorId: u.vendorId ?? '', promoterCode: u.promoterCode ?? '', asmIdCode: u.asmIdCode ?? '' });
     setFieldErrors({});
     setFormError(null);
   };
@@ -160,6 +160,8 @@ export default function UsersPage() {
         vendorId: vendorLinked ? form.vendorId : null,
         // Send the promoter code for vendor logins; a non-vendor role sends "" to clear it.
         promoterCode: vendorLinked ? form.promoterCode.trim() : '',
+        // ASM Id is an informational label (any role) — "" clears it.
+        asmIdCode: form.asmIdCode.trim(),
         // Only send a password when the admin typed a new one (blank = keep current).
         ...(pw ? { password: pw } : {}),
       };
@@ -173,6 +175,7 @@ export default function UsersPage() {
         ...(pw ? { password: pw } : {}),
         ...(vendorLinked ? { vendorId: form.vendorId } : {}),
         ...(vendorLinked && form.promoterCode.trim() ? { promoterCode: form.promoterCode.trim() } : {}),
+        ...(form.asmIdCode.trim() ? { asmIdCode: form.asmIdCode.trim() } : {}),
       };
       res = await usersApi.create(body);
     }
@@ -311,6 +314,13 @@ export default function UsersPage() {
         value={form.role || undefined}
         onValueChange={onRoleChange}
         error={fieldErrors.role}
+      />
+      <Input
+        label="ASM Id (optional)"
+        placeholder="External ASM identifier"
+        value={form.asmIdCode}
+        onChange={(e) => setForm((f) => ({ ...f, asmIdCode: e.target.value }))}
+        maxLength={60}
       />
       {showVendorPicker && (
         <>

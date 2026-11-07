@@ -1,9 +1,10 @@
-import { ConflictException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { validate } from 'class-validator';
 import { plainToInstance } from 'class-transformer';
 import { Prisma } from '@prisma/client';
 import { AuditReviewService } from './audit-review.service';
 import { RejectInstallationDto } from './dto/reject-installation.dto';
+import { ReclassifyInstallationDto } from './dto/reclassify-installation.dto';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import type { PrismaService } from '../prisma/prisma.service';
 
@@ -27,6 +28,8 @@ function makePrisma() {
       findFirst: jest.fn(),
       update: jest.fn().mockResolvedValue({}),
     },
+    installPosm: { update: jest.fn().mockResolvedValue({}) },
+    posmType: { findMany: jest.fn().mockResolvedValue([]) },
     auditLog: { create: jest.fn().mockResolvedValue({}) },
   };
   // Interactive-callback form: the transition + its audit row run inside ONE transaction; the
@@ -132,6 +135,29 @@ describe('AuditReviewService.getInstallation — scoped detail read (any status)
     ).rejects.toBeInstanceOf(NotFoundException);
   });
 
+  it('surfaces reclassifyStatus + per-element slotNo + any pending proposedPosmType (Workstream C)', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue({
+      ...installRow(),
+      status: 'SUBMITTED',
+      reclassifyStatus: 'PENDING',
+      posms: [
+        {
+          id: 'ip1', reccePosmId: 'rp1', photo: { key: 'posm-media/c1/install.jpg' },
+          captureLat: null, captureLng: null, geoFenceOk: true,
+          distanceFromRecce: null, beforeAfterDiffOk: true, qualityFlags: null,
+          reccePosm: { slotNo: 1, photo: 'posm-media/c1/recce.jpg', dimensions: null, markup: null, posmType: { id: 'old1', code: 'BOARD', name: 'Board' } },
+          proposedPosmType: { id: 'new1', code: 'GSB', name: 'Glow Sign Board' },
+        },
+      ],
+    });
+    const svc = new AuditReviewService(prisma);
+    const item = await svc.getInstallation(user({ role: 'AUDITOR', clientId: 'c1' }), 'i1');
+    expect(item.reclassifyStatus).toBe('PENDING');
+    expect(item.compare[0].slotNo).toBe(1);
+    expect(item.compare[0].proposedPosmType).toEqual({ id: 'new1', code: 'GSB', name: 'Glow Sign Board' });
+  });
+
   it('un-assumed GIFSY_ADMIN: platform-wide (no clientId filter)', async () => {
     const { prisma, fns } = makePrisma();
     fns.installation.findFirst.mockResolvedValue(installRow());
@@ -209,7 +235,7 @@ describe('AuditReviewService.approve/reject — transitions', () => {
     await expect(svc.approve(user({ role: 'AUDITOR', sub: 'aud-1', clientId: 'c1' }), 'i1')).rejects.toBeInstanceOf(
       ConflictException,
     );
-    expect(fns.installation.update.mock.calls[0][0].where).toEqual({ id: 'i1', status: 'SUBMITTED' });
+    expect(fns.installation.update.mock.calls[0][0].where).toEqual({ id: 'i1', status: 'SUBMITTED', reclassifyStatus: { not: 'PENDING' } });
     expect(fns.auditLog.create).not.toHaveBeenCalled();
   });
 
@@ -223,8 +249,206 @@ describe('AuditReviewService.approve/reject — transitions', () => {
         reasonCode: 'POSM_NOT_VISIBLE',
       } as RejectInstallationDto),
     ).rejects.toBeInstanceOf(ConflictException);
-    expect(fns.installation.update.mock.calls[0][0].where).toEqual({ id: 'i1', status: 'SUBMITTED' });
+    expect(fns.installation.update.mock.calls[0][0].where).toEqual({ id: 'i1', status: 'SUBMITTED', reclassifyStatus: { not: 'PENDING' } });
     expect(fns.auditLog.create).not.toHaveBeenCalled();
+  });
+
+  // FIX 1: an audit may not settle while an element reclassification is awaiting install-HO review.
+  it('Fix 1: approve → 409 when a reclassification is PENDING (never updates)', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED', reclassifyStatus: 'PENDING' });
+    const svc = new AuditReviewService(prisma);
+    await expect(svc.approve(user({ role: 'AUDITOR', clientId: 'c1' }), 'i1')).rejects.toBeInstanceOf(ConflictException);
+    expect(fns.installation.update).not.toHaveBeenCalled();
+  });
+
+  it('Fix 1: reject → 409 when a reclassification is PENDING (never updates)', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED', reclassifyStatus: 'PENDING' });
+    const svc = new AuditReviewService(prisma);
+    await expect(
+      svc.reject(user({ role: 'AUDITOR', clientId: 'c1' }), 'i1', { reasonCode: 'WRONG_POSM' } as RejectInstallationDto),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(fns.installation.update).not.toHaveBeenCalled();
+  });
+});
+
+describe('AuditReviewService.proposeReclassify — Workstream C (auditor element-change)', () => {
+  /** The tenant-scoped load shape the service reads before staging a reclassify. */
+  const load = (over: Record<string, unknown> = {}) => ({
+    id: 'i1',
+    clientId: 'c1',
+    status: 'SUBMITTED',
+    reclassifyStatus: 'NONE',
+    site: { gsbAllowed: false },
+    posms: [
+      { id: 'ip1', reccePosm: { slotNo: 1, posmTypeId: 'old1' } },
+      { id: 'ip2', reccePosm: { slotNo: 2, posmTypeId: 'old2' } },
+    ],
+    ...over,
+  });
+
+  const dto = (changes: { slotNo: number; posmTypeId: string }[]) =>
+    ({ changes }) as ReclassifyInstallationDto;
+
+  it('stages the proposed type on the targeted InstallPosm + flips reclassifyStatus=PENDING + audits UPDATE', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue(load());
+    fns.posmType.findMany.mockResolvedValue([{ id: 'new1', isActive: true, isGsb: false }]);
+    fns.installation.update.mockResolvedValue({ id: 'i1', reclassifyStatus: 'PENDING' });
+    const svc = new AuditReviewService(prisma);
+
+    await svc.proposeReclassify(user({ role: 'AUDITOR', sub: 'aud-1', clientId: 'c1' }), 'i1', dto([{ slotNo: 1, posmTypeId: 'new1' }]));
+
+    // The guarded Installation flip: still-SUBMITTED AND not already reclassify-PENDING.
+    const instCall = fns.installation.update.mock.calls[0][0];
+    expect(instCall.where).toEqual({ id: 'i1', status: 'SUBMITTED', reclassifyStatus: { not: 'PENDING' } });
+    expect(instCall.data).toMatchObject({ reclassifyStatus: 'PENDING', reclassifyProposedById: 'aud-1' });
+    // slot 1 → ip1 gets the staged proposal (the original type on ReccePosm is untouched here).
+    expect(fns.installPosm.update).toHaveBeenCalledWith({ where: { id: 'ip1' }, data: { proposedPosmTypeId: 'new1' } });
+    // Posm-type validation was tenant-scoped to the installation's own clientId.
+    expect(fns.posmType.findMany.mock.calls[0][0].where).toMatchObject({ clientId: 'c1', id: { in: ['new1'] } });
+    expect(fns.auditLog.create.mock.calls[0][0].data).toMatchObject({ action: 'UPDATE', entityType: 'INSTALLATION', entityId: 'i1' });
+  });
+
+  it('stages BOTH slots when both are changed', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue(load());
+    fns.posmType.findMany.mockResolvedValue([
+      { id: 'new1', isActive: true, isGsb: false },
+      { id: 'new2', isActive: true, isGsb: false },
+    ]);
+    const svc = new AuditReviewService(prisma);
+    await svc.proposeReclassify(user({ role: 'AUDITOR', clientId: 'c1' }), 'i1', dto([
+      { slotNo: 1, posmTypeId: 'new1' },
+      { slotNo: 2, posmTypeId: 'new2' },
+    ]));
+    expect(fns.installPosm.update).toHaveBeenCalledWith({ where: { id: 'ip1' }, data: { proposedPosmTypeId: 'new1' } });
+    expect(fns.installPosm.update).toHaveBeenCalledWith({ where: { id: 'ip2' }, data: { proposedPosmTypeId: 'new2' } });
+  });
+
+  it('409 when the installation is not SUBMITTED (cannot reclassify a settled audit)', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue(load({ status: 'AUDIT_APPROVED' }));
+    const svc = new AuditReviewService(prisma);
+    await expect(
+      svc.proposeReclassify(user({ clientId: 'c1' }), 'i1', dto([{ slotNo: 1, posmTypeId: 'new1' }])),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(fns.installation.update).not.toHaveBeenCalled();
+    expect(fns.installPosm.update).not.toHaveBeenCalled();
+  });
+
+  it('409 when a reclassification is already PENDING (no double-propose)', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue(load({ reclassifyStatus: 'PENDING' }));
+    const svc = new AuditReviewService(prisma);
+    await expect(
+      svc.proposeReclassify(user({ clientId: 'c1' }), 'i1', dto([{ slotNo: 1, posmTypeId: 'new1' }])),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(fns.installation.update).not.toHaveBeenCalled();
+  });
+
+  it('400 when a proposed type is not an element type in this tenant', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue(load());
+    fns.posmType.findMany.mockResolvedValue([]); // nothing matched
+    const svc = new AuditReviewService(prisma);
+    await expect(
+      svc.proposeReclassify(user({ clientId: 'c1' }), 'i1', dto([{ slotNo: 1, posmTypeId: 'ghost' }])),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(fns.installation.update).not.toHaveBeenCalled();
+  });
+
+  it('400 when a proposed type is inactive', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue(load());
+    fns.posmType.findMany.mockResolvedValue([{ id: 'new1', isActive: false, isGsb: false }]);
+    const svc = new AuditReviewService(prisma);
+    await expect(
+      svc.proposeReclassify(user({ clientId: 'c1' }), 'i1', dto([{ slotNo: 1, posmTypeId: 'new1' }])),
+    ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('400 when a GSB element is proposed at a non-GSB outlet (GSB gate re-check)', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue(load({ site: { gsbAllowed: false } }));
+    fns.posmType.findMany.mockResolvedValue([{ id: 'gsb1', isActive: true, isGsb: true }]);
+    const svc = new AuditReviewService(prisma);
+    await expect(
+      svc.proposeReclassify(user({ clientId: 'c1' }), 'i1', dto([{ slotNo: 1, posmTypeId: 'gsb1' }])),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(fns.installation.update).not.toHaveBeenCalled();
+  });
+
+  it('allows a GSB element at a GSB-approved outlet', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue(load({ site: { gsbAllowed: true } }));
+    fns.posmType.findMany.mockResolvedValue([{ id: 'gsb1', isActive: true, isGsb: true }]);
+    const svc = new AuditReviewService(prisma);
+    await svc.proposeReclassify(user({ clientId: 'c1' }), 'i1', dto([{ slotNo: 1, posmTypeId: 'gsb1' }]));
+    expect(fns.installPosm.update).toHaveBeenCalledWith({ where: { id: 'ip1' }, data: { proposedPosmTypeId: 'gsb1' } });
+  });
+
+  it('400 on an unknown slot number (no element there)', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue(load({ posms: [{ id: 'ip1', reccePosm: { slotNo: 1, posmTypeId: 'old1' } }] }));
+    const svc = new AuditReviewService(prisma);
+    await expect(
+      svc.proposeReclassify(user({ clientId: 'c1' }), 'i1', dto([{ slotNo: 2, posmTypeId: 'new2' }])),
+    ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('400 on a duplicate slot in the request (ambiguous)', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue(load());
+    const svc = new AuditReviewService(prisma);
+    await expect(
+      svc.proposeReclassify(user({ clientId: 'c1' }), 'i1', dto([
+        { slotNo: 1, posmTypeId: 'new1' },
+        { slotNo: 1, posmTypeId: 'newX' },
+      ])),
+    ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('a cross-tenant / missing id → 404', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue(null);
+    const svc = new AuditReviewService(prisma);
+    await expect(
+      svc.proposeReclassify(user({ clientId: 'c1' }), 'other', dto([{ slotNo: 1, posmTypeId: 'new1' }])),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(fns.installation.findFirst.mock.calls[0][0].where).toMatchObject({ id: 'other', clientId: 'c1' });
+  });
+
+  it('lost race: the status-guarded flip matches 0 rows (P2025) → 409, no audit row', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue(load());
+    fns.posmType.findMany.mockResolvedValue([{ id: 'new1', isActive: true, isGsb: false }]);
+    fns.installation.update.mockRejectedValue(notFoundError());
+    const svc = new AuditReviewService(prisma);
+    await expect(
+      svc.proposeReclassify(user({ clientId: 'c1' }), 'i1', dto([{ slotNo: 1, posmTypeId: 'new1' }])),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(fns.auditLog.create).not.toHaveBeenCalled();
+  });
+});
+
+describe('ReclassifyInstallationDto — validation', () => {
+  it('requires at least one change', async () => {
+    const errors = await validate(plainToInstance(ReclassifyInstallationDto, { changes: [] }));
+    expect(errors.length).toBeGreaterThan(0);
+  });
+  it('rejects a slotNo outside 1..2 and an empty posmTypeId', async () => {
+    const errors = await validate(
+      plainToInstance(ReclassifyInstallationDto, { changes: [{ slotNo: 3, posmTypeId: '' }] }),
+    );
+    expect(errors.length).toBeGreaterThan(0);
+  });
+  it('accepts a well-formed change', async () => {
+    const errors = await validate(
+      plainToInstance(ReclassifyInstallationDto, { changes: [{ slotNo: 1, posmTypeId: 'pt-123' }] }),
+    );
+    expect(errors).toHaveLength(0);
   });
 });
 

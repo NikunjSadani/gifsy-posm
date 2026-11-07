@@ -51,6 +51,7 @@ interface SiteErrorRow {
   town: string;
   rs_code: string;
   rs_name: string;
+  asm_id: string;
   beat_name: string;
   channel: string;
   address: string;
@@ -82,6 +83,7 @@ interface SiteSuccessRow {
   town: string | null;
   rsCode: string | null;
   rsName: string | null;
+  asmIdCode: string | null;
   beatName: string | null;
   channel: string | null;
   address: string | null;
@@ -98,6 +100,7 @@ interface SiteSuccessRow {
     town: boolean;
     rsCode: boolean;
     rsName: boolean;
+    asmIdCode: boolean;
     beatName: boolean;
     channel: boolean;
     address: boolean;
@@ -391,6 +394,7 @@ export class SitesService {
           town: dto.town ?? null,
           rsCode: dto.rsCode ?? null,
           rsName: dto.rsName ?? null,
+          asmIdCode: dto.asmIdCode ?? null,
           beatName: dto.beatName ?? null,
           channel: dto.channel ?? null,
           address: dto.address ?? null,
@@ -426,6 +430,7 @@ export class SitesService {
     if (dto.town !== undefined) data.town = dto.town;
     if (dto.rsCode !== undefined) data.rsCode = dto.rsCode;
     if (dto.rsName !== undefined) data.rsName = dto.rsName;
+    if (dto.asmIdCode !== undefined) data.asmIdCode = dto.asmIdCode;
     if (dto.beatName !== undefined) data.beatName = dto.beatName;
     if (dto.channel !== undefined) data.channel = dto.channel;
     if (dto.address !== undefined) data.address = dto.address;
@@ -574,6 +579,7 @@ export class SitesService {
       const town = get('town');
       const rsCode = get('rs_code');
       const rsName = get('rs_name');
+      const asmIdCode = get('asm_id');
       const beatName = get('beat_name');
       const channel = get('channel');
       const address = get('address');
@@ -588,6 +594,7 @@ export class SitesService {
           rowNumber, code, name,
           lat: latRaw, lng: lngRaw,
           region, state, cluster, town, rs_code: rsCode, rs_name: rsName,
+          asm_id: asmIdCode,
           beat_name: beatName, channel, address, pincode,
           vendor_code: vendorCode, asm_email: asmEmail, gsb_allowed: gsbRaw, status: statusRaw,
           error_remarks: reason,
@@ -690,6 +697,7 @@ export class SitesService {
         town: town || null,
         rsCode: rsCode || null,
         rsName: rsName || null,
+        asmIdCode: asmIdCode || null,
         beatName: beatName || null,
         channel: channel || null,
         address: address || null,
@@ -706,6 +714,7 @@ export class SitesService {
           town: town !== '',
           rsCode: rsCode !== '',
           rsName: rsName !== '',
+          asmIdCode: asmIdCode !== '',
           beatName: beatName !== '',
           channel: channel !== '',
           address: address !== '',
@@ -729,7 +738,7 @@ export class SitesService {
             clientId, code: r.code, name: r.name,
             lat: r.lat, lng: r.lng,
             region: r.region, state: r.state, cluster: r.cluster,
-            town: r.town, rsCode: r.rsCode, rsName: r.rsName,
+            town: r.town, rsCode: r.rsCode, rsName: r.rsName, asmIdCode: r.asmIdCode,
             beatName: r.beatName, channel: r.channel, address: r.address, pincode: r.pincode,
             vendorId: r.vendorId, asmUserId: r.asmUserId, gsbAllowed: r.gsbAllowed, status: r.status,
           },
@@ -745,6 +754,7 @@ export class SitesService {
             ...(r.present.town ? { town: r.town } : {}),
             ...(r.present.rsCode ? { rsCode: r.rsCode } : {}),
             ...(r.present.rsName ? { rsName: r.rsName } : {}),
+            ...(r.present.asmIdCode ? { asmIdCode: r.asmIdCode } : {}),
             ...(r.present.beatName ? { beatName: r.beatName } : {}),
             ...(r.present.channel ? { channel: r.channel } : {}),
             ...(r.present.address ? { address: r.address } : {}),
@@ -973,6 +983,7 @@ export class SitesService {
     const data = errorRows.map((r) => [
       r.rowNumber, r.code, r.name, r.lat, r.lng,
       r.region, r.state, r.cluster, r.town, r.rs_code, r.rs_name,
+      r.asm_id,
       r.beat_name, r.channel, r.address, r.pincode,
       r.vendor_code, r.asm_email, r.gsb_allowed, r.status, r.error_remarks,
     ]);
@@ -1068,6 +1079,7 @@ export class SitesService {
     lat: Prisma.Decimal | null; lng: Prisma.Decimal | null;
     region?: string | null; state?: string | null; cluster?: string | null;
     town: string | null; rsCode: string | null; rsName?: string | null;
+    asmIdCode?: string | null;
     beatName?: string | null; channel?: string | null; address?: string | null;
     pincode?: string | null; vendorId: string | null; asmUserId: string | null;
     gsbAllowed?: boolean; status: SiteStatus;
@@ -1078,6 +1090,7 @@ export class SitesService {
       lng: site.lng != null ? site.lng.toString() : null,
       region: site.region ?? null, state: site.state ?? null, cluster: site.cluster ?? null,
       town: site.town, rsCode: site.rsCode, rsName: site.rsName ?? null,
+      asmIdCode: site.asmIdCode ?? null,
       beatName: site.beatName ?? null, channel: site.channel ?? null, address: site.address ?? null,
       pincode: site.pincode ?? null,
       vendorId: site.vendorId, asmUserId: site.asmUserId,

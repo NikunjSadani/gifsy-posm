@@ -1,4 +1,9 @@
-import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { Prisma, RejectReasonCode } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
@@ -6,6 +11,7 @@ import { tenantScope } from '../common/tenant-scope';
 import { readMediaValue } from '../capture/visibility-types';
 import { ListInstallQueueDto } from './dto/list-install-queue.dto';
 import { RejectInstallationDto } from './dto/reject-installation.dto';
+import { ReclassifyInstallationDto } from './dto/reclassify-installation.dto';
 
 /** JSON-safe snapshot for AuditLog. */
 const toJson = (v: unknown): Prisma.InputJsonValue =>
@@ -32,6 +38,8 @@ const INSTALL_INCLUDE = {
       reccePosm: {
         include: { posmType: { select: { id: true, code: true, name: true } } },
       },
+      // The auditor-proposed NEW type (reclassify), staged here until install-HO commits it.
+      proposedPosmType: { select: { id: true, code: true, name: true } },
     },
   },
 } satisfies Prisma.InstallationInclude;
@@ -126,6 +134,9 @@ export class AuditReviewService {
     return {
       id: inst.id,
       status: inst.status,
+      // Workstream C: a live reclassify proposal awaiting install-HO review (NONE until proposed).
+      // The console shows the detail read-only while this is PENDING.
+      reclassifyStatus: inst.reclassifyStatus,
       version: inst.version,
       site: {
         id: inst.site.id,
@@ -148,7 +159,10 @@ export class AuditReviewService {
       compare: inst.posms.map((p) => ({
         installPosmId: p.id,
         reccePosmId: p.reccePosmId,
+        slotNo: p.reccePosm.slotNo,
         posmType: p.reccePosm.posmType,
+        // The proposed NEW type when a reclassify is pending for this element (else null).
+        proposedPosmType: p.proposedPosmType ?? null,
         dimensions: p.reccePosm.dimensions,
         reccePhoto: this.mediaRef(p.reccePosm.photo),
         installPhoto: this.mediaRef(p.photo),
@@ -171,6 +185,7 @@ export class AuditReviewService {
   async approve(user: JwtPayload, id: string) {
     const inst = await this.loadForMutation(user, id);
     this.assertSubmitted(inst.status);
+    this.assertNoPendingReclassify(inst.reclassifyStatus);
 
     // The state transition AND its append-only audit row must commit together — a settled
     // installation must never exist with no audit row (nor an audit row for a rolled-back write).
@@ -183,7 +198,10 @@ export class AuditReviewService {
     return this.prisma.$transaction(async (tx) => {
       const updated = await tx.installation
         .update({
-          where: { id, status: 'SUBMITTED' },
+          // FIX 1: also guard on reclassifyStatus — a pending reclassification must be resolved by
+          // install-HO before the audit can settle, so a row with one awaiting review matches 0 rows
+          // here (P2025 → 409) even if a reclassify was proposed between the load and this write.
+          where: { id, status: 'SUBMITTED', reclassifyStatus: { not: 'PENDING' } },
           data: {
             status: 'AUDIT_APPROVED',
             auditedById: user.sub,
@@ -203,6 +221,7 @@ export class AuditReviewService {
   async reject(user: JwtPayload, id: string, dto: RejectInstallationDto) {
     const inst = await this.loadForMutation(user, id);
     this.assertSubmitted(inst.status);
+    this.assertNoPendingReclassify(inst.reclassifyStatus);
 
     // A2: same status-guarded write as approve, wrapped with its audit row in one $transaction so
     // the state change and the append-only audit row commit atomically. Because only a row STILL
@@ -212,7 +231,9 @@ export class AuditReviewService {
     return this.prisma.$transaction(async (tx) => {
       const updated = await tx.installation
         .update({
-          where: { id, status: 'SUBMITTED' },
+          // FIX 1: guard on reclassifyStatus too (see approve) — a pending reclassification blocks the
+          // audit from settling (P2025 → 409) even under a load→write race.
+          where: { id, status: 'SUBMITTED', reclassifyStatus: { not: 'PENDING' } },
           data: {
             status: 'AUDIT_REJECTED',
             auditedById: user.sub,
@@ -243,6 +264,125 @@ export class AuditReviewService {
     });
   }
 
+  // ── Reclassify (auditor element-change) ──────────────────────────────────────
+
+  /**
+   * Auditor proposes a new element TYPE for one or both slots during audit (Workstream C).
+   *
+   * This DOES NOT approve or reject the audit. It stages the proposal on
+   * `InstallPosm.proposedPosmTypeId` (the original `ReccePosm.posmTypeId` is untouched until the
+   * install-HO commits it) and flips `Installation.reclassifyStatus = PENDING`, routing the
+   * installation to the install-side HO queue under the reclassify filter — a SEPARATE field from
+   * the audit-reject HO escalation (which keys on status=AUDIT_REJECTED & hoReviewStatus=PENDING),
+   * so the two never collide.
+   *
+   * Guards (all before any write):
+   *   - `status === 'SUBMITTED'` (only a live audit may reclassify) → 409 otherwise.
+   *   - `reclassifyStatus !== 'PENDING'` (no double-propose) → 409 otherwise.
+   *   - every `slotNo` resolves to an element on this installation, no duplicates → 400.
+   *   - every `posmTypeId` is an ACTIVE element type IN THIS TENANT → 400.
+   *   - the GSB gate: a proposed `isGsb=true` type is allowed only where `site.gsbAllowed=true` → 400.
+   *
+   * The staged write + the `reclassifyStatus=PENDING` flip + the AuditLog row all commit together
+   * in one `$transaction`, with the same status-guarded write + P2025→409 lost-race pattern as
+   * approve/reject.
+   */
+  async proposeReclassify(user: JwtPayload, id: string, dto: ReclassifyInstallationDto) {
+    const scope = tenantScope(user);
+    const inst = await this.prisma.installation.findFirst({
+      where: { id, ...(scope !== undefined ? { clientId: scope } : {}) },
+      select: {
+        id: true,
+        clientId: true,
+        status: true,
+        reclassifyStatus: true,
+        site: { select: { gsbAllowed: true } },
+        posms: { select: { id: true, reccePosm: { select: { slotNo: true, posmTypeId: true } } } },
+      },
+    });
+    if (!inst) throw new NotFoundException('Installation not found');
+
+    // Only a live audit (SUBMITTED) may be reclassified, and only once at a time.
+    this.assertSubmitted(inst.status);
+    if (inst.reclassifyStatus === 'PENDING') {
+      throw new ConflictException(
+        'A reclassification is already awaiting HO review for this installation.',
+      );
+    }
+
+    // Resolve each requested slotNo → the InstallPosm it targets (InstallPosm has no slotNo of its
+    // own; the slot lives on the linked ReccePosm). A slot with no element → 400; a duplicate slot
+    // in the request → 400 (ambiguous).
+    const bySlot = new Map<number, { installPosmId: string; currentTypeId: string }>();
+    for (const p of inst.posms) {
+      bySlot.set(p.reccePosm.slotNo, { installPosmId: p.id, currentTypeId: p.reccePosm.posmTypeId });
+    }
+    const seenSlots = new Set<number>();
+    const targets: { installPosmId: string; slotNo: number; newTypeId: string }[] = [];
+    for (const c of dto.changes) {
+      if (seenSlots.has(c.slotNo)) {
+        throw new BadRequestException(`Duplicate reclassification for slot ${c.slotNo}.`);
+      }
+      seenSlots.add(c.slotNo);
+      const hit = bySlot.get(c.slotNo);
+      if (!hit) {
+        throw new BadRequestException(`No element at slot ${c.slotNo} on this installation.`);
+      }
+      targets.push({ installPosmId: hit.installPosmId, slotNo: c.slotNo, newTypeId: c.posmTypeId });
+    }
+
+    // Validate every proposed type is an ACTIVE element type in THIS installation's tenant, and
+    // re-apply the GSB gate (same choke-point rule as recce submit): a GSB element is allowed only
+    // at an outlet approved for GSB. Keyed on the explicit PosmType.isGsb flag + Site.gsbAllowed.
+    const proposedIds = [...new Set(targets.map((t) => t.newTypeId))];
+    const types = await this.prisma.posmType.findMany({
+      where: { clientId: inst.clientId, id: { in: proposedIds } },
+      select: { id: true, isActive: true, isGsb: true },
+    });
+    const typeById = new Map(types.map((t) => [t.id, t]));
+    for (const t of targets) {
+      const pt = typeById.get(t.newTypeId);
+      if (!pt) throw new BadRequestException('A proposed element type is not an Element type in this tenant.');
+      if (!pt.isActive) throw new BadRequestException('A proposed element type is inactive.');
+      if (pt.isGsb && inst.site.gsbAllowed !== true) {
+        throw new BadRequestException('The GSB element can only be proposed at outlets approved for GSB.');
+      }
+    }
+
+    // One transaction: flip reclassifyStatus (status-guarded, lost race → 409), stage the per-element
+    // proposals, and append the audit row. The guarded Installation write runs FIRST so a concurrent
+    // audit/reclassify that already moved the row aborts before any InstallPosm is touched.
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.installation
+        .update({
+          where: { id, status: 'SUBMITTED', reclassifyStatus: { not: 'PENDING' } },
+          data: { reclassifyStatus: 'PENDING', reclassifyProposedById: user.sub },
+        })
+        .catch((e) => this.conflictOnReclassifyRace(e));
+
+      for (const t of targets) {
+        await tx.installPosm.update({
+          where: { id: t.installPosmId },
+          data: { proposedPosmTypeId: t.newTypeId },
+        });
+      }
+
+      await this.audit(
+        tx,
+        user,
+        'UPDATE',
+        id,
+        { reclassifyStatus: inst.reclassifyStatus },
+        {
+          reclassifyStatus: 'PENDING',
+          proposedBy: user.sub,
+          changes: targets.map((t) => ({ slotNo: t.slotNo, posmTypeId: t.newTypeId })),
+        },
+      );
+      return updated;
+    });
+  }
+
   // ── Internals ──────────────────────────────────────────────────────────────────
 
   /** Load an installation for a transition, tenant-scoped (cross-tenant / missing → 404). */
@@ -250,7 +390,7 @@ export class AuditReviewService {
     const scope = tenantScope(user);
     const inst = await this.prisma.installation.findFirst({
       where: { id, ...(scope !== undefined ? { clientId: scope } : {}) },
-      select: { id: true, status: true },
+      select: { id: true, status: true, reclassifyStatus: true },
     });
     if (!inst) throw new NotFoundException('Installation not found');
     return inst;
@@ -264,6 +404,19 @@ export class AuditReviewService {
   }
 
   /**
+   * FIX 1: an audit must NOT settle while an element reclassification is awaiting install-HO review.
+   * The auditor-proposed type change has to be applied or rejected by HO first (which returns the
+   * installation to the audit queue); settling the audit over it would strand the pending proposal.
+   */
+  private assertNoPendingReclassify(reclassifyStatus: string) {
+    if (reclassifyStatus === 'PENDING') {
+      throw new ConflictException(
+        'An element reclassification is awaiting HO review; resolve it before settling the audit.',
+      );
+    }
+  }
+
+  /**
    * A2: the status-guarded single-item write matched 0 rows — the installation was transitioned
    * by a concurrent request between the load and the write. Prisma surfaces this as P2025; re-map
    * it to a 409 so the loser of the race never appends a duplicate audit row. Any other error
@@ -273,6 +426,20 @@ export class AuditReviewService {
     if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2025') {
       throw new ConflictException(
         'Installation was already audited by a concurrent request and can no longer be audited',
+      );
+    }
+    throw e;
+  }
+
+  /**
+   * The reclassify status-guarded write matched 0 rows (P2025) — a concurrent request already
+   * audited the installation or proposed a reclassification. Re-map to a 409 so the loser stages
+   * nothing and appends no audit row. Any other error propagates unchanged.
+   */
+  private conflictOnReclassifyRace(e: unknown): never {
+    if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2025') {
+      throw new ConflictException(
+        'Installation was already audited or reclassified by a concurrent request.',
       );
     }
     throw e;
@@ -299,7 +466,7 @@ export class AuditReviewService {
   private audit(
     client: Prisma.TransactionClient,
     user: JwtPayload,
-    action: 'APPROVE' | 'REJECT',
+    action: 'APPROVE' | 'REJECT' | 'UPDATE',
     entityId: string,
     oldValues: unknown,
     newValues: unknown,

@@ -42,6 +42,7 @@ const emptyForm = {
   town: '',
   rsCode: '',
   rsName: '',
+  asmIdCode: '',
   beatName: '',
   channel: '',
   address: '',
@@ -176,6 +177,7 @@ export default function SitesPage() {
       town: s.town ?? '',
       rsCode: s.rsCode ?? '',
       rsName: s.rsName ?? '',
+      asmIdCode: s.asmIdCode ?? '',
       beatName: s.beatName ?? '',
       channel: s.channel ?? '',
       address: s.address ?? '',
@@ -211,6 +213,7 @@ export default function SitesPage() {
         town: form.town.trim(),
         rsCode: form.rsCode.trim(),
         rsName: form.rsName.trim(),
+        asmIdCode: form.asmIdCode.trim(),
         beatName: form.beatName.trim(),
         channel: form.channel.trim(),
         address: form.address.trim(),
@@ -239,6 +242,7 @@ export default function SitesPage() {
       if (form.town.trim()) body.town = form.town.trim();
       if (form.rsCode.trim()) body.rsCode = form.rsCode.trim();
       if (form.rsName.trim()) body.rsName = form.rsName.trim();
+      if (form.asmIdCode.trim()) body.asmIdCode = form.asmIdCode.trim();
       if (form.beatName.trim()) body.beatName = form.beatName.trim();
       if (form.channel.trim()) body.channel = form.channel.trim();
       if (form.address.trim()) body.address = form.address.trim();
@@ -404,6 +408,13 @@ export default function SitesPage() {
         value={form.rsName}
         onChange={(e) => setForm((f) => ({ ...f, rsName: e.target.value }))}
         maxLength={160}
+      />
+      <Input
+        label="ASM Id"
+        placeholder="External ASM identifier"
+        value={form.asmIdCode}
+        onChange={(e) => setForm((f) => ({ ...f, asmIdCode: e.target.value }))}
+        maxLength={60}
       />
       <Input
         label="Region"

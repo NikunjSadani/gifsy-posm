@@ -57,4 +57,29 @@ export class HoReviewController {
   ) {
     return this.ho.reject(user, id, dto);
   }
+
+  /**
+   * POST /v1/ho-review/installations/:id/reclassify/approve — commit the auditor's proposed element
+   * type(s), auto-clear dimensions, and return the installation to the auditor (reclassifyStatus
+   * PENDING → APPROVED; status stays SUBMITTED). SEPARATE from the audit-reject approve above.
+   */
+  @Post('installations/:id/reclassify/approve')
+  @HttpCode(HttpStatus.OK)
+  approveReclassify(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
+    return this.ho.approveReclassify(user, id);
+  }
+
+  /**
+   * POST /v1/ho-review/installations/:id/reclassify/reject — discard the proposal, no type change
+   * (reclassifyStatus PENDING → REJECTED). SEPARATE from the audit-reject reject above.
+   */
+  @Post('installations/:id/reclassify/reject')
+  @HttpCode(HttpStatus.OK)
+  rejectReclassify(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Body() dto: HoRejectDto,
+  ) {
+    return this.ho.rejectReclassify(user, id, dto);
+  }
 }

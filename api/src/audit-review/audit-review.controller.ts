@@ -14,6 +14,7 @@ import { CurrentUser } from '../common/decorators/current-user.decorator';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import { ListInstallQueueDto } from './dto/list-install-queue.dto';
 import { RejectInstallationDto } from './dto/reject-installation.dto';
+import { ReclassifyInstallationDto } from './dto/reclassify-installation.dto';
 
 /**
  * Auditor console — Wave 2 REVIEW lane.
@@ -55,5 +56,21 @@ export class AuditReviewController {
     @Body() dto: RejectInstallationDto,
   ) {
     return this.audit.reject(user, id, dto);
+  }
+
+  /**
+   * POST /v1/audit/installations/:id/reclassify — the auditor proposes a new element TYPE for one
+   * or both slots (type-only; dimensions auto-clear on HO commit). Stages the proposal and routes
+   * the installation to the install-side HO queue (reclassifyStatus=PENDING). Does NOT approve or
+   * reject the audit. Guarded: SUBMITTED only, no double-propose, tenant/active + GSB validated.
+   */
+  @Post('installations/:id/reclassify')
+  @HttpCode(HttpStatus.OK)
+  reclassify(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+    @Body() dto: ReclassifyInstallationDto,
+  ) {
+    return this.audit.proposeReclassify(user, id, dto);
   }
 }

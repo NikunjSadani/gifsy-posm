@@ -14,11 +14,24 @@ import type { CompareRow, RejectReasonCode } from '@/lib/audit/api';
 
 export type HoReviewStatus = 'NONE' | 'PENDING' | 'APPROVED' | 'REJECTED';
 
+/**
+ * Which review this HO item needs — the two kinds share the queue but never collide (they sit on
+ * separate fields + mutually-exclusive installation statuses):
+ *   - 'AUDIT_REJECT' — the auditor rejected; HO overrides or upholds.
+ *   - 'RECLASSIFY'   — the auditor proposed a new element type; HO applies it (returning the install
+ *                      to the auditor) or rejects the change. Workstream C.
+ */
+export type HoReviewKind = 'AUDIT_REJECT' | 'RECLASSIFY';
+
 /** One installation in the HO console — the auditor compare payload + escalation context. */
 export interface HoQueueItem {
   id: string;
-  status: string; // installation status — stays AUDIT_REJECTED through the HO stage
+  /** Discriminator telling the two HO review kinds apart (see HoReviewKind). */
+  kind: HoReviewKind;
+  status: string; // installation status — AUDIT_REJECTED (escalation) or SUBMITTED (reclassify)
   hoReviewStatus: HoReviewStatus;
+  /** PENDING while an auditor-proposed element reclassification awaits HO review (Workstream C). */
+  reclassifyStatus: HoReviewStatus;
   version: number;
   site: {
     id: string;
@@ -31,6 +44,8 @@ export interface HoQueueItem {
   submittedBy: { id: string; name: string } | null;
   auditedBy: { id: string; name: string } | null;
   hoReviewedBy: { id: string; name: string } | null;
+  /** The auditor who proposed the reclassification (null on an audit-reject item). */
+  reclassifyProposedBy: { id: string; name: string } | null;
   capturedAt: string | null;
   receivedAt: string;
   auditedAt: string | null;
@@ -89,6 +104,28 @@ export function approveHoInstallation(id: string): Promise<ApiResponse<unknown>>
 /** HO reject — uphold the audit reject (PENDING → REJECTED, terminal). */
 export function rejectHoInstallation(id: string, body: HoRejectBody): Promise<ApiResponse<unknown>> {
   return api.post<unknown>(`/api/ho-review/installations/${encodeURIComponent(id)}/reject`, body);
+}
+
+/**
+ * Workstream C — HO APPLIES an auditor's element reclassification: commit the proposed type(s),
+ * auto-clear dimensions, and return the installation to the auditor (reclassifyStatus
+ * PENDING → APPROVED; the installation stays SUBMITTED). Separate from the audit-reject approve.
+ */
+export function approveReclassify(id: string): Promise<ApiResponse<unknown>> {
+  return api.post<unknown>(`/api/ho-review/installations/${encodeURIComponent(id)}/reclassify/approve`, {});
+}
+
+/**
+ * Workstream C — HO REJECTS an auditor's element reclassification: discard the proposal, no type
+ * change (reclassifyStatus PENDING → REJECTED). An optional note is recorded in the audit trail.
+ */
+export function rejectReclassify(id: string, body: HoRejectBody = {}): Promise<ApiResponse<unknown>> {
+  return api.post<unknown>(`/api/ho-review/installations/${encodeURIComponent(id)}/reclassify/reject`, body);
+}
+
+/** Short badge label distinguishing the two HO review kinds. */
+export function kindLabel(kind: HoReviewKind): string {
+  return kind === 'RECLASSIFY' ? 'Element change' : 'Audit rejection';
 }
 
 /** Human label for the HO decision state. */

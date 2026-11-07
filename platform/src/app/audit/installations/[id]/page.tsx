@@ -12,7 +12,7 @@
  * longer awaiting audit" state. After a decision the record leaves the queue → back to queue.
  */
 
-import { use, useEffect, useState } from 'react';
+import { use, useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import toast from 'react-hot-toast';
@@ -24,6 +24,8 @@ import {
   User,
   Clock,
   Camera,
+  Replace,
+  Clock3,
 } from 'lucide-react';
 import { Spinner } from '@/components/ui/spinner';
 import { BeforeAfter } from '@/components/audit/before-after';
@@ -35,9 +37,13 @@ import {
   approveInstallation,
   fetchInstallation,
   rejectInstallation,
+  reclassifyInstallation,
+  fetchElementTypes,
   formatLatLng,
   type QueueItem,
   type RejectBody,
+  type ReclassifyChange,
+  type ElementTypeOption,
 } from '@/lib/audit/api';
 import { formatDateTime } from '@/lib/utils';
 
@@ -55,6 +61,15 @@ export default function AuditDetailPage({ params }: { params: Promise<{ id: stri
   const [submitting, setSubmitting] = useState(false);
 
   const [lightbox, setLightbox] = useState<{ src: string; alt: string; markup?: unknown } | null>(null);
+
+  // ── Reclassify (Workstream C) ───────────────────────────────────────────────
+  const [elementTypes, setElementTypes] = useState<ElementTypeOption[]>([]);
+  // slotNo → chosen element-type id (seeded from the current type once the item loads).
+  const [picks, setPicks] = useState<Record<number, string>>({});
+  const [confirmReclassify, setConfirmReclassify] = useState(false);
+  const [reclassifying, setReclassifying] = useState(false);
+
+  const reclassifyPending = item?.reclassifyStatus === 'PENDING';
 
   useEffect(() => {
     let cancelled = false;
@@ -82,7 +97,48 @@ export default function AuditDetailPage({ params }: { params: Promise<{ id: stri
     };
   }, [id]);
 
+  // Load the active element-type catalogue once (for the reclassification picker).
+  useEffect(() => {
+    let cancelled = false;
+    fetchElementTypes().then((res) => {
+      if (!cancelled && res.success) setElementTypes(res.data);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Seed the per-slot picks from the current element types whenever the item (re)loads.
+  useEffect(() => {
+    if (!item) return;
+    const seed: Record<number, string> = {};
+    for (const row of item.compare) seed[row.slotNo] = row.posmType.id;
+    setPicks(seed);
+  }, [item]);
+
   const siteLabel = item ? `${item.site.name} (${item.site.code})` : 'this installation';
+
+  // The slots whose picked type differs from the current one — the reclassification payload.
+  const pendingChanges = useMemo<ReclassifyChange[]>(() => {
+    if (!item) return [];
+    return item.compare
+      .filter((row) => picks[row.slotNo] && picks[row.slotNo] !== row.posmType.id)
+      .map((row) => ({ slotNo: row.slotNo, posmTypeId: picks[row.slotNo] }));
+  }, [item, picks]);
+
+  const doReclassify = async () => {
+    setReclassifying(true);
+    const res = await reclassifyInstallation(id, { changes: pendingChanges });
+    setReclassifying(false);
+    setConfirmReclassify(false);
+    if (res.success) {
+      toast.success('Reclassification sent to HO for approval');
+      router.push('/audit/installations');
+    } else {
+      toast.error(res.error || 'Could not propose the reclassification. Please try again.');
+      if (res.status === 409) setGone(true);
+    }
+  };
 
   const doApprove = async () => {
     setSubmitting(true);
@@ -204,12 +260,98 @@ export default function AuditDetailPage({ params }: { params: Promise<{ id: stri
             ))}
           </div>
 
-          {/* Sticky action bar */}
+          {/* Reclassify elements (Workstream C) */}
+          <div className="mt-4 bg-white rounded-2xl border border-gray-100 shadow-sm p-5">
+            <div className="flex items-center gap-2">
+              <Replace className="h-4 w-4 text-[var(--brand-primary)]" />
+              <h2 className="text-sm font-bold text-gray-900">Reclassify element type</h2>
+            </div>
+
+            {reclassifyPending ? (
+              /* Read-only: a change is already staged and awaiting install-HO approval. */
+              <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 p-3">
+                <p className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-amber-800">
+                  <Clock3 className="h-3.5 w-3.5" />
+                  Awaiting HO approval
+                </p>
+                <p className="mt-1 text-xs text-amber-800">
+                  You proposed an element change for this installation. It is locked until Head-Office
+                  applies or rejects the change, after which it returns here for a final audit.
+                </p>
+                <ul className="mt-2 space-y-1">
+                  {item.compare
+                    .filter((row) => row.proposedPosmType)
+                    .map((row) => (
+                      <li key={row.installPosmId} className="text-xs text-amber-900">
+                        Element {row.slotNo}:{' '}
+                        <span className="line-through text-amber-700">{row.posmType.name}</span>{' '}
+                        → <span className="font-semibold">{row.proposedPosmType?.name}</span>
+                      </li>
+                    ))}
+                </ul>
+              </div>
+            ) : (
+              <>
+                <p className="mt-1 text-xs text-gray-500">
+                  Change an element&apos;s type if it was recced under the wrong one. This is type-only —
+                  dimensions are cleared on approval. The change routes to Head-Office, then returns here
+                  for a final audit.
+                </p>
+                <div className="mt-3 space-y-3">
+                  {item.compare.map((row) => (
+                    <div key={row.installPosmId} className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-semibold text-gray-600 w-20 shrink-0">
+                        Element {row.slotNo}
+                      </span>
+                      <select
+                        aria-label={`Element ${row.slotNo} type`}
+                        value={picks[row.slotNo] ?? row.posmType.id}
+                        onChange={(e) => setPicks((p) => ({ ...p, [row.slotNo]: e.target.value }))}
+                        disabled={submitting || reclassifying}
+                        className="flex-1 min-w-[12rem] text-sm text-gray-900 bg-white rounded-xl border border-gray-200 px-3 py-2 focus:outline-none focus:border-[var(--brand-primary)] disabled:opacity-50"
+                      >
+                        {/* Keep the current type selectable even if it is no longer in the active list. */}
+                        {!elementTypes.some((t) => t.id === row.posmType.id) && (
+                          <option value={row.posmType.id}>{row.posmType.name} (current)</option>
+                        )}
+                        {elementTypes.map((t) => (
+                          <option key={t.id} value={t.id}>
+                            {t.name}
+                            {t.id === row.posmType.id ? ' (current)' : ''}
+                            {t.isGsb ? ' · GSB' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  ))}
+                </div>
+                <div className="mt-3 flex justify-end">
+                  <button
+                    onClick={() => setConfirmReclassify(true)}
+                    disabled={submitting || reclassifying || pendingChanges.length === 0}
+                    className="inline-flex items-center gap-2 rounded-xl border-2 border-[var(--brand-primary)] text-[var(--brand-primary)] hover:bg-[var(--brand-primary-light)] font-bold px-4 py-2 text-sm disabled:opacity-40 disabled:cursor-not-allowed active:scale-95 transition-all"
+                  >
+                    <Replace className="h-4 w-4" />
+                    Propose reclassification
+                    {pendingChanges.length > 0 && ` (${pendingChanges.length})`}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* Sticky action bar — audit decisions are locked while a reclassification is pending HO. */}
           <div className="fixed inset-x-0 bottom-0 z-40 bg-white/95 backdrop-blur border-t border-gray-200">
             <div className="max-w-5xl mx-auto px-4 sm:px-6 py-3 flex items-center justify-end gap-3">
+              {reclassifyPending && (
+                <p className="mr-auto text-xs text-amber-700 font-medium inline-flex items-center gap-1.5">
+                  <Clock3 className="h-3.5 w-3.5" />
+                  Locked — element change awaiting HO
+                </p>
+              )}
               <button
                 onClick={() => setRejectOpen(true)}
-                disabled={submitting}
+                disabled={submitting || reclassifying || reclassifyPending}
                 className="inline-flex items-center gap-2 rounded-xl border-2 border-[var(--brand-primary)] text-[var(--brand-primary)] hover:bg-[var(--brand-primary-light)] font-bold px-5 py-2.5 text-sm disabled:opacity-50 disabled:cursor-not-allowed active:scale-95 transition-all"
               >
                 <XCircle className="h-4 w-4" />
@@ -217,7 +359,7 @@ export default function AuditDetailPage({ params }: { params: Promise<{ id: stri
               </button>
               <button
                 onClick={() => setConfirmApprove(true)}
-                disabled={submitting}
+                disabled={submitting || reclassifying || reclassifyPending}
                 className="inline-flex items-center gap-2 rounded-xl bg-[var(--brand-confirm)] hover:brightness-95 text-white font-bold px-5 py-2.5 text-sm disabled:opacity-50 disabled:cursor-not-allowed active:scale-95 transition-all"
               >
                 <CheckCircle2 className="h-4 w-4" />
@@ -234,6 +376,16 @@ export default function AuditDetailPage({ params }: { params: Promise<{ id: stri
             loading={submitting}
             onConfirm={doApprove}
             onCancel={() => !submitting && setConfirmApprove(false)}
+          />
+
+          <ConfirmDialog
+            open={confirmReclassify}
+            title="Propose this element reclassification?"
+            message={`This sends a TYPE change for ${pendingChanges.length} element(s) at ${siteLabel} to Head-Office for approval. Dimensions are cleared on approval, and the installation returns here for a final audit. The audit is paused until HO decides.`}
+            confirmLabel="Send to HO"
+            loading={reclassifying}
+            onConfirm={doReclassify}
+            onCancel={() => !reclassifying && setConfirmReclassify(false)}
           />
 
           <RejectDialog

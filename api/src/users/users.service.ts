@@ -51,6 +51,7 @@ interface UserErrorRow {
   phone: string;
   vendor_code: string;
   promoter_code: string;
+  asm_id: string;
   error_remarks: string;
 }
 
@@ -74,6 +75,7 @@ const PUBLIC_SELECT = {
   role: true,
   vendorId: true,
   promoterCode: true,
+  asmIdCode: true,
   isActive: true,
   createdAt: true,
   updatedAt: true,
@@ -146,6 +148,7 @@ export class UsersService {
           role: dto.role,
           vendorId: dto.vendorId ?? null,
           promoterCode,
+          asmIdCode: dto.asmIdCode ?? null,
           ...(passwordHash ? { passwordHash } : {}),
         },
         select: PUBLIC_SELECT,
@@ -201,6 +204,7 @@ export class UsersService {
           ...(dto.promoterCode !== undefined
             ? { promoterCode: this.cleanPromoterCode(dto.promoterCode) }
             : {}),
+          ...(dto.asmIdCode !== undefined ? { asmIdCode: dto.asmIdCode } : {}),
           ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
         },
         select: PUBLIC_SELECT,
@@ -360,8 +364,8 @@ export class UsersService {
 
     interface Ok {
       email: string; name: string; role: ManagedRole; phone: string | null; vendorId: string | null;
-      promoterCode: string | null; passwordRaw: string | null;
-      phonePresent: boolean; promoterPresent: boolean;
+      promoterCode: string | null; asmIdCode: string | null; passwordRaw: string | null;
+      phonePresent: boolean; promoterPresent: boolean; asmIdPresent: boolean;
     }
     const successRows: Ok[] = [];
     const errorRows: UserErrorRow[] = [];
@@ -383,6 +387,7 @@ export class UsersService {
       const phoneRaw = get('phone');
       const vendorCode = get('vendor_code');
       const promoterCode = get('promoter_code');
+      const asmIdCode = get('asm_id');
       // Password is read RAW (not trimmed) so it matches login exactly — login compares the
       // submitted password untrimmed, so trimming here would store a value that can never be typed.
       const passwordRaw = String(lower['password'] ?? ''); // never echoed into the error report
@@ -390,7 +395,8 @@ export class UsersService {
       const addError = (reason: string) =>
         errorRows.push({
           rowNumber, email: emailRaw, name, role: roleRaw, phone: phoneRaw,
-          vendor_code: vendorCode, promoter_code: promoterCode, error_remarks: reason,
+          vendor_code: vendorCode, promoter_code: promoterCode, asm_id: asmIdCode,
+          error_remarks: reason,
         });
 
       // Email — required, well-formed, unique within the file.
@@ -465,8 +471,9 @@ export class UsersService {
       if (promoter) seenPromoters.add(promoter.toLowerCase());
       successRows.push({
         email, name, role: role as ManagedRole, phone, vendorId,
-        promoterCode: promoter, passwordRaw: passwordRaw || null,
+        promoterCode: promoter, asmIdCode: asmIdCode || null, passwordRaw: passwordRaw || null,
         phonePresent: phoneRaw !== '', promoterPresent: promoterCode !== '',
+        asmIdPresent: asmIdCode !== '',
       });
     }
 
@@ -493,6 +500,7 @@ export class UsersService {
           create: {
             clientId, email: r.email, name: r.name, role: r.role,
             phone: r.phone, vendorId: r.vendorId, promoterCode: r.promoterCode,
+            asmIdCode: r.asmIdCode,
             ...(passwordHash ? { passwordHash } : {}),
           },
           // SAFETY: an existing login is updated for name / phone / promoter / password ONLY (each
@@ -502,6 +510,10 @@ export class UsersService {
             name: r.name,
             ...(r.phonePresent ? { phone: r.phone } : {}),
             ...(r.promoterPresent ? { promoterCode: r.promoterCode } : {}),
+            // asm_id is an informational, non-auth-sensitive label — unlike role/vendor/active it
+            // carries no eviction/lockout hazard, so it IS written on the existing-user update branch
+            // too (present-gated: a blank cell preserves the current value).
+            ...(r.asmIdPresent ? { asmIdCode: r.asmIdCode } : {}),
             ...(passwordHash ? { passwordHash, failedLoginAttempts: 0, lockedUntil: null } : {}),
           },
         });
@@ -754,7 +766,8 @@ export class UsersService {
   private buildUserErrorFile(errorRows: UserErrorRow[]): string {
     const headers = [...USER_ERROR_HEADERS];
     const data = errorRows.map((r) => [
-      r.rowNumber, r.email, r.name, r.role, r.phone, r.vendor_code, r.promoter_code, r.error_remarks,
+      r.rowNumber, r.email, r.name, r.role, r.phone, r.vendor_code, r.promoter_code, r.asm_id,
+      r.error_remarks,
     ]);
     const ws = aoaToSheetSafe([headers, ...data]);
     ws['!cols'] = headers.map((h) => ({ wch: h === 'error_remarks' ? 60 : h.length + 6 }));

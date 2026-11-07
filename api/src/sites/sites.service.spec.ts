@@ -320,6 +320,57 @@ describe('SitesService.create — F8 tenant-context write gate', () => {
   });
 });
 
+// ── asm_id — optional, non-unique external label (WS-B) persisted on create/update ──
+describe('SitesService — asmIdCode create/update persistence', () => {
+  function makeWritePrisma(existing?: Record<string, unknown>) {
+    const create = jest.fn().mockImplementation(({ data }) => ({ id: 's1', ...data }));
+    const update = jest.fn().mockImplementation(({ data }) => ({ id: 's1', ...existing, ...data }));
+    const findFirst = jest.fn().mockResolvedValue(existing ?? null);
+    const auditCreate = jest.fn().mockResolvedValue({});
+    const prisma = {
+      site: { create, update, findFirst },
+      vendor: { findFirst: jest.fn() },
+      user: { findFirst: jest.fn() },
+      auditLog: { create: auditCreate },
+    } as unknown as PrismaService;
+    return { prisma, create, update };
+  }
+
+  it('create persists asmIdCode', async () => {
+    const { prisma, create } = makeWritePrisma();
+    const svc = new SitesService(prisma);
+    await svc.create(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), {
+      code: 'A1', name: 'Alpha', rsCode: 'RS1', beatName: 'B1', asmIdCode: 'ASM-42',
+    } as any);
+    expect(create.mock.calls[0][0].data.asmIdCode).toBe('ASM-42');
+  });
+
+  it('create stores null when asmIdCode omitted', async () => {
+    const { prisma, create } = makeWritePrisma();
+    const svc = new SitesService(prisma);
+    await svc.create(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), {
+      code: 'A1', name: 'Alpha', rsCode: 'RS1', beatName: 'B1',
+    } as any);
+    expect(create.mock.calls[0][0].data.asmIdCode).toBeNull();
+  });
+
+  it('update writes asmIdCode when provided', async () => {
+    const existing = { id: 's1', clientId: 'c1', code: 'A1', name: 'Alpha', lat: null, lng: null, town: null, rsCode: 'RS1', status: 'ACTIVE', vendorId: null, asmUserId: null };
+    const { prisma, update } = makeWritePrisma(existing);
+    const svc = new SitesService(prisma);
+    await svc.update(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 's1', { asmIdCode: 'ASM-9' } as any);
+    expect(update.mock.calls[0][0].data).toMatchObject({ asmIdCode: 'ASM-9' });
+  });
+
+  it('update leaves asmIdCode untouched when omitted', async () => {
+    const existing = { id: 's1', clientId: 'c1', code: 'A1', name: 'Alpha', lat: null, lng: null, town: null, rsCode: 'RS1', status: 'ACTIVE', vendorId: null, asmUserId: null };
+    const { prisma, update } = makeWritePrisma(existing);
+    const svc = new SitesService(prisma);
+    await svc.update(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 's1', { name: 'Renamed' } as any);
+    expect(update.mock.calls[0][0].data).not.toHaveProperty('asmIdCode');
+  });
+});
+
 // ── Filter drop-down options — scoped like list(), fail-closed for an unscoped vendor ──
 describe('SitesService.rsCodeOptions', () => {
   function makeOptionPrisma(rows: { rsCode: string | null; rsName?: string | null }[] = []) {
@@ -433,6 +484,13 @@ describe('CreateSiteDto — rsCode + beatName are required', () => {
   it('accepts a payload carrying both', async () => {
     const errors = await validate(plainToInstance(CreateSiteDto, base));
     expect(errors).toHaveLength(0);
+  });
+
+  it('accepts an optional asmIdCode and rejects one over 60 chars', async () => {
+    const ok = await validate(plainToInstance(CreateSiteDto, { ...base, asmIdCode: 'ASM-42' }));
+    expect(ok).toHaveLength(0);
+    const tooLong = await validate(plainToInstance(CreateSiteDto, { ...base, asmIdCode: 'x'.repeat(61) }));
+    expect(tooLong.map((e) => e.property)).toContain('asmIdCode');
   });
 });
 

@@ -90,7 +90,7 @@ describe('UsersService.bulkUpload (email + password)', () => {
 
     const rows = readErrorFile(res.errorFileBase64 as string);
     expect(rows[0]).toEqual([
-      'row_number', 'email', 'name', 'role', 'phone', 'vendor_code', 'promoter_code', 'error_remarks',
+      'row_number', 'email', 'name', 'role', 'phone', 'vendor_code', 'promoter_code', 'asm_id', 'error_remarks',
     ]);
     // The error report has NO password column (a plaintext password is never echoed back).
     expect(rows[0]).not.toContain('password');
@@ -213,7 +213,7 @@ describe('UsersService.bulkUpload (email + password)', () => {
     const wb = XLSX.read(buf, { type: 'buffer' });
     const rows = XLSX.utils.sheet_to_json<string[]>(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '', raw: false }) as string[][];
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toEqual(['email', 'name', 'role', 'phone', 'vendor_code', 'promoter_code', 'password']);
+    expect(rows[0]).toEqual(['email', 'name', 'role', 'phone', 'vendor_code', 'promoter_code', 'asm_id', 'password']);
   });
 
   it('F8: an un-assumed GIFSY_ADMIN is refused (400), no parsing/DB work', async () => {
@@ -225,5 +225,59 @@ describe('UsersService.bulkUpload (email + password)', () => {
       svc.bulkUpload(gifsy, { originalname: 'x.xlsx', buffer } as Express.Multer.File),
     ).rejects.toThrow(/Assume a tenant/i);
     expect(upsert).not.toHaveBeenCalled();
+  });
+
+  // ── asm_id — optional, informational, non-auth-sensitive label (WS-B) ─────────────
+  // Build a sheet that carries an asm_id column (the shared HEADERS above omits it).
+  const ASM_HEADERS = ['email', 'name', 'role', 'phone', 'vendor_code', 'promoter_code', 'asm_id', 'password'];
+  function buildAsmSheet(dataRows: unknown[][]): Buffer {
+    const ws = XLSX.utils.aoa_to_sheet([ASM_HEADERS, ...dataRows]);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Users');
+    return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  }
+
+  it('parses asm_id and writes it on CREATE (new email)', async () => {
+    const { prisma, auth, upsert } = makePrisma();
+    const svc = new UsersService(prisma, auth);
+    const buffer = buildAsmSheet([['new@kw.in', 'New', 'ASM', '', '', '', 'ASM-42', '']]);
+    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
+    expect(res.successCount).toBe(1);
+    expect(upsert.mock.calls[0][0].create).toMatchObject({ asmIdCode: 'ASM-42' });
+  });
+
+  it('asm_id IS written on the existing-user UPDATE branch (informational, decided policy)', async () => {
+    const { prisma, auth, upsert } = makePrisma({
+      existing: [{ email: 'a@kw.in', phone: null, promoterCode: null }],
+    });
+    const svc = new UsersService(prisma, auth);
+    const buffer = buildAsmSheet([['a@kw.in', 'Renamed', 'ASM', '', '', '', 'ASM-9', '']]);
+    await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
+    const update = upsert.mock.calls[0][0].update;
+    expect(update).toMatchObject({ name: 'Renamed', asmIdCode: 'ASM-9' });
+    // Auth-sensitive fields still never change on update.
+    expect(update).not.toHaveProperty('role');
+    expect(update).not.toHaveProperty('vendorId');
+  });
+
+  it('a blank asm_id on an existing user PRESERVES the current value (not written)', async () => {
+    const { prisma, auth, upsert } = makePrisma({
+      existing: [{ email: 'a@kw.in', phone: null, promoterCode: null }],
+    });
+    const svc = new UsersService(prisma, auth);
+    const buffer = buildAsmSheet([['a@kw.in', 'Renamed', 'ASM', '', '', '', '', '']]);
+    await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
+    expect(upsert.mock.calls[0][0].update).toEqual({ name: 'Renamed' }); // no asmIdCode key
+  });
+
+  it('the error file echoes asm_id for a rejected row', async () => {
+    const { prisma, auth } = makePrisma();
+    const svc = new UsersService(prisma, auth);
+    const buffer = buildAsmSheet([['', 'No Email', 'ASM', '', '', '', 'ASM-7', '']]); // missing email → rejected
+    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
+    const rows = readErrorFile(res.errorFileBase64 as string);
+    const asmIdx = rows[0].indexOf('asm_id');
+    expect(asmIdx).toBeGreaterThan(-1);
+    expect(rows[1][asmIdx]).toBe('ASM-7');
   });
 });

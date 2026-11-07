@@ -15,7 +15,7 @@ import { use, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import toast from 'react-hot-toast';
-import { ArrowLeft, CheckCircle2, XCircle, MapPin, User, Clock, Camera, AlertTriangle } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, XCircle, MapPin, User, Clock, Camera, AlertTriangle, Replace } from 'lucide-react';
 import { Spinner } from '@/components/ui/spinner';
 import { BeforeAfter } from '@/components/audit/before-after';
 import { GeoBadge } from '@/components/audit/geo-badge';
@@ -26,6 +26,8 @@ import {
   approveHoInstallation,
   fetchHoInstallation,
   rejectHoInstallation,
+  approveReclassify,
+  rejectReclassify,
   type HoQueueItem,
 } from '@/lib/ho-review/api';
 import { reasonLabel, formatLatLng } from '@/lib/audit/api';
@@ -54,7 +56,13 @@ export default function HoReviewDetailPage({ params }: { params: Promise<{ id: s
     fetchHoInstallation(id).then((res) => {
       if (cancelled) return;
       if (res.success) {
-        if (res.data.hoReviewStatus === 'PENDING') setItem(res.data);
+        // Actionable depends on the kind: a reclassify item is keyed on reclassifyStatus, an
+        // audit-reject escalation on hoReviewStatus. Anything already decided → "no longer awaiting".
+        const actionable =
+          res.data.kind === 'RECLASSIFY'
+            ? res.data.reclassifyStatus === 'PENDING'
+            : res.data.hoReviewStatus === 'PENDING';
+        if (actionable) setItem(res.data);
         else setGone(true);
       } else if (res.status === 404) {
         setGone(true);
@@ -95,6 +103,37 @@ export default function HoReviewDetailPage({ params }: { params: Promise<{ id: s
       if (res.status === 409) { setUpholdOpen(false); setGone(true); }
     }
   };
+
+  // ── Reclassify decisions (Workstream C) ──────────────────────────────────────
+  const doApplyReclassify = async () => {
+    setSubmitting(true);
+    const res = await approveReclassify(id);
+    setSubmitting(false);
+    if (res.success) {
+      setConfirmApprove(false);
+      toast.success('Element change applied — returned to the auditor');
+      router.push('/admin/ho-review');
+    } else {
+      toast.error(res.error || 'Could not apply the change. Please try again.');
+      if (res.status === 409) { setConfirmApprove(false); setGone(true); }
+    }
+  };
+
+  const doRejectReclassify = async (note: string | undefined) => {
+    setSubmitting(true);
+    const res = await rejectReclassify(id, { reason: note });
+    setSubmitting(false);
+    if (res.success) {
+      setUpholdOpen(false);
+      toast.success('Element change rejected');
+      router.push('/admin/ho-review');
+    } else {
+      toast.error(res.error || 'Could not submit. Please try again.');
+      if (res.status === 409) { setUpholdOpen(false); setGone(true); }
+    }
+  };
+
+  const isReclassify = item?.kind === 'RECLASSIFY';
 
   return (
     <div className="fade-in pb-24">
@@ -142,9 +181,17 @@ export default function HoReviewDetailPage({ params }: { params: Promise<{ id: s
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-4">
               <Meta icon={User} label="Submitted by" value={item.submittedBy?.name ?? 'Unknown'} />
-              <Meta icon={User} label="Rejected by (auditor)" value={item.auditedBy?.name ?? 'Unknown'} />
+              {isReclassify ? (
+                <Meta icon={Replace} label="Proposed by (auditor)" value={item.reclassifyProposedBy?.name ?? 'Unknown'} />
+              ) : (
+                <Meta icon={User} label="Rejected by (auditor)" value={item.auditedBy?.name ?? 'Unknown'} />
+              )}
               <Meta icon={Camera} label="Elements" value={String(item.compare.length)} />
-              <Meta icon={Clock} label="Rejected" value={item.auditedAt ? formatDateTime(item.auditedAt) : '—'} />
+              {isReclassify ? (
+                <Meta icon={Clock} label="Received" value={formatDateTime(item.receivedAt)} />
+              ) : (
+                <Meta icon={Clock} label="Rejected" value={item.auditedAt ? formatDateTime(item.auditedAt) : '—'} />
+              )}
             </div>
 
             {formatLatLng(item.site.lat, item.site.lng) && (
@@ -155,22 +202,46 @@ export default function HoReviewDetailPage({ params }: { params: Promise<{ id: s
             )}
           </div>
 
-          {/* Why it escalated — the auditor's rejection reason */}
-          <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 mb-4">
-            <p className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-amber-800">
-              <AlertTriangle className="h-4 w-4" />
-              Auditor rejection
-            </p>
-            <p className="mt-1 text-sm font-semibold text-amber-900">
-              {item.auditRejection.reasonCode ? reasonLabel(item.auditRejection.reasonCode) : 'No reason code'}
-            </p>
-            {item.auditRejection.reason && (
-              <p className="mt-0.5 text-sm text-amber-800">{item.auditRejection.reason}</p>
-            )}
-            <p className="mt-2 text-[11px] text-amber-700">
-              Approve to OVERRIDE this rejection (the installation is accepted), or uphold it to close as rejected.
-            </p>
-          </div>
+          {/* Why it's here — reclassification proposal OR the auditor's rejection reason */}
+          {isReclassify ? (
+            <div className="bg-indigo-50 border border-indigo-200 rounded-2xl p-4 mb-4">
+              <p className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-indigo-800">
+                <Replace className="h-4 w-4" />
+                Element reclassification proposed
+              </p>
+              <ul className="mt-2 space-y-1">
+                {item.compare
+                  .filter((row) => row.proposedPosmType)
+                  .map((row) => (
+                    <li key={row.installPosmId} className="text-sm text-indigo-900">
+                      Element {row.slotNo}:{' '}
+                      <span className="line-through text-indigo-600">{row.posmType.name}</span>{' '}
+                      → <span className="font-semibold">{row.proposedPosmType?.name}</span>
+                    </li>
+                  ))}
+              </ul>
+              <p className="mt-2 text-[11px] text-indigo-700">
+                Apply to commit the new type(s) — dimensions are cleared and the installation returns to
+                the auditor for a final audit. Reject to discard the change (no type change).
+              </p>
+            </div>
+          ) : (
+            <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 mb-4">
+              <p className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-amber-800">
+                <AlertTriangle className="h-4 w-4" />
+                Auditor rejection
+              </p>
+              <p className="mt-1 text-sm font-semibold text-amber-900">
+                {item.auditRejection.reasonCode ? reasonLabel(item.auditRejection.reasonCode) : 'No reason code'}
+              </p>
+              {item.auditRejection.reason && (
+                <p className="mt-0.5 text-sm text-amber-800">{item.auditRejection.reason}</p>
+              )}
+              <p className="mt-2 text-[11px] text-amber-700">
+                Approve to OVERRIDE this rejection (the installation is accepted), or uphold it to close as rejected.
+              </p>
+            </div>
+          )}
 
           {/* Per-POSM before/after */}
           <div className="space-y-4">
@@ -193,26 +264,30 @@ export default function HoReviewDetailPage({ params }: { params: Promise<{ id: s
                 className="inline-flex items-center gap-2 rounded-xl border-2 border-[var(--brand-primary)] text-[var(--brand-primary)] hover:bg-[var(--brand-primary-light)] font-bold px-5 py-2.5 text-sm disabled:opacity-50 disabled:cursor-not-allowed active:scale-95 transition-all"
               >
                 <XCircle className="h-4 w-4" />
-                Uphold rejection
+                {isReclassify ? 'Reject change' : 'Uphold rejection'}
               </button>
               <button
                 onClick={() => setConfirmApprove(true)}
                 disabled={submitting}
                 className="inline-flex items-center gap-2 rounded-xl bg-[var(--brand-confirm)] hover:brightness-95 text-white font-bold px-5 py-2.5 text-sm disabled:opacity-50 disabled:cursor-not-allowed active:scale-95 transition-all"
               >
-                <CheckCircle2 className="h-4 w-4" />
-                Approve (override)
+                {isReclassify ? <Replace className="h-4 w-4" /> : <CheckCircle2 className="h-4 w-4" />}
+                {isReclassify ? 'Apply & return to auditor' : 'Approve (override)'}
               </button>
             </div>
           </div>
 
           <ConfirmDialog
             open={confirmApprove}
-            title="Override the audit rejection?"
-            message={`This APPROVES ${siteLabel}, overriding the auditor's rejection. The audit record stays on file; this cannot be changed from here.`}
-            confirmLabel="Approve"
+            title={isReclassify ? 'Apply this element reclassification?' : 'Override the audit rejection?'}
+            message={
+              isReclassify
+                ? `This COMMITS the proposed element type(s) for ${siteLabel}, clears their dimensions, and returns the installation to the auditor for a final audit. This cannot be changed from here.`
+                : `This APPROVES ${siteLabel}, overriding the auditor's rejection. The audit record stays on file; this cannot be changed from here.`
+            }
+            confirmLabel={isReclassify ? 'Apply change' : 'Approve'}
             loading={submitting}
-            onConfirm={doApprove}
+            onConfirm={isReclassify ? doApplyReclassify : doApprove}
             onCancel={() => !submitting && setConfirmApprove(false)}
           />
 
@@ -220,7 +295,7 @@ export default function HoReviewDetailPage({ params }: { params: Promise<{ id: s
             open={upholdOpen}
             siteLabel={siteLabel}
             loading={submitting}
-            onSubmit={doUphold}
+            onSubmit={isReclassify ? doRejectReclassify : doUphold}
             onCancel={() => !submitting && setUpholdOpen(false)}
           />
         </>

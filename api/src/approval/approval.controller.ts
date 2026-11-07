@@ -59,7 +59,10 @@ export class ApprovalController {
    * confinement (an ASM export is territory-only).
    */
   @Get('records.xlsx')
-  recordsXlsx(@CurrentUser() user: JwtPayload, @Query() query: RecordsQueryDto): StreamableFile {
+  recordsXlsx(
+    @CurrentUser() user: JwtPayload,
+    @Query() query: RecordsQueryDto,
+  ): Promise<StreamableFile> {
     return this.approval.recordsXlsx(user, query);
   }
 

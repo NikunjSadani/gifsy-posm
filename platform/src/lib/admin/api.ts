@@ -92,6 +92,8 @@ export interface UserCreate {
   vendorId?: string;
   /** Optional promoter/employee code (report "Promoter ID"); unique per tenant when set. */
   promoterCode?: string;
+  /** External ASM identifier ("ASM Id" report column) — optional, non-unique passthrough. */
+  asmIdCode?: string;
 }
 export interface UserUpdate {
   name?: string;
@@ -105,6 +107,8 @@ export interface UserUpdate {
   vendorId?: string | null;
   /** Promoter code; "" clears it; undefined leaves it unchanged. */
   promoterCode?: string;
+  /** External ASM identifier ("ASM Id" report column); undefined leaves it unchanged. */
+  asmIdCode?: string;
   isActive?: boolean;
 }
 
@@ -135,6 +139,7 @@ export interface SiteCreate {
   town?: string;
   rsCode?: string;
   rsName?: string;
+  asmIdCode?: string;
   beatName?: string;
   channel?: string;
   address?: string;
@@ -156,6 +161,7 @@ export interface SiteUpdate {
   town?: string;
   rsCode?: string;
   rsName?: string;
+  asmIdCode?: string;
   beatName?: string;
   channel?: string;
   address?: string;

@@ -19,6 +19,7 @@ export const USER_UPLOAD_HEADERS = [
   'phone',
   'vendor_code',
   'promoter_code',
+  'asm_id',
   'password',
 ] as const;
 
@@ -54,5 +55,6 @@ export const USER_ERROR_HEADERS = [
   'phone',
   'vendor_code',
   'promoter_code',
+  'asm_id',
   'error_remarks',
 ] as const;

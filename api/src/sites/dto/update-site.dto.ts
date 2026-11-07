@@ -78,6 +78,12 @@ export class UpdateSiteDto {
   @MaxLength(200)
   rsName?: string;
 
+  /** External ASM identifier ("ASM Id" report column) — optional, non-unique passthrough. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  asmIdCode?: string;
+
   @IsOptional()
   @IsString()
   @MaxLength(60)

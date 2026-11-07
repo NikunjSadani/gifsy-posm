@@ -72,4 +72,13 @@ export class CreateUserDto {
   @IsString()
   @MaxLength(60)
   promoterCode?: string;
+
+  /**
+   * External ASM identifier (the report's "ASM Id" column). Optional, NON-UNIQUE passthrough
+   * label — informational, not an auth/identity key (no collision check).
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  asmIdCode?: string;
 }
