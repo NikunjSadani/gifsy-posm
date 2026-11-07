@@ -2,12 +2,12 @@ import { test, expect } from '@playwright/test';
 import { ROLES, login } from '../support/roles';
 
 test.describe('admin portal', () => {
-  test('masters overview renders the four count cards', async ({ page }) => {
+  test('admin lands on the Analytics dashboard', async ({ page }) => {
+    // The Masters-overview landing was removed (dashboard consolidation); /admin now redirects to
+    // /admin/analytics. This verifies the admin's real landing page.
     await login(page, ROLES.admin);
-    await expect(page.getByRole('heading', { name: 'Masters overview' })).toBeVisible();
-    for (const label of ['Vendors', 'Users', 'Element Types', 'Outlets']) {
-      await expect(page.getByText(label, { exact: true }).first()).toBeVisible();
-    }
+    await expect(page).toHaveURL(/\/admin\/analytics/);
+    await expect(page.getByRole('heading', { name: 'Analytics' })).toBeVisible();
   });
 
   test('Element Types list renders the seeded type', async ({ page }) => {

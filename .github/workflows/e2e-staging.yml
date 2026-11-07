@@ -131,5 +131,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: playwright-report-staging
-          path: platform/playwright-report
+          # The Playwright config lives in platform/e2e/, so its html report + the per-test
+          # failure screenshots/traces land UNDER e2e/ — not platform/playwright-report.
+          path: |
+            platform/e2e/playwright-report
+            platform/test-results
+            platform/e2e/test-results
+          if-no-files-found: ignore
           retention-days: 7
