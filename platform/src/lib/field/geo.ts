@@ -39,9 +39,13 @@ export interface GeoError {
 export const GEO_TIMEOUT_MS = 15_000;
 /** Sampling window (ms): once a first fix arrives, keep watching briefly and settle for the BEST
  *  (lowest accuracy) reading — GPS usually tightens over a few seconds as more satellites lock. */
-export const GEO_SAMPLE_MS = 6_000;
+export const GEO_SAMPLE_MS = 4_000;
 /** Good-enough accuracy (m): a fix at least this tight resolves immediately (no need to keep sampling). */
 export const GEO_GOOD_ENOUGH_M = 20;
+/** Max age (ms) of a cached device fix we'll accept: a position this recent resolves INSTANTLY instead
+ *  of re-acquiring GPS — the big win for back-to-back captures (a ~20 s-old fix is fine for "is the rep
+ *  at this outlet"). Was 0 (always a fresh fix), which forced a slow re-acquire on every single capture. */
+export const GEO_MAX_AGE_MS = 20_000;
 
 /** Human, actionable copy for each failure mode (pure — unit-tested). */
 export function geoErrorMessage(code: GeoErrorCode): string {
@@ -231,7 +235,7 @@ export function useGeo(): UseGeoResult {
           if (best) settleSuccess(best);
           else settleError(mapPositionError(e));
         },
-        { enableHighAccuracy: true, timeout: GEO_TIMEOUT_MS, maximumAge: 0 },
+        { enableHighAccuracy: true, timeout: GEO_TIMEOUT_MS, maximumAge: GEO_MAX_AGE_MS },
       );
     });
   }, []);
