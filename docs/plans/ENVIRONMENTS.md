@@ -167,6 +167,11 @@ if the API is made IAM-only, the frontend SA has `roles/run.invoker` on it.
 
 ## Status log (serving SHAs — keep current on every deploy/cutover)
 
+- **2026-11-07** — **staging → `67d1ba2`** (56-column report overhaul + ASM Id fields + auditor
+  element-change). 2 additive migrations (`add_asmid_and_audit_reclassify`,
+  `recceposm_original_element_name`) applied by `posm-migrate-staging-5t7zt` (succeeded) before the
+  services rolled. All 3 svcs serve `67d1ba2`@100% (api `00061-k8z`, fe `00061-p92`, e2e `00048-fsl`),
+  api `/health` ok. **Prod unchanged at `3a20459`** (cutover owner-gated).
 - **2026-11-05 (cutover)** — **prod cut over to `3a20459`** (`main == develop == 3a20459`). FE-only fix:
   the field app's fixed bottom nav was hidden behind iOS Safari's toolbar on `/field/nearby` (`100vh`
   → `100dvh`/`min-h-dvh`). **No migrations** (migrate job was a no-op). Verified: `posm-api-prod`
