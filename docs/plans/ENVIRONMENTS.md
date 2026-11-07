@@ -167,6 +167,12 @@ if the API is made IAM-only, the frontend SA has `roles/run.invoker` on it.
 
 ## Status log (serving SHAs — keep current on every deploy/cutover)
 
+- **2026-11-07 (cutover)** — **prod cut over to `4dcb93c`** (`main == develop == prod`). The 56-column
+  report overhaul + ASM Id fields + auditor element-change (plus the e2e-spec/workflow fixes). 2 additive
+  migrations applied by `posm-migrate-prod-5s6gz` (succeeded) before services rolled. Verified:
+  `posm-api-prod` `00012-c5x` + `posm-frontend-prod` `00011-wtv` serve `4dcb93c`@100%, api `/health` ok,
+  `kwalityvisibility.gifsy.in/version` = `4dcb93c`. Pre-cutover DB backup taken. (⚠️ `e2e-staging` runs
+  `main`'s specs via its `workflow_run` trigger — spec fixes must reach `main` to take effect.)
 - **2026-11-07** — **staging → `67d1ba2`** (56-column report overhaul + ASM Id fields + auditor
   element-change). 2 additive migrations (`add_asmid_and_audit_reclassify`,
   `recceposm_original_element_name`) applied by `posm-migrate-staging-5t7zt` (succeeded) before the
