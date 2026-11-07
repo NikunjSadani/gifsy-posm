@@ -245,11 +245,21 @@ test.describe.serial('manual recce pipeline (field manual → HO approve → ins
     await login(page, ROLES.auditor);
     await page.goto(`/audit/installations/${installId}`);
     await approveWithConfirm(page);
-    await expect(page.getByText(/approved/i)).toBeVisible();
-
-    const res = await api.get(`/v1/audit/installations/${installId}`, { headers: { Authorization: `Bearer ${adminTok}` } });
-    expect(res.ok()).toBeTruthy();
-    expect((await res.json()).data.status).toBe('AUDIT_APPROVED');
+    // Don't assert on a lenient getByText(/approved/i): the confirm dialog's own copy contains
+    // "AUDIT_APPROVED", so that match passes while the approve POST is still "Working…" (in flight).
+    // Poll the API until the status actually flips — robust to staging latency (local is instant, so
+    // the old eager read passed there but raced the in-flight commit on a deployed env).
+    await expect
+      .poll(
+        async () => {
+          const res = await api.get(`/v1/audit/installations/${installId}`, {
+            headers: { Authorization: `Bearer ${adminTok}` },
+          });
+          return res.ok() ? ((await res.json()).data.status as string) : `http ${res.status()}`;
+        },
+        { timeout: 15_000, message: 'installation should reach AUDIT_APPROVED after the auditor approves' },
+      )
+      .toBe('AUDIT_APPROVED');
   });
 
   test('6 · attach-to-existing — a 2nd manual recce with that Outlet ID joins the SAME outlet', async () => {
