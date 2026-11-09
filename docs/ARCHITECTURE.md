@@ -123,7 +123,19 @@ columns stay camelCase.
   `rsCode`/`rsName`, and the Outlet-Execution-Report fields `region`/`state`/`cluster`/`beatName`/
   `channel`/`address`/`pincode` (all nullable). **`gsbAllowed Boolean @default(false)`** — the per-outlet
   GSB allow-list. `vendorId?` (servicing fleet), `asmUserId?` (approving ASM), `status` (ACTIVE/INACTIVE).
-  `@@unique([clientId, code])`.
+  `@@unique([clientId, code])` **plus** a raw functional unique index `sites_clientId_code_ci_key` ON
+  `("clientId", lower("code"))` (migration `20261109120000_site_code_ci_unique`; Prisma can't model it).
+  **Outlet ID uniqueness + matching is CASE-INSENSITIVE and TRIMMED** (`k1` / ` K1 ` = `K1`); the stored
+  code keeps the casing it was entered with. Every code→Site resolution (manual-recce create/attach,
+  `GET /sites/lookup`, HO `approveManual` collision/attach, admin create/update, outlet bulk upload +
+  bulk deactivate, the Recce PPT export) goes through `findSitesByOutletCodes` in
+  `api/src/common/outlet-code.ts`: a parameterised `$queryRaw` exact functional match `lower("code") IN
+  (lower($n), …)` (tenant-pinned → uses the index; **never** Prisma `mode: 'insensitive'`, which is
+  ILIKE — `_`/`%` wildcards, `\` escapes, a trailing `\` errors, no index use). It returns ids; each
+  caller ANDs `id IN (…)` onto its existing scoped Prisma where (tenant/vendor/ASM/exclude-self).
+  A P2002 on a Site code write → 409 "An outlet with this Outlet ID already exists." The reserved
+  provisional prefix `MAN-` is refused case-/space-insensitively on every user write
+  (`isReservedOutletCode`); an admin update may re-send a provisional code only byte-identical.
 - **PosmType** — the Element-type master. `code`, `name`, `defaultDimensions?`, `imageKey?`, `isActive`,
   and the **element-type config**: `isGsb Boolean @default(false)` (the GSB-gated element; replaced the
   old hardcoded `code==='GSB'`), `measurement ElementMeasurement @default(DIMENSION)`, `maxAreaSqFt?`.
@@ -203,10 +215,12 @@ SUBMITTED + NONE recce reads "ASM approval pending"); on the geo map it stays in
 
 ### Recce — MANUAL path (walk-in / off-master)
 1. `POST /v1/recce/manual` → `status=SUBMITTED, recceMode=MANUAL, hoReviewStatus=PENDING` — **skips ASM
-   entirely.** The outlet is resolved-or-created: attach to an existing outlet by Outlet ID, create a new
-   one with `code = outletId`, or mint a provisional `MAN-<uuid>` code.
+   entirely.** The outlet is resolved-or-created: attach to an existing outlet by Outlet ID (matched
+   case-insensitively + trimmed — `k1` attaches to `K1`), create a new one with `code = outletId`, or
+   mint a provisional `MAN-<uuid>` code.
 2. **HO recce review** `approveManual`: Outlet ID is mandatory (unless the attached outlet already has a
-   real code), checked for collisions (409 naming the clash, or attach-to-existing when requested); on
+   real code), checked for collisions case-insensitively (409 naming the clash, or attach-to-existing
+   when requested; re-confirming the outlet's own code in another case is not a rename); on
    approve sets both `status=APPROVED` and `hoReviewStatus=APPROVED`.
 
 ### Recce — resubmit (both modes)
@@ -272,11 +286,11 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
 | Route | Roles | Notes |
 |---|---|---|
 | `GET /sites` | all read roles | scoped list; non-admins pinned to ACTIVE; `pendingRecce` + rs/beat filters |
-| `GET /sites/bulk-upload/template`, `POST /sites/bulk-upload` | admin | 5 MB / 5000-row cap; new outlet **requires rs_code + beat**; blank-preserve updates; `gsb_allowed` Yes/No |
+| `GET /sites/bulk-upload/template`, `POST /sites/bulk-upload` | admin | 5 MB / 5000-row cap; new outlet **requires rs_code + beat**; blank-preserve updates; `gsb_allowed` Yes/No; a case-variant of an existing code UPDATES that outlet (stored code kept); in-file case-variants = duplicate row |
 | `GET/POST /sites/bulk-deactivate(/template)` | admin | bulk soft-delete via shared `performDeactivate` |
-| `POST /sites`, `PATCH /sites/:id`, `POST /sites/:id/deactivate` | admin | create/update/soft-delete (un-assumed GIFSY_ADMIN refused) |
+| `POST /sites`, `PATCH /sites/:id`, `POST /sites/:id/deactivate` | admin | create/update/soft-delete (un-assumed GIFSY_ADMIN refused); code trimmed, case-insensitive clash → 409 |
 | `GET /sites/filter-options/{rs-codes,beats}` | admin + VENDOR_FIELD | dependent dropdowns |
-| `GET /sites/lookup?outletId=` | admin + VENDOR_FIELD | exact Outlet-ID resolution (manual-recce prefill) |
+| `GET /sites/lookup?outletId=` | admin + VENDOR_FIELD | case-insensitive, trimmed Outlet-ID resolution (manual-recce prefill) |
 | `GET /sites/:id` | admin + VENDOR_FIELD | scoped single (vendor-pinned) |
 
 ### Other masters
@@ -443,6 +457,12 @@ Three environments (local, staging, production) on GCP project `gifsy-posm`, reg
 - Per-SHA images in Artifact Registry repo `posm`; migrations run via the `posm-migrate-<env>` Cloud Run
   Job (`prisma migrate deploy`, `--wait`) **before** services roll; deploy auth via Workload Identity
   Federation.
+- **Hand-written indexes Prisma can't model — never let a generated migration drop them:**
+  `sites_clientId_code_ci_key` (functional unique on `("clientId", lower("code"))`, migration
+  `20261109120000_site_code_ci_unique`) and `recces_app_one_per_site` (partial unique `WHERE
+  "recceMode" = 'APP'`, migration `20261009163819_add_manual_recce`). They are absent from
+  `schema.prisma`, so `prisma migrate dev` / `migrate diff` may emit `DROP INDEX` for them — any such
+  statement in a newly generated migration MUST be edited out before it is committed.
 - **A red test suite skips the deploy**, so always confirm the serving image SHA from Cloud Run — never a
   branch HEAD.
 

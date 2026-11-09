@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 // Mock the network edge so we can assert the exact URLs the fetch helpers build.
 const { get } = vi.hoisted(() => ({
-  get: vi.fn((_url: string): Promise<unknown> => Promise.resolve({ success: true, data: {} })),
+  get: vi.fn<(url: string) => Promise<unknown>>(() => Promise.resolve({ success: true, data: {} })),
 }));
 vi.mock('@/lib/api-client', () => ({ api: { get, post: vi.fn() } }));
 

@@ -3,10 +3,12 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 // Mock the network edge so we can assert the exact POST body the submit helpers build.
 // `vi.hoisted` runs before the hoisted vi.mock factory, so `post` is initialised in time.
 const { post, get } = vi.hoisted(() => ({
-  post: vi.fn((_path: string, _body?: unknown) =>
+  post: vi.fn<(path: string, body?: unknown) => Promise<unknown>>(() =>
     Promise.resolve({ success: true, data: { id: 'r1', status: 'SUBMITTED' } }),
   ),
-  get: vi.fn((_url: string): Promise<unknown> => Promise.resolve({ success: true, data: { recces: [] } })),
+  get: vi.fn<(url: string) => Promise<unknown>>(() =>
+    Promise.resolve({ success: true, data: { recces: [] } }),
+  ),
 }));
 vi.mock('@/lib/api-client', () => ({ api: { post, get } }));
 

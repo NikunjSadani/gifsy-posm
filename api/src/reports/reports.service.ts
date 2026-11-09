@@ -27,6 +27,7 @@ import { UpdateEmailReportsConfigDto } from './dto/update-email-reports-config.d
 import { ListOutletReportDto } from './dto/list-outlet-report.dto';
 import { tenantScope, vendorScope } from '../common/tenant-scope';
 import { ASM_REJECTED_WHERE } from '../common/asm-rejected';
+import { findSitesByOutletCodes, outletCodeKey, sameOutletCode } from '../common/outlet-code';
 import { streamXlsx, type HyperlinkCell } from '../common/xlsx';
 import type { Readable } from 'node:stream';
 import {
@@ -1000,7 +1001,7 @@ export class ReportsService {
     const codes = this.parsePptxOutletCodes(outletCodesRaw);
 
     // Tenant scope, mirroring outletReportWhere: pin clientId unless the caller is platform-wide.
-    const where: Prisma.SiteWhereInput = { code: { in: codes } };
+    const where: Prisma.SiteWhereInput = {};
     const scope = tenantScope(user);
     if (scope !== undefined) where.clientId = scope;
     // VENDOR fleet pin (fail-closed), IDENTICAL to outletReportWhere: a VENDOR_HO / VENDOR_FIELD is
@@ -1008,6 +1009,12 @@ export class ReportsService {
     // (the code alone is not a key — it must also be in their fleet). A vendor with no vendorId 403s.
     const fleetId = this.vendorFleetId(user);
     if (fleetId) where.vendorId = fleetId;
+
+    // Outlet IDs match case-insensitively: an exact functional lower("code") match (index-backed,
+    // common/outlet-code) → ids, AND-ed onto the scope above. Slides are ordered + de-duped by the
+    // folded code below.
+    const ids = (await findSitesByOutletCodes(this.prisma, codes, scope)).map((r) => r.id);
+    where.id = { in: ids };
 
     const sites = (await this.prisma.site.findMany({
       where,
@@ -1020,7 +1027,7 @@ export class ReportsService {
     // (still bounded: ≤PPTX_MAX_OUTLETS codes, images fetched + released one element at a time).
     const ordered: RepSite[] = [];
     for (const code of codes) {
-      for (const s of sites) if (s.code === code) ordered.push(s);
+      for (const s of sites) if (sameOutletCode(s.code, code)) ordered.push(s);
     }
 
     // Bound the RESULTING sites, not just the codes: an un-assumed GIFSY platform-wide read can match
@@ -1045,7 +1052,12 @@ export class ReportsService {
    * codes, else a 400 with the owner's message. De-dupes (case-sensitively — outlet codes are exact keys).
    */
   private parsePptxOutletCodes(raw: string | undefined): string[] {
-    const codes = [...new Set((raw ?? '').split(',').map((c) => c.trim()).filter(Boolean))];
+    // De-duped on the FOLDED Outlet ID (first spelling wins) — `a8,A8` is one outlet, one slide.
+    const byKey = new Map<string, string>();
+    for (const c of (raw ?? '').split(',').map((x) => x.trim()).filter(Boolean)) {
+      if (!byKey.has(outletCodeKey(c))) byKey.set(outletCodeKey(c), c);
+    }
+    const codes = [...byKey.values()];
     if (codes.length < 1 || codes.length > PPTX_MAX_OUTLETS) {
       throw new BadRequestException(`Select 1–${PPTX_MAX_OUTLETS} outlets for a PPT export.`);
     }

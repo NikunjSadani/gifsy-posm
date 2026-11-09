@@ -3,7 +3,12 @@ import { Prisma, RejectReasonCode, RecceMode } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { tenantScope } from '../common/tenant-scope';
-import { isProvisionalCode, PROVISIONAL_CODE_PREFIX } from '../common/provisional-code';
+import {
+  isProvisionalCode, isReservedOutletCode, RESERVED_PREFIX_MESSAGE,
+} from '../common/provisional-code';
+import {
+  findSitesByOutletCodes, isUniqueViolation, normalizeOutletCode, sameOutletCode,
+} from '../common/outlet-code';
 import { readMediaValue } from '../capture/visibility-types';
 import { aggregatePhotoFence } from '../capture-integrity/photo-geo.helper';
 import { readPosmCaptureConfig, readGpsAccuracyCapMeters } from '../capture-integrity/posm-config.helper';
@@ -242,8 +247,8 @@ export class RecceHoReviewService {
    *
    *  - Outlet ID is MANDATORY unless the attached outlet already carries a real (non-provisional)
    *    code → 400 if neither the body nor the existing code supplies one.
-   *  - D6 exists-check: if the supplied Outlet ID matches a DIFFERENT existing outlet in the tenant
-   *    → 409 with that outlet's NAME (the FE warns/confirms). Matching the SAME attached outlet is
+   *  - D6 exists-check: if the supplied Outlet ID matches (case-insensitively, trimmed) a DIFFERENT
+   *    existing outlet in the tenant → 409 with that outlet's NAME (the FE warns/confirms). Matching the SAME attached outlet is
    *    fine (the self-row is excluded).
    *  - On approve: writes site.code (when a new Outlet ID is supplied) AND sets status=APPROVED +
    *    hoReviewStatus=APPROVED (no ASM stage, so HO sets both → the install gate passes unchanged).
@@ -257,7 +262,7 @@ export class RecceHoReviewService {
     dto: RecceHoApproveDto,
   ) {
     const id = recce.id;
-    const provided = (dto.outletId ?? '').trim();
+    const provided = normalizeOutletCode(dto.outletId);
     const currentCodeReal = !isProvisionalCode(recce.site.code);
 
     if (!provided && !currentCodeReal) {
@@ -266,19 +271,23 @@ export class RecceHoReviewService {
 
     // A supplied Outlet ID may not use the reserved provisional prefix — otherwise it would be
     // stored as a "real" code yet read back as provisional (adversarial audit F2).
-    if (provided && isProvisionalCode(provided)) {
-      throw new BadRequestException(
-        `Outlet ID cannot start with the reserved prefix "${PROVISIONAL_CODE_PREFIX}".`,
-      );
+    // Case- and space-insensitive (`man-x`, ` Man-x `), matching the Outlet-ID rule.
+    if (provided && isReservedOutletCode(provided)) {
+      throw new BadRequestException(RESERVED_PREFIX_MESSAGE);
     }
 
     // Collision (D6): the supplied Outlet ID already belongs to a DIFFERENT outlet. Either ATTACH
     // this recce to that outlet (dto.attachToExisting — re-parent, no duplicate, no rename) or 409 so
     // HO picks another ID. Self-row excluded so re-confirming the recce's own code is allowed.
-    // Scoped to the recce's tenant.
+    // Scoped to the recce's tenant. Matched CASE-INSENSITIVELY + trimmed (common/outlet-code): `k1`
+    // collides with / attaches to an existing `K1` exactly as an exact match would.
     if (provided) {
-      const other = await this.prisma.site.findFirst({
-        where: { clientId: recce.clientId, code: provided, id: { not: recce.site.id } },
+      // Exact functional match on lower("code") in the recce's tenant (index-backed); self excluded.
+      const ids = (await findSitesByOutletCodes(this.prisma, [provided], recce.clientId))
+        .map((r) => r.id)
+        .filter((sid) => sid !== recce.site.id);
+      const other = ids.length === 0 ? null : await this.prisma.site.findFirst({
+        where: { clientId: recce.clientId, id: { in: ids } },
         select: { id: true, code: true, name: true, vendorId: true, status: true, lat: true, lng: true },
       });
       if (other) {
@@ -325,7 +334,9 @@ export class RecceHoReviewService {
     // identity — approving a recce must NOT rename it and orphan its history (adversarial audit F1);
     // such edits belong in the Sites master. (To MOVE the recce onto another existing outlet, HO uses
     // attach above.)
-    if (provided && currentCodeReal && provided !== recce.site.code) {
+    // (Re-confirming the outlet's own code in a different case — `out1` for `OUT1` — is the SAME
+    // Outlet ID, not a rename: no 409 and no code write.)
+    if (provided && currentCodeReal && !sameOutletCode(provided, recce.site.code)) {
       throw new ConflictException(
         `This outlet already has Outlet ID "${recce.site.code}"; approving a manual recce can't rename an existing outlet. Edit it from the Sites master instead.`,
       );
@@ -337,8 +348,9 @@ export class RecceHoReviewService {
         await tx.site
           .update({ where: { id: recce.site.id }, data: { code: writeCode } })
           .catch((e) => {
-            // A concurrent create/approve grabbed the Outlet ID between the exists-check and here.
-            if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {
+            // A concurrent create/approve grabbed the Outlet ID (any casing — the (clientId,
+            // lower(code)) unique) between the exists-check and here.
+            if (isUniqueViolation(e)) {
               throw new ConflictException(`Outlet ID "${writeCode}" is already in use.`);
             }
             throw e;

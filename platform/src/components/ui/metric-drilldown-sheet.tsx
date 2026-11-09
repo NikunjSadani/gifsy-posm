@@ -299,13 +299,16 @@ export function MetricDrilldownSheet({ open, title, targetKey, onClose, fetcher,
 
   useEffect(() => {
     if (!open) return;
-    const gen = ++loadGenRef.current;
+    // Local alias of the generation ref (same mutable box — loadMore shares it), so the cleanup
+    // bumps the very counter the in-flight request compares against.
+    const genRef = loadGenRef;
+    const gen = ++genRef.current;
     inFlightRef.current = true;
     seenIdsRef.current = new Set();
     pageLimitRef.current = 0;
     void (async () => {
       const res = await fetcherRef.current(); // first page: no cursor
-      if (loadGenRef.current !== gen) return; // stale: target changed / closed mid-fetch
+      if (genRef.current !== gen) return; // stale: target changed / closed mid-fetch
       if (res.success) {
         const deduped = dedupeById(res.data.items, seenIdsRef.current);
         pageLimitRef.current = res.data.items.length; // de-facto page size (the server's `limit`)
@@ -320,7 +323,7 @@ export function MetricDrilldownSheet({ open, title, targetKey, onClose, fetcher,
     })();
     return () => {
       // Invalidate any in-flight page and release the guard so the next open can fetch.
-      loadGenRef.current++;
+      genRef.current++;
       inFlightRef.current = false;
     };
   }, [open, resetKey, reloadNonce]);

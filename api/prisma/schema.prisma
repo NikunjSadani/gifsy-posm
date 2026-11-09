@@ -236,6 +236,10 @@ model Site {
   recces   Recce[]
   installs Installation[]
 
+  // Outlet ID uniqueness is CASE-INSENSITIVE: migration 20261109120000_site_code_ci_unique adds the
+  // raw functional unique index "sites_clientId_code_ci_key" ON sites ("clientId", lower("code"))
+  // (Prisma can't model it). Every code→Site lookup goes through api/src/common/outlet-code.ts
+  // (trimmed, case-insensitive); its P2002 maps to a 409. The @@unique below stays (upsert key).
   @@unique([clientId, code])
   @@index([clientId, vendorId])
   @@index([clientId, asmUserId])

@@ -1,5 +1,7 @@
 import * as XLSX from 'xlsx';
+import type { Prisma } from '@prisma/client';
 import { SitesService } from './sites.service';
+import { outletCodeRawMock } from '../common/outlet-code.test-util-spec';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import type { PrismaService } from '../prisma/prisma.service';
 
@@ -35,20 +37,22 @@ function makePrisma(seed: SiteRow[]) {
     ...s, clientId: 'c1', phone: null, lat: null, lng: null, town: null,
     rsCode: null, vendorId: null, asmUserId: null,
   });
-  const findMany = jest.fn().mockImplementation(({ where }: any) => {
-    const queried: string[] = where?.code?.in ?? [];
-    return Promise.resolve(seed.filter((s) => queried.includes(s.code)).map(full));
-  });
+  // The exact lower("code") raw lookup (Outlet IDs match case-insensitively) → ids, then the full
+  // tenant-pinned rows by id.
+  const $queryRaw = outletCodeRawMock(seed.map((s) => ({ id: s.id, code: s.code, clientId: 'c1' })));
+  const findMany = jest.fn().mockImplementation(({ where }: any) =>
+    Promise.resolve(seed.filter((s) => where.clientId === 'c1' && (where?.id?.in ?? []).includes(s.id)).map(full)));
   const update = jest.fn().mockImplementation(({ where, data }: any) => {
     const s = seed.find((x) => x.id === where.id)!;
     return Promise.resolve({ ...full(s), ...data });
   });
   const auditCreate = jest.fn().mockResolvedValue({});
   const prisma = {
+    $queryRaw,
     site: { findMany, update },
     auditLog: { create: auditCreate },
   } as unknown as PrismaService;
-  return { prisma, findMany, update, auditCreate };
+  return { prisma, $queryRaw, findMany, update, auditCreate };
 }
 
 describe('SitesService.bulkDeactivate', () => {
@@ -121,17 +125,34 @@ describe('SitesService.bulkDeactivate', () => {
     expect(okRows[1]).toEqual(['A2', 'Able', 'Deactivated']);
   });
 
-  it('two codes differing only in case are two DISTINCT outlets → both deactivated (de-dup is exact)', async () => {
+  it('Outlet IDs are case-insensitive + trimmed: "shop1" deactivates the stored "SHOP1"', async () => {
+    const { prisma, update, findMany, $queryRaw } = makePrisma([
+      { id: 's2', code: 'SHOP1', name: 'Upper', status: 'ACTIVE' },
+    ]);
+    const svc = new SitesService(prisma);
+    const res = await svc.bulkDeactivate(admin, { originalname: 'x.xlsx', buffer: buildXlsxBuffer([' shop1 ']) } as Express.Multer.File);
+
+    expect(($queryRaw.mock.calls[0][0] as Prisma.Sql).values).toEqual(['c1', 'shop1']);
+    expect(findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', id: { in: ['s2'] } }); // tenant pin kept
+    expect(res.successCount).toBe(1);
+    expect(res.errorCount).toBe(0);
+    expect(update.mock.calls[0][0]).toMatchObject({ where: { id: 's2' } });
+    // The report echoes the STORED code (never rewritten).
+    expect(readSheet(res.successFileBase64 as string)[1]).toEqual(['SHOP1', 'Upper', 'Deactivated']);
+  });
+
+  it('two rows differing only in case are the SAME outlet → the second is a within-file duplicate', async () => {
     const { prisma, update } = makePrisma([
-      { id: 's1', code: 'shop1', name: 'Lower', status: 'ACTIVE' },
       { id: 's2', code: 'SHOP1', name: 'Upper', status: 'ACTIVE' },
     ]);
     const svc = new SitesService(prisma);
     const res = await svc.bulkDeactivate(admin, { originalname: 'x.xlsx', buffer: buildXlsxBuffer(['shop1', 'SHOP1']) } as Express.Multer.File);
 
-    expect(res.successCount).toBe(2);
-    expect(res.errorCount).toBe(0);
-    expect(update).toHaveBeenCalledTimes(2);
+    expect(res.successCount).toBe(1);
+    expect(res.errorCount).toBe(1);
+    expect(update).toHaveBeenCalledTimes(1);
+    const errRows = readSheet(res.errorFileBase64 as string);
+    expect(errRows[1][errRows[1].length - 1]).toMatch(/duplicate code/i);
   });
 
   it('enforces the 5000-row cap before any DB work', async () => {

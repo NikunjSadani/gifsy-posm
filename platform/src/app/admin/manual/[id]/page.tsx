@@ -206,7 +206,6 @@ export default function ManualTaskDetailPage() {
       </div>
 
       <TaskBuilder
-        mode="edit"
         initial={initial}
         vendors={vendors}
         vendorsLoading={vendorsLoading}

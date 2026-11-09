@@ -59,7 +59,6 @@ export default function NewManualTaskPage() {
       <h1 className="mb-5 text-xl font-bold text-gray-900">New manual task</h1>
 
       <TaskBuilder
-        mode="create"
         initial={{ title: '', description: '', vendorId: '', dueDate: '', fields: [], captureGpsOnSubmit: false }}
         vendors={vendors}
         vendorsLoading={vendorsLoading}

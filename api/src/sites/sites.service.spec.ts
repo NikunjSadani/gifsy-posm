@@ -338,6 +338,8 @@ describe('SitesService — asmIdCode create/update persistence', () => {
     const findFirst = jest.fn().mockResolvedValue(existing ?? null);
     const auditCreate = jest.fn().mockResolvedValue({});
     const prisma = {
+      // $queryRaw backs the case-insensitive Outlet-ID collision pre-check (no clash by default).
+      $queryRaw: jest.fn().mockResolvedValue([]),
       site: { create, update, findFirst },
       vendor: { findFirst: jest.fn() },
       user: { findFirst: jest.fn() },
@@ -591,15 +593,16 @@ describe('SitesService — D6 closed outlets (ASM rejection is final)', () => {
   });
 
   it('lookup (manual-recce Outlet-ID prefill): the found site carries asmRejectedFinal', async () => {
+    const $queryRaw = jest.fn().mockResolvedValue([{ id: 's1', code: 'OUT1' }]);
     const findFirst = jest.fn().mockResolvedValue({ id: 's1', clientId: 'c1', code: 'OUT1', name: 'X', address: null, phone: null, pincode: null, rsName: null, gsbAllowed: false });
     const recceFindFirst = jest.fn().mockResolvedValue({ id: 'rAsm' });
-    const prisma = { site: { findFirst }, recce: { findFirst: recceFindFirst } } as unknown as PrismaService;
+    const prisma = { $queryRaw, site: { findFirst }, recce: { findFirst: recceFindFirst } } as unknown as PrismaService;
     const res = await new SitesService(prisma).lookup(field(), 'OUT1');
     expect(res).toMatchObject({ exists: true, site: { id: 's1', asmRejectedFinal: true } });
     expect(recceFindFirst.mock.calls[0][0].where).toMatchObject({ clientId: 'c1', siteId: 's1' });
     expect(res.site).not.toHaveProperty('clientId'); // the lookup payload shape is unchanged otherwise
     // Not found → no closed check.
-    findFirst.mockResolvedValueOnce(null);
+    $queryRaw.mockResolvedValueOnce([]);
     recceFindFirst.mockClear();
     expect(await new SitesService(prisma).lookup(field(), 'NOPE')).toEqual({ exists: false });
     expect(recceFindFirst).not.toHaveBeenCalled();

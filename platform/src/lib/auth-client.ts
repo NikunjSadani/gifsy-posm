@@ -85,6 +85,7 @@ export async function logout(): Promise<void> {
   }
   if (typeof window !== 'undefined') {
     localStorage.removeItem(USER_KEY);
+    // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- intentional hard reload on logout: resets all in-memory client state so nothing from the old session survives
     window.location.href = '/auth/login';
   }
 }

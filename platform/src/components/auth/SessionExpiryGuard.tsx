@@ -115,6 +115,7 @@ export default function SessionExpiryGuard() {
             } catch {
               /* storage blocked — proceed to login anyway */
             }
+            // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- intentional hard reload on a dead session: wipes all in-memory client state (patched fetch, caches, React tree) instead of a soft router push
             window.location.assign('/auth/login?expired=1');
           }
         }

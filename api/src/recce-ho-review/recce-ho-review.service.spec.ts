@@ -32,11 +32,14 @@ function makePrisma() {
     // Shared ImageHash store backing the duplicate-photo fraud signal (empty = no duplicate).
     imageHash: { findMany: jest.fn().mockResolvedValue([]) },
     // Site used by the manual-recce Outlet-ID exists-check + code write at approve.
+    // findFirst = the tenant-scoped read of the colliding outlet resolved by $queryRaw (below).
     site: { findFirst: jest.fn().mockResolvedValue(null), update: jest.fn().mockResolvedValue({}) },
     // Installation count backs the attach orphan-cleanup guard (0 = source outlet now empty).
     installation: { count: jest.fn().mockResolvedValue(0) },
     auditLog: { create: jest.fn().mockResolvedValue({}) },
   };
+  // The exact lower("code") Outlet-ID collision lookup (common/outlet-code) — no clash by default.
+  fns.$queryRaw = jest.fn().mockResolvedValue([]);
   fns.$transaction = jest.fn((arg: unknown) =>
     typeof arg === 'function'
       ? (arg as (tx: unknown) => unknown)(fns)
@@ -44,6 +47,12 @@ function makePrisma() {
   );
   return { prisma: fns as unknown as PrismaService, fns };
 }
+
+/** The Outlet-ID collision lookup finds `row` (a DIFFERENT outlet already holding the code). */
+const siteHit = (fns: Record<string, any>, row: Record<string, unknown>) => {
+  fns.$queryRaw.mockResolvedValue([{ id: row.id, code: row.code }]);
+  fns.site.findFirst.mockResolvedValue(row);
+};
 
 const user = (over: Partial<JwtPayload>): JwtPayload => ({
   sub: 'ho1', role: 'CLIENT_ADMIN', clientId: 'c1', phone: '9800000000', name: 'HO', ...over,
@@ -309,7 +318,7 @@ describe('RecceHoReviewService.approve — MANUAL recces (Outlet-ID gate)', () =
   it('with a new outletId → writes site.code AND sets status=APPROVED + hoReviewStatus=APPROVED', async () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue(manualRecce());
-    fns.site.findFirst.mockResolvedValue(null); // no collision
+    fns.$queryRaw.mockResolvedValue([]); // no collision
     fns.recce.update.mockResolvedValue({ id: 'rM', status: 'APPROVED', hoReviewStatus: 'APPROVED' });
     const svc = new RecceHoReviewService(prisma);
     await svc.approve(user({ role: 'CLIENT_ADMIN', sub: 'ho-1', clientId: 'c1' }), 'rM', { outletId: 'OUT-9' });
@@ -325,14 +334,87 @@ describe('RecceHoReviewService.approve — MANUAL recces (Outlet-ID gate)', () =
   it('D6 exists-check: an outletId matching a DIFFERENT outlet → 409 with that outlet name, no write', async () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue(manualRecce());
-    fns.site.findFirst.mockResolvedValue({ name: 'Shah Stores' }); // OUT-9 already belongs elsewhere
+    siteHit(fns, { id: 's2', code: 'OUT-9', name: 'Shah Stores' }); // OUT-9 already belongs elsewhere
     const svc = new RecceHoReviewService(prisma);
     await expect(
       svc.approve(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'rM', { outletId: 'OUT-9' }),
     ).rejects.toThrow(/Shah Stores/);
     expect(fns.recce.update).not.toHaveBeenCalled();
-    // The exists-check excludes the recce's own site row.
-    expect(fns.site.findFirst.mock.calls[0][0].where).toMatchObject({ clientId: 'c1', code: 'OUT-9', id: { not: 's1' } });
+    // Exact lower() match pinned to the recce's tenant, then the tenant-scoped read of the clash.
+    expect(fns.$queryRaw.mock.calls[0][0].values).toEqual(['c1', 'OUT-9']);
+    expect(fns.site.findFirst.mock.calls[0][0].where).toEqual({ clientId: 'c1', id: { in: ['s2'] } });
+  });
+
+  // ── Outlet IDs are case-insensitive + trimmed ──────────────────────────────────────
+  it('CI: "out-9" collides with the existing "OUT-9" → 409 naming it (no new code written)', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.recce.findFirst.mockResolvedValue(manualRecce());
+    siteHit(fns, { id: 's2', code: 'OUT-9', name: 'Shah Stores', vendorId: 'V1', status: 'ACTIVE' });
+    const svc = new RecceHoReviewService(prisma);
+    await expect(
+      svc.approve(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'rM', { outletId: ' out-9 ' }),
+    ).rejects.toThrow(/Shah Stores/);
+    expect(fns.$queryRaw.mock.calls[0][0].values).toEqual(['c1', 'out-9']);
+    expect(fns.site.update).not.toHaveBeenCalled();
+    expect(fns.recce.update).not.toHaveBeenCalled();
+  });
+
+  it('CI: "out-9" + attachToExisting → ATTACHES to the existing "OUT-9" (same path as an exact match)', async () => {
+    const { prisma, fns } = makePrisma();
+    routeHo(fns, manualRecce());
+    siteHit(fns, { id: 's2', code: 'OUT-9', name: 'Shah Stores', vendorId: 'V1', status: 'ACTIVE' });
+    fns.recce.update.mockResolvedValue({ id: 'rM', siteId: 's2' });
+    fns.recce.count.mockResolvedValue(0);
+    fns.installation.count.mockResolvedValue(0);
+    const svc = new RecceHoReviewService(prisma);
+    await svc.approve(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'rM', { outletId: 'out-9', attachToExisting: true });
+    expect(fns.recce.update.mock.calls[0][0].data).toMatchObject({ siteId: 's2', status: 'APPROVED' });
+    // No rename of either outlet's code.
+    expect(fns.site.update.mock.calls.some((c: any[]) => 'code' in c[0].data)).toBe(false);
+  });
+
+  it.each([['OUT_9'], ['OUT%9'], ['OUT\\9'], ['OUT9\\']])('CI: a new Outlet ID with special chars %s is bound verbatim (no wildcard/escape) → written as the code', async (outletId) => {
+    const { prisma, fns } = makePrisma();
+    fns.recce.findFirst.mockResolvedValue(manualRecce());
+    fns.recce.update.mockResolvedValue({ id: 'rM' });
+    const svc = new RecceHoReviewService(prisma);
+    await svc.approve(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'rM', { outletId });
+    expect(fns.$queryRaw.mock.calls[0][0].values).toEqual(['c1', outletId]);
+    expect(fns.site.findFirst).not.toHaveBeenCalled(); // no clash ids → no read
+    expect(fns.site.update.mock.calls[0][0]).toMatchObject({ where: { id: 's1' }, data: { code: outletId } });
+  });
+
+  it('CI: the raw lookup returning only the recce\'s OWN outlet is NOT a collision (self excluded)', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.recce.findFirst.mockResolvedValue(manualRecce());
+    fns.$queryRaw.mockResolvedValue([{ id: 's1', code: 'MAN-abc' }]);
+    fns.recce.update.mockResolvedValue({ id: 'rM' });
+    const svc = new RecceHoReviewService(prisma);
+    await svc.approve(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'rM', { outletId: 'OUT-9' });
+    expect(fns.site.findFirst).not.toHaveBeenCalled();
+    expect(fns.site.update.mock.calls[0][0]).toMatchObject({ where: { id: 's1' }, data: { code: 'OUT-9' } });
+  });
+
+  it('CI: a REAL code "OUT1" re-confirmed as "out1" is the SAME outlet → approves, no rename, no 409', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.recce.findFirst.mockResolvedValue(manualRecce({ site: { id: 's1', code: 'OUT1', name: 'Real Shop', vendorId: 'V1' } }));
+    fns.recce.update.mockResolvedValue({ id: 'rM' });
+    const svc = new RecceHoReviewService(prisma);
+    await svc.approve(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'rM', { outletId: 'out1' });
+    expect(fns.site.update).not.toHaveBeenCalled();
+    expect(fns.recce.update.mock.calls[0][0].data).toMatchObject({ status: 'APPROVED', hoReviewStatus: 'APPROVED' });
+  });
+
+  it('CI: a P2002 on the code write (race on the case-insensitive unique) → 409, not a 500', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.recce.findFirst.mockResolvedValue(manualRecce());
+    fns.site.update.mockRejectedValueOnce(
+      new Prisma.PrismaClientKnownRequestError('unique', { code: 'P2002', clientVersion: 'x' } as never),
+    );
+    const svc = new RecceHoReviewService(prisma);
+    await expect(
+      svc.approve(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'rM', { outletId: 'OUT-9' }),
+    ).rejects.toBeInstanceOf(ConflictException);
   });
 
   it('outlet already carries a REAL code, no outletId → approves without rewriting the code', async () => {
@@ -349,7 +431,7 @@ describe('RecceHoReviewService.approve — MANUAL recces (Outlet-ID gate)', () =
   it('outlet already carries a REAL code + a DIFFERENT outletId → 409, never renames the master outlet (audit F1)', async () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue(manualRecce({ site: { id: 's1', code: 'OUT1', name: 'Real Shop' } }));
-    fns.site.findFirst.mockResolvedValue(null); // the new id is free elsewhere — still must not rename an established outlet
+    fns.$queryRaw.mockResolvedValue([]); // the new id is free elsewhere — still must not rename an established outlet
     const svc = new RecceHoReviewService(prisma);
     await expect(
       svc.approve(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'rM', { outletId: 'OUT-2' }),
@@ -369,11 +451,23 @@ describe('RecceHoReviewService.approve — MANUAL recces (Outlet-ID gate)', () =
     expect(fns.recce.update).not.toHaveBeenCalled();
   });
 
+  it.each(['man-xyz', ' Man-xyz ', 'mAn-1'])('a provided outletId "%s" (reserved prefix, any case/padding) → 400, no lookup/write', async (outletId) => {
+    const { prisma, fns } = makePrisma();
+    fns.recce.findFirst.mockResolvedValue(manualRecce());
+    const svc = new RecceHoReviewService(prisma);
+    await expect(
+      svc.approve(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'rM', { outletId }),
+    ).rejects.toThrow(new BadRequestException('Outlet ID cannot start with the reserved prefix "MAN-".'));
+    expect(fns.$queryRaw).not.toHaveBeenCalled();
+    expect(fns.site.update).not.toHaveBeenCalled();
+    expect(fns.recce.update).not.toHaveBeenCalled();
+  });
+
   it('ATTACH on collision (attachToExisting) — re-parents onto the existing outlet, approves, deactivates + audits the orphan provisional', async () => {
     const { prisma, fns } = makePrisma();
     routeHo(fns, manualRecce()); // provisional MAN-abc, vendor V1
     // Target: active, same fleet, NO lat/lng → geo re-fence is skipped (returns {}).
-    fns.site.findFirst.mockResolvedValue({ id: 's2', code: 'OUT-9', name: 'Shah Stores', vendorId: 'V1', status: 'ACTIVE' });
+    siteHit(fns, { id: 's2', code: 'OUT-9', name: 'Shah Stores', vendorId: 'V1', status: 'ACTIVE' });
     fns.recce.update.mockResolvedValue({ id: 'rM', status: 'APPROVED', hoReviewStatus: 'APPROVED', siteId: 's2' });
     fns.recce.count.mockResolvedValue(0); // source now empty
     fns.installation.count.mockResolvedValue(0);
@@ -390,7 +484,7 @@ describe('RecceHoReviewService.approve — MANUAL recces (Outlet-ID gate)', () =
   it('ATTACH blocked across fleets — target serviced by a different vendor → 409, no write', async () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue(manualRecce()); // vendor V1
-    fns.site.findFirst.mockResolvedValue({ id: 's2', code: 'OUT-9', name: 'Other Fleet Shop', vendorId: 'V2', status: 'ACTIVE' });
+    siteHit(fns, { id: 's2', code: 'OUT-9', name: 'Other Fleet Shop', vendorId: 'V2', status: 'ACTIVE' });
     const svc = new RecceHoReviewService(prisma);
     await expect(
       svc.approve(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'rM', { outletId: 'OUT-9', attachToExisting: true }),
@@ -402,7 +496,7 @@ describe('RecceHoReviewService.approve — MANUAL recces (Outlet-ID gate)', () =
   it('ATTACH onto a FLEET-LESS target → succeeds + the outlet adopts the recce\'s fleet (audit F5)', async () => {
     const { prisma, fns } = makePrisma();
     routeHo(fns, manualRecce()); // provisional, vendor V1
-    fns.site.findFirst.mockResolvedValue({ id: 's2', code: 'OUT-9', name: 'Unassigned Outlet', vendorId: null, status: 'ACTIVE' });
+    siteHit(fns, { id: 's2', code: 'OUT-9', name: 'Unassigned Outlet', vendorId: null, status: 'ACTIVE' });
     fns.recce.update.mockResolvedValue({ id: 'rM', siteId: 's2' });
     fns.recce.count.mockResolvedValue(0);
     fns.installation.count.mockResolvedValue(0);
@@ -416,7 +510,7 @@ describe('RecceHoReviewService.approve — MANUAL recces (Outlet-ID gate)', () =
   it('ATTACH blocked onto a DEACTIVATED target outlet → 409, no write (audit F2)', async () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue(manualRecce()); // provisional, vendor V1
-    fns.site.findFirst.mockResolvedValue({ id: 's2', code: 'OUT-9', name: 'Dead Outlet', vendorId: 'V1', status: 'INACTIVE' });
+    siteHit(fns, { id: 's2', code: 'OUT-9', name: 'Dead Outlet', vendorId: 'V1', status: 'INACTIVE' });
     const svc = new RecceHoReviewService(prisma);
     await expect(
       svc.approve(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'rM', { outletId: 'OUT-9', attachToExisting: true }),
@@ -428,7 +522,7 @@ describe('RecceHoReviewService.approve — MANUAL recces (Outlet-ID gate)', () =
   it('ATTACH refused from a REAL (non-provisional) source — can\'t MOVE an established-outlet recce (audit F3)', async () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue(manualRecce({ site: { id: 's1', code: 'OUT1', name: 'Real Source', vendorId: 'V1' } }));
-    fns.site.findFirst.mockResolvedValue({ id: 's2', code: 'OUT-9', name: 'Target', vendorId: 'V1', status: 'ACTIVE' });
+    siteHit(fns, { id: 's2', code: 'OUT-9', name: 'Target', vendorId: 'V1', status: 'ACTIVE' });
     const svc = new RecceHoReviewService(prisma);
     await expect(
       svc.approve(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'rM', { outletId: 'OUT-9', attachToExisting: true }),
@@ -440,7 +534,7 @@ describe('RecceHoReviewService.approve — MANUAL recces (Outlet-ID gate)', () =
   it('D6 (manual unaffected): ATTACH a walk-in onto an outlet whose APP flow is closed by an ASM rejection → SUCCEEDS, no closed check', async () => {
     const { prisma, fns } = makePrisma();
     routeHo(fns, manualRecce(), true); // the target outlet s2 carries an ASM-rejected APP recce
-    fns.site.findFirst.mockResolvedValue({ id: 's2', code: 'OUT-9', name: 'Shah Stores', vendorId: 'V1', status: 'ACTIVE' });
+    siteHit(fns, { id: 's2', code: 'OUT-9', name: 'Shah Stores', vendorId: 'V1', status: 'ACTIVE' });
     fns.recce.update.mockResolvedValue({ id: 'rM', status: 'APPROVED', hoReviewStatus: 'APPROVED', siteId: 's2' });
     fns.recce.count.mockResolvedValue(0);
     fns.installation.count.mockResolvedValue(0);
@@ -454,7 +548,7 @@ describe('RecceHoReviewService.approve — MANUAL recces (Outlet-ID gate)', () =
   it('without attachToExisting a colliding Outlet ID still 409s (default stays "pick another ID")', async () => {
     const { prisma, fns } = makePrisma();
     fns.recce.findFirst.mockResolvedValue(manualRecce());
-    fns.site.findFirst.mockResolvedValue({ id: 's2', code: 'OUT-9', name: 'Shah Stores', vendorId: 'V1' });
+    siteHit(fns, { id: 's2', code: 'OUT-9', name: 'Shah Stores', vendorId: 'V1' });
     const svc = new RecceHoReviewService(prisma);
     await expect(
       svc.approve(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'rM', { outletId: 'OUT-9' }),

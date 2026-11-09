@@ -25,8 +25,10 @@ export class CreateManualRecceDto {
   @IsString()
   @MaxLength(100)
   // The `MAN-…` prefix is the reserved provisional-code sentinel; a user-supplied Outlet ID using it
-  // would be stored as a real code yet read back as "unassigned" (adversarial audit F2).
-  @Matches(/^(?!MAN-)/, { message: 'Outlet ID cannot start with the reserved prefix "MAN-".' })
+  // would be stored as a real code yet read back as "unassigned" (adversarial audit F2). Case- and
+  // leading-space-insensitive (`man-x`, ` Man-x `), matching the Outlet-ID rule; the service
+  // re-checks via isReservedOutletCode.
+  @Matches(/^(?!\s*man-)/i, { message: 'Outlet ID cannot start with the reserved prefix "MAN-".' })
   outletId?: string;
 
   @IsString()

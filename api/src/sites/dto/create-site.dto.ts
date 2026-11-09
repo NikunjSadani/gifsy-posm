@@ -9,8 +9,9 @@ export enum SiteStatusInput {
 }
 
 /**
- * Create-site payload. `code` is unique per tenant (enforced by the DB composite
- * unique `@@unique([clientId, code])`; a collision surfaces as a 400). lat/lng are
+ * Create-site payload. `code` (Outlet ID) is stored trimmed and is unique per tenant
+ * CASE-INSENSITIVELY (pre-checked in the service + the DB functional unique on
+ * (clientId, lower(code)); a collision surfaces as a 409). lat/lng are
  * range-checked to valid Earth coordinates — they are the authoritative geo-fence
  * reference, so a bad value must never persist.
  */

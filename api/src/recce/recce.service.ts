@@ -6,7 +6,12 @@ import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { tenantScope, vendorScope } from '../common/tenant-scope';
-import { PROVISIONAL_CODE_PREFIX } from '../common/provisional-code';
+import {
+  PROVISIONAL_CODE_PREFIX, RESERVED_PREFIX_MESSAGE, isReservedOutletCode,
+} from '../common/provisional-code';
+import {
+  findSitesByOutletCodes, isUniqueViolation, normalizeOutletCode,
+} from '../common/outlet-code';
 import { PosmMediaService } from '../capture/posm-media.service';
 import { readMediaValue } from '../capture/visibility-types';
 import { CaptureIntegrityService } from '../capture-integrity/capture-integrity.service';
@@ -196,7 +201,8 @@ export class RecceService {
    * status=SUBMITTED, hoReviewStatus=PENDING` so it lands directly in the HO queue (no ASM stage).
    *
    * Outlet resolution (D6 / D8):
-   *   - `outletId` matches an existing Site the caller's vendor services → ATTACH (reuse it).
+   *   - `outletId` matches (case-insensitively, trimmed) an existing Site the caller's vendor
+   *     services → ATTACH (reuse it).
    *   - `outletId` new → create a Site with `code = outletId`.
    *   - `outletId` blank → create a Site with a provisional `MAN-<uuid>` code (HO finalises it).
    * An `outletId` that collides with an outlet NOT serviced by this vendor surfaces a clean 409
@@ -219,15 +225,21 @@ export class RecceService {
     if (!outletName) throw new BadRequestException('Outlet Name is required.');
     this.assertMaxTwo(dto.posms);
 
-    const outletId = (dto.outletId ?? '').trim();
+    const outletId = normalizeOutletCode(dto.outletId);
+    // Reserved provisional prefix (any case / padding) — the DTO guards it too; defence in depth.
+    if (outletId && isReservedOutletCode(outletId)) throw new BadRequestException(RESERVED_PREFIX_MESSAGE);
 
     // Resolve an existing outlet to ATTACH to — scoped to the caller's vendor so a foreign /
     // other-vendor outlet is never attached (it is invisible here). A collision with such an outlet
     // falls through to the create branch and surfaces as a P2002 → 409 below (no existence leak).
+    // Outlet IDs match CASE-INSENSITIVELY + trimmed (`k1` attaches to `K1`; the DB's
+    // (clientId, lower(code)) unique backs it) — see common/outlet-code.
     let existingSite: { id: string; lat: Prisma.Decimal | null; lng: Prisma.Decimal | null; status: string; gsbAllowed: boolean } | null = null;
     if (outletId) {
-      existingSite = await this.prisma.site.findFirst({
-        where: { clientId, code: outletId, ...(v ? { vendorId: v } : {}) },
+      // Exact functional match on lower("code") (index-backed), then the SAME vendor-scoped read.
+      const ids = (await findSitesByOutletCodes(this.prisma, [outletId], clientId)).map((r) => r.id);
+      existingSite = ids.length === 0 ? null : await this.prisma.site.findFirst({
+        where: { clientId, id: { in: ids }, ...(v ? { vendorId: v } : {}) },
         select: { id: true, lat: true, lng: true, status: true, gsbAllowed: true },
       });
       if (existingSite && existingSite.status !== 'ACTIVE') {
@@ -309,7 +321,8 @@ export class RecceService {
       // NOT service — or a concurrent create racing the same code — surfaces a 409. The message is
       // intentionally generic: confirming the id belongs to a sibling vendor's outlet would leak its
       // existence across the vendor boundary that `/sites/lookup` enforces (adversarial audit F3).
-      if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {
+      // (Includes the case-insensitive (clientId, lower(code)) unique: `k1` vs a sibling's `K1`.)
+      if (isUniqueViolation(e)) {
         throw new ConflictException(
           outletId
             ? "This Outlet ID can't be used. Enter a different Outlet ID, or leave it blank for Head-Office to assign."

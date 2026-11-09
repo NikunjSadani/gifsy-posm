@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const { post, get } = vi.hoisted(() => ({
-  post: vi.fn((_path: string, _body?: unknown) => Promise.resolve({ success: true, data: {} })),
-  get: vi.fn((_url: string): Promise<unknown> => Promise.resolve({ success: true, data: {} })),
+  post: vi.fn<(path: string, body?: unknown) => Promise<unknown>>(() =>
+    Promise.resolve({ success: true, data: {} }),
+  ),
+  get: vi.fn<(url: string) => Promise<unknown>>(() => Promise.resolve({ success: true, data: {} })),
 }));
 vi.mock('@/lib/api-client', () => ({ api: { post, get } }));
 

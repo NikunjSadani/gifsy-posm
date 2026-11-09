@@ -1,0 +1,76 @@
+import { ConflictException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+
+/**
+ * Outlet ID (`Site.code`) matching rules — ONE place every code→Site resolution goes through.
+ *
+ * Outlet IDs are unique per tenant CASE-INSENSITIVELY and are compared TRIMMED: `k1`, `K1` and
+ * ` K1 ` are the same outlet. The database guarantees it with the hand-written functional unique
+ * index `sites_clientId_code_ci_key ON sites ("clientId", lower("code"))` (migration
+ * `20261109120000_site_code_ci_unique`; Prisma cannot model it). The STORED code keeps the casing it
+ * was entered with — only the comparison is folded.
+ *
+ * Resolution is an EXACT functional match `lower("code") = lower($n)` via a parameterised
+ * `$queryRaw` ({@link findSitesByOutletCodes}) — NOT Prisma's `mode: 'insensitive'`, which renders as
+ * `ILIKE`: there `_`/`%` are wildcards, `\` is an escape (a trailing `\` is a Postgres error → 500),
+ * and ILIKE cannot use the `lower("code")` index (full fleet scan). The raw lookup returns only
+ * `{id, code}`; callers then AND `id IN (...)` onto their EXISTING Prisma where (tenant / vendor /
+ * status / scope / exclude-id), so every caller's scoping is unchanged.
+ */
+
+/** The user-facing 409 for an Outlet ID already taken in the tenant (any casing). */
+export const OUTLET_CODE_TAKEN_MESSAGE = 'An outlet with this Outlet ID already exists.';
+
+/** Trim a raw Outlet ID (null/undefined → ''). The stored form of a NEW code. */
+export function normalizeOutletCode(raw: string | null | undefined): string {
+  return (raw ?? '').trim();
+}
+
+/** The in-memory comparison key: trimmed + lower-cased (mirrors `lower("code")`). */
+export function outletCodeKey(raw: string | null | undefined): string {
+  return normalizeOutletCode(raw).toLowerCase();
+}
+
+/** Do two Outlet IDs denote the same outlet? */
+export function sameOutletCode(a: string | null | undefined, b: string | null | undefined): boolean {
+  return outletCodeKey(a) === outletCodeKey(b);
+}
+
+/** A Site row resolved by Outlet ID: its id + STORED code. */
+export interface OutletCodeRow {
+  id: string;
+  code: string;
+}
+
+/** Anything that can run a raw query — the PrismaService or an interactive-transaction client. */
+export type RawQueryable = { $queryRaw: Prisma.TransactionClient['$queryRaw'] };
+
+/**
+ * Sites whose code equals any of `codes` case-insensitively (trimmed), as `{id, code}`. Pinned to
+ * `clientId` when given (uses the (clientId, lower(code)) unique index); `undefined` = platform-wide
+ * (an un-assumed GIFSY read). Every value is a bound parameter — never string-concatenated.
+ * Callers apply their own scope by AND-ing `id: { in: ids }` onto their existing Prisma where.
+ */
+export async function findSitesByOutletCodes(
+  db: RawQueryable,
+  codes: string[],
+  clientId: string | undefined,
+): Promise<OutletCodeRow[]> {
+  const keys = [...new Set(codes.map(normalizeOutletCode).filter(Boolean))];
+  if (keys.length === 0) return [];
+  const tenant = clientId !== undefined ? Prisma.sql`"clientId" = ${clientId} AND ` : Prisma.empty;
+  const inList = Prisma.join(keys.map((c) => Prisma.sql`lower(${c})`));
+  return db.$queryRaw<OutletCodeRow[]>(
+    Prisma.sql`SELECT "id", "code" FROM "sites" WHERE ${tenant}lower("code") IN (${inList})`,
+  );
+}
+
+/** Is this a Prisma unique-constraint violation (P2002)? */
+export function isUniqueViolation(e: unknown): boolean {
+  return e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002';
+}
+
+/** Map a P2002 on a Site write to the clean 409; any other error passes through unchanged. */
+export function mapOutletCodeUniqueError(e: unknown): unknown {
+  return isUniqueViolation(e) ? new ConflictException(OUTLET_CODE_TAKEN_MESSAGE) : e;
+}

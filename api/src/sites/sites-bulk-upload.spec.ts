@@ -1,4 +1,6 @@
 import * as XLSX from 'xlsx';
+import { ConflictException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { SitesService } from './sites.service';
 import { SITE_UPLOAD_HEADERS } from './sites.constants';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
@@ -50,10 +52,15 @@ function makePrisma(opts: { existingCodes?: string[] | 'all' } = {}) {
   const auditCreate = jest.fn().mockResolvedValue({});
   const $transaction = jest.fn().mockResolvedValue([]);
   // Reflects which of the queried codes already exist in the tenant (the create-vs-update probe).
-  const siteFindMany = jest.fn().mockImplementation(({ where }) => {
-    const queried: string[] = where?.code?.in ?? [];
+  // The exact lower("code") raw lookup (common/outlet-code): bound values = [clientId, ...codes];
+  // answers with the STORED code, which may differ in case from the queried one.
+  const siteRaw = jest.fn().mockImplementation((q: Prisma.Sql) => {
+    const queried = (q.values as string[]).slice(1);
     const exist = existingCodes === 'all' ? queried : existingCodes;
-    return Promise.resolve(queried.filter((c) => exist.includes(c)).map((code) => ({ code })));
+    const qKeys = queried.map((c) => c.toLowerCase());
+    return Promise.resolve(
+      exist.filter((c) => qKeys.includes(c.toLowerCase())).map((code) => ({ id: `id-${code}`, code })),
+    );
   });
   const vendorFindUnique = jest.fn().mockImplementation(({ where }) =>
     where.clientId_code.code === 'VC1' ? Promise.resolve({ id: 'v1' }) : Promise.resolve(null),
@@ -67,13 +74,14 @@ function makePrisma(opts: { existingCodes?: string[] | 'all' } = {}) {
     return Promise.resolve(null);
   });
   const prisma = {
-    site: { upsert, findMany: siteFindMany },
+    $queryRaw: siteRaw,
+    site: { upsert },
     vendor: { findUnique: vendorFindUnique },
     user: { findUnique: userFindUnique },
     auditLog: { create: auditCreate },
     $transaction,
   } as unknown as PrismaService;
-  return { prisma, upsert, auditCreate, $transaction, siteFindMany, userFindUnique };
+  return { prisma, upsert, auditCreate, $transaction, siteRaw, userFindUnique };
 }
 
 describe('SitesService.bulkUpload', () => {
@@ -190,6 +198,87 @@ describe('SitesService.bulkUpload', () => {
     expect(res.errorCount).toBe(1);
     const remarks = readErrorFile(res.errorFileBase64 as string).slice(1).map((r) => r[r.length - 1]);
     expect(remarks[0]).toMatch(/duplicate code/i);
+  });
+
+  // ── Outlet IDs are case-insensitive + trimmed ────────────────────────────────────
+  it('a case-variant of an EXISTING code ("upd1" vs stored "UPD1") is an UPDATE of that outlet, never a 2nd outlet', async () => {
+    const { prisma, upsert, siteRaw } = makePrisma({ existingCodes: ['UPD1'] });
+    const svc = new SitesService(prisma);
+    // No rs_code/beat_name: allowed only because it resolves to an existing outlet (UPDATE).
+    const buffer = buildXlsxBuffer([{ code: ' upd1 ', name: 'Renamed' }]);
+    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
+    // ONE tenant-pinned exact lower() lookup for the whole sheet, values bound (trimmed).
+    expect(siteRaw).toHaveBeenCalledTimes(1);
+    expect((siteRaw.mock.calls[0][0] as Prisma.Sql).values).toEqual(['c1', 'upd1']);
+    expect(res.successCount).toBe(1);
+    expect(res.errorCount).toBe(0);
+    // Upserts against the STORED code → hits the existing row; the stored code is not rewritten.
+    expect(upsert.mock.calls[0][0].where).toEqual({ clientId_code: { clientId: 'c1', code: 'UPD1' } });
+    expect(upsert.mock.calls[0][0].update).toEqual({ name: 'Renamed' });
+    const rows = readErrorFile(res.successFileBase64 as string);
+    expect(rows[1][2]).toBe('Updated');
+  });
+
+  it('a P2002 from the case-insensitive unique (concurrent create) → clean 409, not a 500', async () => {
+    const { prisma, $transaction } = makePrisma({ existingCodes: [] });
+    $transaction.mockRejectedValueOnce(
+      new Prisma.PrismaClientKnownRequestError('unique', { code: 'P2002', clientVersion: 'x' }),
+    );
+    const svc = new SitesService(prisma);
+    const buffer = buildXlsxBuffer([{ code: 'K1', name: 'N', rs_code: 'RS1', beat_name: 'B1' }]);
+    await expect(
+      svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File),
+    ).rejects.toThrow(new ConflictException('An outlet with this Outlet ID already exists.'));
+  });
+
+  it('a NEW row whose code uses the reserved "MAN-" prefix (any case / padding) is a per-row error', async () => {
+    const { prisma, upsert } = makePrisma({ existingCodes: [] });
+    const svc = new SitesService(prisma);
+    const buffer = buildXlsxBuffer([
+      { code: 'MAN-1', name: 'A', rs_code: 'RS1', beat_name: 'B1' },
+      { code: 'man-2', name: 'B', rs_code: 'RS1', beat_name: 'B1' },
+      { code: ' Man-3 ', name: 'C', rs_code: 'RS1', beat_name: 'B1' },
+    ]);
+    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
+    expect(res.successCount).toBe(0);
+    expect(res.errorCount).toBe(3);
+    expect(upsert).not.toHaveBeenCalled();
+    const remarks = readErrorFile(res.errorFileBase64 as string).slice(1).map((r) => r[r.length - 1]);
+    for (const r of remarks) expect(r).toMatch(/reserved prefix "MAN-"/);
+  });
+
+  it('a row matching an EXISTING provisional "MAN-…" outlet is an UPDATE (not refused, code not rewritten)', async () => {
+    const { prisma, upsert } = makePrisma({ existingCodes: ['MAN-abc'] });
+    const svc = new SitesService(prisma);
+    const buffer = buildXlsxBuffer([{ code: 'man-abc', name: 'Fixed name' }]);
+    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
+    expect(res.successCount).toBe(1);
+    expect(upsert.mock.calls[0][0].where).toEqual({ clientId_code: { clientId: 'c1', code: 'MAN-abc' } });
+  });
+
+  it('codes with \\ % _ and a trailing \\ resolve exactly (bound verbatim, no wildcard): only real matches UPDATE', async () => {
+    const { prisma, upsert, siteRaw } = makePrisma({ existingCodes: ['A\\1', 'B%'] });
+    const svc = new SitesService(prisma);
+    const buffer = buildXlsxBuffer([
+      { code: 'a\\1', name: 'x' },                                     // existing (case-variant) → UPDATE
+      { code: 'b%', name: 'y' },                                       // existing → UPDATE
+      { code: 'C_1', name: 'z', rs_code: 'RS1', beat_name: 'B1' },     // new
+      { code: 'D1\\', name: 'w', rs_code: 'RS1', beat_name: 'B1' },    // new, trailing backslash
+    ]);
+    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
+    expect(res.successCount).toBe(4);
+    expect((siteRaw.mock.calls[0][0] as Prisma.Sql).values).toEqual(['c1', 'a\\1', 'b%', 'C_1', 'D1\\']);
+    expect(upsert.mock.calls.map((c) => c[0].where.clientId_code.code)).toEqual(['A\\1', 'B%', 'C_1', 'D1\\']);
+  });
+
+  it('a case-variant of a NEW code is still a NEW outlet only when no case-insensitive match exists', async () => {
+    const { prisma, upsert } = makePrisma({ existingCodes: [] });
+    const svc = new SitesService(prisma);
+    const buffer = buildXlsxBuffer([{ code: 'new9', name: 'N', rs_code: 'RS1', beat_name: 'B1' }]);
+    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
+    expect(res.successCount).toBe(1);
+    expect(upsert.mock.calls[0][0].where).toEqual({ clientId_code: { clientId: 'c1', code: 'new9' } });
+    expect(upsert.mock.calls[0][0].create).toMatchObject({ code: 'new9' });
   });
 
   it('throws when a required column is missing', async () => {

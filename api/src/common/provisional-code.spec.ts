@@ -1,0 +1,36 @@
+import 'reflect-metadata'; // class-transformer's @Type needs it when the DTO is loaded standalone
+import { validate } from 'class-validator';
+import { plainToInstance } from 'class-transformer';
+import { isProvisionalCode, isReservedOutletCode, RESERVED_PREFIX_MESSAGE } from './provisional-code';
+import { CreateManualRecceDto } from '../recce/dto/create-manual-recce.dto';
+
+describe('reserved provisional prefix — case- and space-insensitive for USER input', () => {
+  it.each(['MAN-x', 'man-x', ' Man-x ', '\tmAn-123'])('"%s" is reserved', (c) => {
+    expect(isReservedOutletCode(c)).toBe(true);
+  });
+
+  it.each(['K1', 'MANX', 'MA N-1', 'X-MAN-1', '', undefined])('"%s" is not reserved', (c) => {
+    expect(isReservedOutletCode(c as string)).toBe(false);
+  });
+
+  it('isProvisionalCode (classifies SYSTEM-minted stored codes) is unchanged: exact "MAN-" only', () => {
+    expect(isProvisionalCode('MAN-abc')).toBe(true);
+    expect(isProvisionalCode('man-abc')).toBe(false);
+  });
+
+  it('message names the prefix', () => {
+    expect(RESERVED_PREFIX_MESSAGE).toBe('Outlet ID cannot start with the reserved prefix "MAN-".');
+  });
+});
+
+describe('CreateManualRecceDto.outletId — reserved prefix refused in any case / padding', () => {
+  const base = { outletName: 'Shop', posms: [] };
+  it.each(['MAN-x', 'man-x', ' Man-x '])('refuses "%s"', async (outletId) => {
+    const errs = await validate(plainToInstance(CreateManualRecceDto, { ...base, outletId }));
+    expect(errs.map((e) => e.property)).toContain('outletId');
+  });
+  it('accepts a normal Outlet ID', async () => {
+    const errs = await validate(plainToInstance(CreateManualRecceDto, { ...base, outletId: 'K1' }));
+    expect(errs.map((e) => e.property)).not.toContain('outletId');
+  });
+});

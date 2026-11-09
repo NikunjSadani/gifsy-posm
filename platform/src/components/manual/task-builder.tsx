@@ -57,7 +57,6 @@ export interface BuilderPayload {
 const TYPE_OPTIONS = FORM_FIELD_TYPES.map((t) => ({ value: t, label: FIELD_TYPE_LABELS[t] }));
 
 export function TaskBuilder({
-  mode,
   initial,
   vendors,
   vendorsLoading = false,
@@ -69,7 +68,6 @@ export function TaskBuilder({
   onSubmit,
   onCancel,
 }: {
-  mode: 'create' | 'edit';
   initial: BuilderInitial;
   vendors: VendorLite[];
   vendorsLoading?: boolean;

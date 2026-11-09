@@ -26,6 +26,21 @@ describe('SearchableSelect — string[] callers (unchanged behaviour)', () => {
     expect(onChange).toHaveBeenCalledWith('Beat B');
   });
 
+  it('combobox aria-expanded / aria-controls track the popup listbox', () => {
+    render(<SearchableSelect value="" onChange={() => {}} options={['A', 'B']} testIdPrefix="t" />);
+    const input = screen.getByTestId('t-input');
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+    expect(input.hasAttribute('aria-controls')).toBe(false);
+    fireEvent.focus(input);
+    expect(input.getAttribute('aria-expanded')).toBe('true');
+    const list = screen.getByTestId('t-list');
+    expect(list.id).not.toBe('');
+    expect(input.getAttribute('aria-controls')).toBe(list.id);
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+    expect(input.hasAttribute('aria-controls')).toBe(false);
+  });
+
   it('filters options by substring (case-insensitive)', () => {
     render(
       <SearchableSelect value="" onChange={() => {}} options={['Apple', 'Banana', 'Avocado']} testIdPrefix="t" />,

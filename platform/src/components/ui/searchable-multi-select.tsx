@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { ChevronDown, Check, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -48,6 +48,7 @@ export function SearchableMultiSelect({
   const [highlight, setHighlight] = useState(0);
   const rootRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const listboxId = useId();
 
   const selectedSet = new Set(values);
 
@@ -124,6 +125,7 @@ export function SearchableMultiSelect({
           type="text"
           role="combobox"
           aria-expanded={open}
+          aria-controls={open ? listboxId : undefined}
           aria-autocomplete="list"
           aria-label={ariaLabel}
           data-testid={`${testIdPrefix}-input`}
@@ -185,6 +187,7 @@ export function SearchableMultiSelect({
       {open && (
         <div className="absolute z-50 mt-1 w-full rounded-xl border border-gray-200 bg-white shadow-lg">
           <ul
+            id={listboxId}
             role="listbox"
             aria-multiselectable="true"
             data-testid={`${testIdPrefix}-list`}

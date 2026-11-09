@@ -5,7 +5,7 @@ import { SiteStatusInput } from './create-site.dto';
 
 /**
  * Partial site update. Every field is optional; `code` may be re-assigned but stays
- * unique per tenant (a collision surfaces as a 400). Written manually rather than via
+ * unique per tenant case-insensitively (trimmed; a collision surfaces as a 409). Written manually rather than via
  * PartialType so the module has no @nestjs/mapped-types dependency.
  */
 export class UpdateSiteDto {

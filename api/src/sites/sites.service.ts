@@ -1,5 +1,5 @@
 import {
-  BadRequestException, Injectable, NotFoundException,
+  BadRequestException, ConflictException, Injectable, NotFoundException,
 } from '@nestjs/common';
 import { Prisma, Site, SiteStatus } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
@@ -14,6 +14,11 @@ import { CreateSiteDto } from './dto/create-site.dto';
 import { UpdateSiteDto } from './dto/update-site.dto';
 import { ListSitesDto } from './dto/list-sites.dto';
 import { ASM_REJECTED_WHERE, closedSiteIds, isSiteClosedByAsm } from '../common/asm-rejected';
+import {
+  OUTLET_CODE_TAKEN_MESSAGE, findSitesByOutletCodes, mapOutletCodeUniqueError, normalizeOutletCode,
+  outletCodeKey,
+} from '../common/outlet-code';
+import { isReservedOutletCode, RESERVED_PREFIX_MESSAGE } from '../common/provisional-code';
 import {
   SITE_UPLOAD_HEADERS,
   SITE_UPLOAD_REQUIRED_HEADERS,
@@ -75,6 +80,11 @@ interface SiteErrorRow {
  */
 interface SiteSuccessRow {
   code: string;
+  /**
+   * The STORED code of the existing outlet this row resolved to (case-insensitive Outlet-ID match),
+   * or null when the row CREATES a new outlet. The upsert keys on it so `k1` updates `K1`.
+   */
+  existingCode: string | null;
   name: string;
   lat: number | null;
   lng: number | null;
@@ -366,8 +376,9 @@ export class SitesService {
    * warn-and-prefill UX (D6). A VENDOR_FIELD is vendor-pinned (only their own fleet's outlets —
    * never leaking a sibling vendor's outlet name/address/phone); an admin (CLIENT_ADMIN /
    * GIFSY_ADMIN) sees the whole tenant master. Fails closed (`exists:false`) for a vendor with no
-   * scope. Exact (case-sensitive) match, mirroring the (clientId, code) unique the attach/create
-   * paths key on — so a lookup "exists" iff a submit would attach to that same outlet.
+   * scope. CASE-INSENSITIVE, trimmed match (common/outlet-code), mirroring the (clientId,
+   * lower(code)) unique the attach/create paths key on — so a lookup "exists" iff a submit would
+   * attach to that same outlet.
    */
   async lookup(user: JwtPayload, outletId?: string): Promise<{
     exists: boolean;
@@ -378,12 +389,17 @@ export class SitesService {
       asmRejectedFinal: boolean;
     };
   }> {
-    const code = (outletId ?? '').trim();
+    const code = normalizeOutletCode(outletId);
     if (!code) throw new BadRequestException('outletId query parameter is required.');
     const scope = this.scopedWhere(user);
     if (scope === null) return { exists: false }; // fail-closed: a vendor with no scope sees nothing
+    // Exact functional match on lower("code") (index-backed, tenant-pinned when the scope is), then
+    // the caller's UNCHANGED scope (tenant / vendor / ASM / ACTIVE) AND-ed on by id.
+    const ids = (await findSitesByOutletCodes(this.prisma, [code], tenantScope(user)))
+      .map((r) => r.id);
+    if (ids.length === 0) return { exists: false };
     const site = await this.prisma.site.findFirst({
-      where: { ...scope, code },
+      where: { ...scope, id: { in: ids } },
       select: {
         id: true, clientId: true, code: true, name: true, address: true, phone: true,
         pincode: true, rsName: true, gsbAllowed: true,
@@ -404,14 +420,20 @@ export class SitesService {
       throw new BadRequestException('Assume a tenant before creating tenant data.');
     }
     const clientId = user.clientId;
+    // Outlet ID: stored trimmed (casing kept as entered); unique per tenant case-insensitively.
+    const code = normalizeOutletCode(dto.code);
+    if (!code) throw new BadRequestException('Outlet ID (code) is required.');
+    // The provisional `MAN-` prefix is system-reserved (any case / padding).
+    if (isReservedOutletCode(code)) throw new BadRequestException(RESERVED_PREFIX_MESSAGE);
     await this.assertRefsInTenant(clientId, dto.vendorId, dto.asmUserId);
+    await this.assertOutletCodeFree(clientId, code);
 
     let site;
     try {
       site = await this.prisma.site.create({
         data: {
           clientId,
-          code: dto.code,
+          code,
           name: dto.name,
           phone: dto.phone ?? null,
           lat: dto.lat ?? null,
@@ -434,7 +456,7 @@ export class SitesService {
         },
       });
     } catch (e) {
-      throw this.mapUniqueError(e, dto.code);
+      throw mapOutletCodeUniqueError(e);
     }
 
     await this.writeAudit(user, 'CREATE', site.id, null, this.snapshot(site));
@@ -447,7 +469,20 @@ export class SitesService {
     await this.assertRefsInTenant(existing.clientId, dto.vendorId, dto.asmUserId);
 
     const data: Prisma.SiteUpdateInput = {};
-    if (dto.code !== undefined) data.code = dto.code;
+    if (dto.code !== undefined) {
+      // Re-assigned Outlet ID: trimmed, and must not case-insensitively equal ANOTHER outlet's code
+      // in the tenant (a case-only change of the outlet's OWN code is fine — self excluded).
+      const code = normalizeOutletCode(dto.code);
+      if (!code) throw new BadRequestException('Outlet ID (code) cannot be blank.');
+      // Reserved `MAN-` prefix (any case / padding) — except re-sending a provisional outlet's OWN
+      // code BYTE-IDENTICAL (an edit-form round-trip), which assigns nothing new. A case-variant
+      // (`MAN-x` → `man-x`) is refused: it would silently stop being provisional.
+      if (isReservedOutletCode(code) && code !== existing.code) {
+        throw new BadRequestException(RESERVED_PREFIX_MESSAGE);
+      }
+      await this.assertOutletCodeFree(existing.clientId, code, existing.id);
+      data.code = code;
+    }
     if (dto.name !== undefined) data.name = dto.name;
     if (dto.phone !== undefined) data.phone = dto.phone;
     if (dto.lat !== undefined) data.lat = dto.lat;
@@ -476,7 +511,7 @@ export class SitesService {
     try {
       updated = await this.prisma.site.update({ where: { id }, data });
     } catch (e) {
-      throw this.mapUniqueError(e, dto.code ?? existing.code);
+      throw mapOutletCodeUniqueError(e);
     }
 
     await this.writeAudit(user, 'UPDATE', id, this.snapshot(existing), this.snapshot(updated));
@@ -565,8 +600,10 @@ export class SitesService {
 
     // Which codes already exist in this tenant? A row whose code is NOT present would CREATE a
     // new outlet, and a new outlet MUST carry RS code + Beat (mandatory, mirroring CreateSiteDto).
-    // An existing code is an UPDATE and keeps the blank-preserve behaviour. Matched EXACTLY — the
-    // same equality the upsert `where` uses — and bounded by the sheet's own codes (≤ MAX rows).
+    // An existing code is an UPDATE and keeps the blank-preserve behaviour. Matched CASE-
+    // INSENSITIVELY + trimmed (Outlet-ID rule, common/outlet-code): a sheet `k1` updates the stored
+    // `K1` (upserting on the STORED code, never rewriting it) instead of creating a second outlet.
+    // Bounded by the sheet's own codes (≤ MAX rows). Key = lower-cased code → stored code.
     const fileCodes = new Set<string>();
     for (const row of rows) {
       const lower: Record<string, unknown> = {};
@@ -574,16 +611,11 @@ export class SitesService {
       const code = String(lower['code'] ?? '').trim();
       if (code) fileCodes.add(code);
     }
-    const existingCodes = new Set<string>(
-      fileCodes.size > 0
-        ? (
-            await this.prisma.site.findMany({
-              where: { clientId, code: { in: [...fileCodes] } },
-              select: { code: true },
-            })
-          ).map((s) => s.code)
-        : [],
-    );
+    // Exact functional match on lower("code") within the tenant (index-backed, one query).
+    const existingByKey = new Map<string, string>();
+    for (const s of await findSitesByOutletCodes(this.prisma, [...fileCodes], clientId)) {
+      existingByKey.set(outletCodeKey(s.code), s.code);
+    }
 
     const successRows: SiteSuccessRow[] = [];
     const errorRows: SiteErrorRow[] = [];
@@ -629,16 +661,21 @@ export class SitesService {
         });
 
       if (!code) { addError('code is required'); continue; }
-      const codeKey = code.toLowerCase();
+      const codeKey = outletCodeKey(code);
       if (seenCodes.has(codeKey)) {
         addError(`Duplicate code "${code}" appears more than once in this file`);
         continue;
       }
       if (!name) { addError('name is required'); continue; }
+      // The STORED code of the existing outlet this row resolves to (case-insensitively), if any.
+      const existingCode = existingByKey.get(codeKey);
 
       // A NEW outlet (code not already in the tenant) MUST carry RS code + Beat — both are
       // mandatory. An existing code is an UPDATE and keeps the blank-preserve behaviour below.
-      if (!existingCodes.has(code)) {
+      if (existingCode === undefined) {
+        // A NEW outlet may not take the system-reserved provisional prefix (any case / padding).
+        // A row resolving to an EXISTING provisional outlet is an update and assigns nothing new.
+        if (isReservedOutletCode(code)) { addError(RESERVED_PREFIX_MESSAGE); continue; }
         if (!rsCode) { addError('RS code is required for a new outlet'); continue; }
         if (!beatName) { addError('Beat name is required for a new outlet'); continue; }
       }
@@ -718,6 +755,7 @@ export class SitesService {
       seenCodes.add(codeKey);
       successRows.push({
         code, name,
+        existingCode: existingCode ?? null,
         lat, lng,
         region: region || null,
         state: state || null,
@@ -761,7 +799,9 @@ export class SitesService {
     if (successRows.length > 0) {
       const ops: Prisma.PrismaPromise<unknown>[] = successRows.map((r) =>
         this.prisma.site.upsert({
-          where: { clientId_code: { clientId, code: r.code } },
+          // Upsert on the STORED code when the row resolved to an existing outlet (case-insensitive
+          // match) — so `k1` updates `K1` and the stored code is never rewritten.
+          where: { clientId_code: { clientId, code: r.existingCode ?? r.code } },
           create: {
             clientId, code: r.code, name: r.name,
             lat: r.lat, lng: r.lng,
@@ -812,7 +852,12 @@ export class SitesService {
           },
         }),
       );
-      await this.prisma.$transaction(ops);
+      try {
+        await this.prisma.$transaction(ops);
+      } catch (e) {
+        // A concurrent create of a case-variant Outlet ID (the (clientId, lower(code)) unique) → 409.
+        throw mapOutletCodeUniqueError(e);
+      }
     } else {
       // Nothing to upsert, but still record the (all-rejected) ingestion attempt.
       await this.prisma.auditLog.create({
@@ -839,10 +884,10 @@ export class SitesService {
       successCount: successRows.length,
       errorCount: errorRows.length,
       errorFileBase64: errorRows.length > 0 ? this.buildErrorFile(errorRows) : null,
-      // The imported rows + Created/Updated label. A row's code present in `existingCodes` (the
+      // The imported rows + Created/Updated label. A row that resolved to an existing outlet (the
       // pre-batch snapshot taken above) was an UPDATE; otherwise the upsert CREATED a new outlet.
       successFileBase64:
-        successRows.length > 0 ? this.buildSuccessFile(successRows, existingCodes) : null,
+        successRows.length > 0 ? this.buildSuccessFile(successRows) : null,
     };
   }
 
@@ -908,7 +953,8 @@ export class SitesService {
     }
 
     // Preload the matching sites ONCE (by the sheet's own codes, tenant-scoped) so resolution is
-    // in-memory, not N queries. Matched EXACTLY, the same equality the single path keys on.
+    // in-memory, not N queries. Matched CASE-INSENSITIVELY + trimmed (Outlet-ID rule,
+    // common/outlet-code; the (clientId, lower(code)) unique makes the folded key one outlet).
     const fileCodes = new Set<string>();
     for (const row of rows) {
       const lower: Record<string, unknown> = {};
@@ -916,13 +962,14 @@ export class SitesService {
       const code = String(lower['code'] ?? '').trim();
       if (code) fileCodes.add(code);
     }
+    // Exact functional match on lower("code") (index-backed) → ids, then the full tenant-pinned rows.
+    const ids = (await findSitesByOutletCodes(this.prisma, [...fileCodes], clientId)).map((r) => r.id);
     const sites =
-      fileCodes.size > 0
-        ? await this.prisma.site.findMany({
-            where: { clientId, code: { in: [...fileCodes] } },
-          })
+      ids.length > 0
+        ? await this.prisma.site.findMany({ where: { clientId, id: { in: ids } } })
         : [];
-    const siteByCode = new Map(sites.map((s) => [s.code, s]));
+    // Keyed by the folded code (one outlet per key, guaranteed by the (clientId, lower(code)) unique).
+    const siteByCode = new Map(sites.map((s) => [outletCodeKey(s.code), s]));
 
     const successRows: SiteDeactivateSuccessRow[] = [];
     const errorRows: SiteDeactivateErrorRow[] = [];
@@ -939,15 +986,16 @@ export class SitesService {
       const addError = (reason: string) => errorRows.push({ rowNumber, code, reason });
 
       if (!code) { addError('code is required'); continue; }
-      // De-dup on the EXACT code — the same equality `siteByCode`/the unique index key on, so two
-      // genuinely distinct outlets that differ only in case ("shop1" vs "SHOP1") are both processed.
-      if (seenCodes.has(code)) {
+      // De-dup on the FOLDED code — the same key `siteByCode` / the (clientId, lower(code)) unique
+      // use, so "shop1" and "SHOP1" are the SAME outlet and the second row is a duplicate.
+      const codeKey = outletCodeKey(code);
+      if (seenCodes.has(codeKey)) {
         addError(`Duplicate code "${code}" appears more than once in this file`);
         continue;
       }
-      seenCodes.add(code);
+      seenCodes.add(codeKey);
 
-      const site = siteByCode.get(code);
+      const site = siteByCode.get(codeKey);
       if (!site) { addError('outlet code not found'); continue; }
 
       if (site.status === SiteStatus.INACTIVE) {
@@ -1028,12 +1076,12 @@ export class SitesService {
    * A code present in `existingCodes` (the pre-batch snapshot) was an UPDATE; otherwise a CREATE.
    * CSV-injection-safe via aoaToSheetSafe.
    */
-  private buildSuccessFile(successRows: SiteSuccessRow[], existingCodes: Set<string>): string {
+  private buildSuccessFile(successRows: SiteSuccessRow[]): string {
     const headers = [...SITE_SUCCESS_HEADERS];
     const data = successRows.map((r) => [
       r.code,
       r.name,
-      existingCodes.has(r.code) ? 'Updated' : 'Created',
+      r.existingCode !== null ? 'Updated' : 'Created',
     ]);
     return this.buildBase64Sheet(headers, data, 'Imported');
   }
@@ -1093,12 +1141,16 @@ export class SitesService {
     }
   }
 
-  /** Map a Prisma unique-constraint violation on (clientId, code) to a clean 400. */
-  private mapUniqueError(e: unknown, code: string): Error {
-    if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {
-      return new BadRequestException(`An outlet with code "${code}" already exists in this tenant`);
-    }
-    return e as Error;
+  /**
+   * 409 if ANOTHER outlet in the tenant already holds this Outlet ID case-insensitively (`k1` vs
+   * `K1`). The pre-check gives a clean answer; the DB (clientId, lower(code)) unique closes the race
+   * (its P2002 is mapped to the same 409 by {@link mapOutletCodeUniqueError}).
+   */
+  private async assertOutletCodeFree(clientId: string, code: string, excludeId?: string): Promise<void> {
+    // Exact functional match on lower("code") within the tenant (index-backed); self excluded.
+    const clash = (await findSitesByOutletCodes(this.prisma, [code], clientId))
+      .some((r) => r.id !== excludeId);
+    if (clash) throw new ConflictException(OUTLET_CODE_TAKEN_MESSAGE);
   }
 
   /** Plain (Decimal-free) snapshot for the audit trail's old/new Json columns. */

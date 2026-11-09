@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { ChevronDown, Check, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -80,6 +80,7 @@ export function SearchableSelect({
   const [highlight, setHighlight] = useState(0);
   const rootRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const listboxId = useId();
 
   // Normalise every option once so the rest of the component works in a single labeled shape.
   const norm = React.useMemo(() => options.map(normalizeOption), [options]);
@@ -159,6 +160,7 @@ export function SearchableSelect({
           type="text"
           role="combobox"
           aria-expanded={open}
+          aria-controls={open ? listboxId : undefined}
           aria-autocomplete="list"
           aria-label={ariaLabel}
           data-testid={`${testIdPrefix}-input`}
@@ -196,6 +198,7 @@ export function SearchableSelect({
 
       {open && (
         <ul
+          id={listboxId}
           role="listbox"
           data-testid={`${testIdPrefix}-list`}
           className="absolute z-50 mt-1 max-h-60 w-full overflow-auto rounded-xl border border-gray-200 bg-white py-1 shadow-lg"

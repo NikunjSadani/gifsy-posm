@@ -20,6 +20,21 @@ describe('SearchableMultiSelect', () => {
     expect(screen.queryByTestId('b-list')).not.toBeNull();
   });
 
+  it('combobox aria-expanded / aria-controls track the popup listbox', () => {
+    render(<SearchableMultiSelect values={[]} onChange={() => {}} options={options} testIdPrefix="b" />);
+    const input = screen.getByTestId('b-input');
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+    expect(input.hasAttribute('aria-controls')).toBe(false);
+    fireEvent.focus(input);
+    expect(input.getAttribute('aria-expanded')).toBe('true');
+    const list = screen.getByTestId('b-list');
+    expect(list.id).not.toBe('');
+    expect(input.getAttribute('aria-controls')).toBe(list.id);
+    fireEvent.click(screen.getByTestId('b-done'));
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+    expect(input.hasAttribute('aria-controls')).toBe(false);
+  });
+
   it('closes the dropdown when the Done button is clicked', () => {
     render(<SearchableMultiSelect values={['Beat A']} onChange={() => {}} options={options} testIdPrefix="b" />);
     fireEvent.focus(screen.getByTestId('b-input'));

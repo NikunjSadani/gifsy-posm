@@ -50,6 +50,8 @@ function makePrisma() {
     },
   };
   // Interactive-transaction shim: run the callback with the same mock as the tx client.
+  // The exact lower("code") Outlet-ID resolution (common/outlet-code) used by the PPT deck.
+  fns.$queryRaw = jest.fn().mockResolvedValue([]);
   fns.$transaction = jest.fn((arg: unknown) =>
     typeof arg === 'function'
       ? (arg as (tx: unknown) => unknown)(fns)
@@ -881,7 +883,9 @@ describe('ReportsService — VENDOR_HO fleet confinement (isolation)', () => {
     const where = fns.site.findMany.mock.calls[0][0].where;
     expect(where.clientId).toBe('c1');
     expect(where.vendorId).toBe('vend1');
-    expect(where.code).toEqual({ in: ['A8'] });
+    // Codes resolve via the exact tenant-pinned lower() match; the fleet pin is AND-ed on by id.
+    expect(fns.$queryRaw.mock.calls[0][0].values).toEqual(['c1', 'A8']);
+    expect(where.id).toEqual({ in: [] });
   });
 
   it('pptx: a VENDOR_HO with NO vendorId is FAIL-CLOSED (403, no query)', async () => {
@@ -890,6 +894,7 @@ describe('ReportsService — VENDOR_HO fleet confinement (isolation)', () => {
       ForbiddenException,
     );
     expect(fns.site.findMany).not.toHaveBeenCalled();
+    expect(fns.$queryRaw).not.toHaveBeenCalled(); // fail-closed BEFORE any Outlet-ID lookup
   });
 
   // ── Admin unchanged ─────────────────────────────────────────────────────────
@@ -990,13 +995,21 @@ describe('ReportsService.outletExecutionPptx (validation)', () => {
     fns.site.findMany.mockResolvedValue([]);
     // Duplicate collapses to one distinct code → still valid; the Site query is keyed by the de-duped set.
     await expect(service.buildRecceDeck(admin(), 'A8, A8')).resolves.toBeDefined();
-    expect(fns.site.findMany.mock.calls[0][0].where.code).toEqual({ in: ['A8'] });
+    expect(fns.$queryRaw.mock.calls[0][0].values).toEqual(['c1', 'A8']);
     await expect(service.buildRecceDeck(admin(), 'A1,A2,A3')).resolves.toBeDefined();
     // Exactly 20 distinct codes is the inclusive upper bound.
     await expect(service.buildRecceDeck(admin(), codesCsv(20))).resolves.toBeDefined();
-    expect(fns.site.findMany.mock.calls[2][0].where.code.in).toHaveLength(20);
+    expect(fns.$queryRaw.mock.calls[2][0].values).toHaveLength(21); // clientId + 20 codes
     // 21 codes that de-dupe down to 20 distinct are still accepted.
     await expect(service.buildRecceDeck(admin(), `${codesCsv(20)},A1`)).resolves.toBeDefined();
+  });
+
+  it('Outlet IDs are case-insensitive: "a8" / " A8 " resolve the stored "A8" → ONE slide (case-variants de-dupe)', async () => {
+    const { service, fns } = makeService();
+    fns.site.findMany.mockResolvedValue([pptxSite()]);
+    const deck: any = await service.buildRecceDeck(admin(), 'a8, A8 ');
+    expect(fns.$queryRaw.mock.calls[0][0].values).toEqual(['c1', 'a8']);
+    expect(deck.slides).toHaveLength(1);
   });
 });
 
@@ -1066,7 +1079,8 @@ describe('ReportsService.buildRecceDeck (slides)', () => {
     // Tenant-scoped Site query by the requested codes.
     const where = fns.site.findMany.mock.calls[0][0].where;
     expect(where.clientId).toBe('c1');
-    expect(where.code).toEqual({ in: ['A1', 'A2'] });
+    expect(fns.$queryRaw.mock.calls[0][0].values).toEqual(['c1', 'A1', 'A2']);
+    expect(where.id).toEqual({ in: [] });
 
     // Photo bytes were read through the media service (NOT an HTTP call), keyed by the posm photo key.
     expect(viewMedia).toHaveBeenCalled();

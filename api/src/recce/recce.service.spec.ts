@@ -7,7 +7,10 @@ import { Prisma } from '@prisma/client';
 import { RecceService, ASM_REJECTED_FINAL_MESSAGE } from './recce.service';
 
 const mockPrisma = {
+  // findFirst = the app lane's by-id load AND the manual lane's vendor-scoped read of the resolved id.
   site: { findFirst: jest.fn() },
+  // $queryRaw = the manual lane's exact lower("code") Outlet-ID resolution (common/outlet-code).
+  $queryRaw: jest.fn(),
   recce: { findUnique: jest.fn(), findFirst: jest.fn(), create: jest.fn(), count: jest.fn(), findMany: jest.fn() },
   posmType: { findMany: jest.fn() },
   client: { findUnique: jest.fn() },
@@ -16,6 +19,17 @@ const mockPrisma = {
   auditLog: { create: jest.fn() },
   $transaction: jest.fn(),
 };
+/**
+ * Manual-lane Outlet-ID resolution: the raw lower("code") lookup finds `rows` (by id+code) and the
+ * follow-up vendor-scoped site.findFirst returns the first of them (or null).
+ */
+const manualHit = (rows: Array<Record<string, any>>) => {
+  mockPrisma.$queryRaw.mockResolvedValue(rows.map((r) => ({ id: r.id, code: r.code })));
+  mockPrisma.site.findFirst.mockResolvedValue(rows[0] ?? null);
+};
+/** Bound values of the n-th raw Outlet-ID query. */
+const rawValues = (n = 0) => mockPrisma.$queryRaw.mock.calls[n][0].values;
+
 const mockMedia = { recordImageHashes: jest.fn(), computeImageHash: jest.fn() };
 // isLowAccuracy / isClockSkewed use REAL logic so present()'s computed reviewer flags are
 // exercised (B5/B6), not stubbed away.
@@ -619,7 +633,7 @@ describe('RecceService', () => {
 
   it('D6 (manual unaffected) create MANUAL: an outletId resolving to an outlet whose APP flow is closed → SUCCEEDS, no closed check', async () => {
     manualPrepMocksD6();
-    mockPrisma.site.findFirst.mockResolvedValue({ id: 'sX', lat: 19.076, lng: 72.877, status: 'ACTIVE', gsbAllowed: false });
+    manualHit([{ id: 'sX', code: 'OUT-X', lat: 19.076, lng: 72.877, status: 'ACTIVE', gsbAllowed: false }]);
     routeFindFirst(null, true); // the outlet carries an ASM-rejected APP recce
     const tx = {
       site: { create: jest.fn() },
@@ -944,6 +958,14 @@ describe('RecceService', () => {
     expect(mockPrisma.$transaction).not.toHaveBeenCalled();
   });
 
+  it.each(['MAN-x', 'man-x', ' Man-x '])('manual: a typed Outlet ID "%s" (reserved prefix) → 400 at the service too, no lookup/write', async (outletId) => {
+    await expect(
+      service.createManual(vendorField, { outletId, outletName: 'X', posms: [line({ lat: 19.076, lng: 72.877 })] }),
+    ).rejects.toThrow(new BadRequestException('Outlet ID cannot start with the reserved prefix "MAN-".'));
+    expect(mockPrisma.$queryRaw).not.toHaveBeenCalled();
+    expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+  });
+
   it('manual: a vendor with no resolvable vendor is DENIED (404) — fail-closed', async () => {
     const noVendor = { sub: 'u1', role: 'VENDOR_FIELD', clientId: 'kwality', phone: '9', name: 'F' } as any;
     await expect(
@@ -981,7 +1003,7 @@ describe('RecceService', () => {
   it('manual: an EXISTING owned outletId → ATTACHES (no new outlet) — allowed even if it has an app recce', async () => {
     manualPrepMocks();
     // Vendor-scoped attach lookup returns the owned outlet (its app recce is irrelevant to manual).
-    mockPrisma.site.findFirst.mockResolvedValue({ id: 'sExisting', lat: 19.076, lng: 72.877, status: 'ACTIVE' });
+    manualHit([{ id: 'sExisting', code: 'OUT1', lat: 19.076, lng: 72.877, status: 'ACTIVE' }]);
     mockPrisma.recce.findFirst.mockResolvedValue(null); // no ASM-rejected (D6-terminal) app recce here
     const tx = {
       site: { create: jest.fn() },
@@ -998,12 +1020,98 @@ describe('RecceService', () => {
     expect(tx.site.create).not.toHaveBeenCalled(); // reused, not duplicated
     expect(tx.recce.create.mock.calls[0][0].data.siteId).toBe('sExisting');
     // The attach lookup carried the vendor pin — a foreign outlet is invisible here.
-    expect(mockPrisma.site.findFirst.mock.calls[0][0].where).toEqual({ clientId: 'kwality', code: 'OUT1', vendorId: 'vA' });
+    // Exact lower() match pinned to the tenant, then the vendor-scoped read of the resolved id.
+    expect(rawValues()).toEqual(['kwality', 'OUT1']);
+    expect(mockPrisma.site.findFirst.mock.calls[0][0].where).toEqual({
+      clientId: 'kwality', id: { in: ['sExisting'] }, vendorId: 'vA',
+    });
+  });
+
+  // ── Outlet IDs are case-insensitive + trimmed ──────────────────────────────────────
+  const attachTx = () => ({
+    site: { create: jest.fn() },
+    recce: {
+      findFirst: jest.fn().mockResolvedValue(null),
+      create: jest.fn().mockResolvedValue(manualRecceRow({ site: { id: 'sK1', code: 'K1', name: 'Kay', town: null, lat: 19.076, lng: 72.877 } })),
+    },
+    auditLog: { create: jest.fn().mockResolvedValue({}) },
+  });
+
+  it('manual CI: outletId "k1" ATTACHES to the existing "K1" — no second outlet', async () => {
+    manualPrepMocks();
+    manualHit([{ id: 'sK1', code: 'K1', lat: 19.076, lng: 72.877, status: 'ACTIVE', gsbAllowed: false }]);
+    mockPrisma.recce.findFirst.mockResolvedValue(null);
+    const tx = attachTx();
+    mockPrisma.$transaction.mockImplementation(async (cb: any) => cb(tx));
+    await service.createManual(vendorField, { outletId: 'k1', outletName: 'Kay', posms: [line({ lat: 19.0761, lng: 72.8771 })] });
+    expect(rawValues()).toEqual(['kwality', 'k1']);
+    expect(tx.site.create).not.toHaveBeenCalled();
+    expect(tx.recce.create.mock.calls[0][0].data.siteId).toBe('sK1');
+  });
+
+  it('manual CI: outletId " K1 " (surrounding spaces) ATTACHES to "K1" too', async () => {
+    manualPrepMocks();
+    manualHit([{ id: 'sK1', code: 'K1', lat: 19.076, lng: 72.877, status: 'ACTIVE', gsbAllowed: false }]);
+    mockPrisma.recce.findFirst.mockResolvedValue(null);
+    const tx = attachTx();
+    mockPrisma.$transaction.mockImplementation(async (cb: any) => cb(tx));
+    await service.createManual(vendorField, { outletId: '  K1 ', outletName: 'Kay', posms: [line({ lat: 19.0761, lng: 72.8771 })] });
+    expect(rawValues()).toEqual(['kwality', 'K1']);
+    expect(tx.site.create).not.toHaveBeenCalled();
+    expect(tx.recce.create.mock.calls[0][0].data.siteId).toBe('sK1');
+  });
+
+  it.each([['K_1'], ['K%1'], ['K\\1'], ['K1\\']])('manual CI: a new Outlet ID with special chars %s is bound verbatim (no wildcard) → creates it', async (code) => {
+    manualPrepMocks();
+    manualHit([]); // exact lower() match: nothing (a wildcard could never have matched "KX1")
+    const tx = {
+      site: { create: jest.fn().mockResolvedValue({ id: 'sNew' }) },
+      recce: { create: jest.fn().mockResolvedValue(manualRecceRow()) },
+      auditLog: { create: jest.fn().mockResolvedValue({}) },
+    };
+    mockPrisma.$transaction.mockImplementation(async (cb: any) => cb(tx));
+    await service.createManual(vendorField, { outletId: code, outletName: 'New', posms: [line({ lat: 19.0761, lng: 72.8771 })] });
+    expect(rawValues()).toEqual(['kwality', code]);
+    expect(mockPrisma.site.findFirst).not.toHaveBeenCalled(); // no ids → no scoped read
+    expect(tx.site.create.mock.calls[0][0].data.code).toBe(code);
+    expect(tx.recce.create.mock.calls[0][0].data.siteId).toBe('sNew');
+  });
+
+  it('manual CI scoping preserved: a match in a SIBLING vendor\'s fleet is not attached (vendor-scoped read → null)', async () => {
+    manualPrepMocks();
+    mockPrisma.$queryRaw.mockResolvedValue([{ id: 'sOther', code: 'K1' }]); // exists in the tenant…
+    mockPrisma.site.findFirst.mockResolvedValue(null); // …but not in vendor vA's fleet
+    const tx = {
+      site: { create: jest.fn().mockRejectedValue(new Prisma.PrismaClientKnownRequestError('unique', { code: 'P2002', clientVersion: 'x' })) },
+      recce: { create: jest.fn() },
+      auditLog: { create: jest.fn() },
+    };
+    mockPrisma.$transaction.mockImplementation(async (cb: any) => cb(tx));
+    await expect(
+      service.createManual(vendorField, { outletId: 'k1', outletName: 'X', posms: [line({ lat: 19.0761, lng: 72.8771 })] }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(mockPrisma.site.findFirst.mock.calls[0][0].where).toMatchObject({ vendorId: 'vA', id: { in: ['sOther'] } });
+    expect(tx.recce.create).not.toHaveBeenCalled();
+  });
+
+  it('manual CI: a case-variant of a NON-owned outlet\'s code → P2002 on the ci index → 409', async () => {
+    manualPrepMocks();
+    manualHit([]); // the sibling vendor's "K1" is invisible here
+    const tx = {
+      site: { create: jest.fn().mockRejectedValue(new Prisma.PrismaClientKnownRequestError('unique', { code: 'P2002', clientVersion: 'x' })) },
+      recce: { create: jest.fn() },
+      auditLog: { create: jest.fn() },
+    };
+    mockPrisma.$transaction.mockImplementation(async (cb: any) => cb(tx));
+    await expect(
+      service.createManual(vendorField, { outletId: 'k1', outletName: 'X', posms: [line({ lat: 19.0761, lng: 72.8771 })] }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(tx.recce.create).not.toHaveBeenCalled();
   });
 
   it('manual: an outletId that collides with a NON-owned outlet → 409 (no cross-vendor attach)', async () => {
     manualPrepMocks();
-    mockPrisma.site.findFirst.mockResolvedValue(null); // not found under this vendor → create branch
+    manualHit([]); // not found under this vendor → create branch
     const tx = {
       site: { create: jest.fn().mockRejectedValue(new Prisma.PrismaClientKnownRequestError('unique', { code: 'P2002', clientVersion: 'x' })) },
       recce: { create: jest.fn() },
@@ -1139,7 +1247,7 @@ describe('RecceService', () => {
   it('GSB (manual): an isGsb element on an ATTACHED gsbAllowed=true outlet → OK (submits)', async () => {
     manualPrepMocks();
     mockPrisma.posmType.findMany.mockResolvedValue([{ id: 'gsb1', code: 'GSB', isGsb: true, isActive: true }]);
-    mockPrisma.site.findFirst.mockResolvedValue({ id: 'sExisting', lat: 19.076, lng: 72.877, status: 'ACTIVE', gsbAllowed: true });
+    manualHit([{ id: 'sExisting', code: 'OUT1', lat: 19.076, lng: 72.877, status: 'ACTIVE', gsbAllowed: true }]);
     mockPrisma.recce.findFirst.mockResolvedValue(null); // no ASM-rejected (D6) app recce at the outlet
     const tx = {
       site: { create: jest.fn() },
