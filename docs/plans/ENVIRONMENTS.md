@@ -167,6 +167,15 @@ if the API is made IAM-only, the frontend SA has `roles/run.invoker` on it.
 
 ## Status log (serving SHAs — keep current on every deploy/cutover)
 
+- **2026-11-09 (cutover)** — **prod cut over to `dd2915d`** (`main == develop == prod`). Funnel
+  All/App/Manual toggle, ASM rejection final for the APP flow (manual unaffected), HO reject of an
+  auditor element change = remarks + terminal, recce↔install distance pill, catalogue detail, PPT cap 20,
+  lint clean + lint in CI, faster geo, full-report Excel (plan: `FUNNEL-RECCE-MODE-TOGGLE-PLAN.md`). No
+  migrations (`posm-migrate-prod-r99vw` succeeded, no-op). Verified: `posm-api-prod` `00013-grh` +
+  `posm-frontend-prod` `00012-zjj` serve `dd2915d`@100%, api `/health` ok,
+  `kwalityvisibility.gifsy.in/version` = `dd2915d`. Pre-cutover backup `opshub-db` id `1794207772627`.
+  Staging was `dd2915d` first (api `00064-54t`, fe `00064-5nl`). `deploy-prod` was dispatched by the
+  owner from the GitHub UI (no `gh` CLI on the dev machine).
 - **2026-11-07 (cutover)** — **prod cut over to `4dcb93c`** (`main == develop == prod`). The 56-column
   report overhaul + ASM Id fields + auditor element-change (plus the e2e-spec/workflow fixes). 2 additive
   migrations applied by `posm-migrate-prod-5s6gz` (succeeded) before services rolled. Verified:
