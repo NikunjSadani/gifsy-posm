@@ -40,6 +40,12 @@ export interface Site {
    * (needs re-capture), vs an outlet that was never recced. Only set by the pendingRecce list.
    */
   hasRejectedRecce?: boolean;
+  /**
+   * D6: true when the APP flow at this outlet is closed (its APP recce was rejected by the ASM) —
+   * "App recce rejected by ASM (final)": no APP re-capture / new APP recce; MANUAL recces are still
+   * possible. Optional; when absent the recce page still resolves it via `for-site`.
+   */
+  asmRejectedFinal?: boolean;
 }
 
 /** The `GET /v1/sites` envelope payload (already unwrapped by the api-client). */

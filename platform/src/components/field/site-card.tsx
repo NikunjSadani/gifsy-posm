@@ -4,6 +4,7 @@ import { MapPin, ChevronRight } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { StatusChip } from '@/components/field/status-chip';
 import { formatDistance, type Site } from '@/lib/field/sites';
+import { ASM_REJECTED_FINAL_LABEL, ASM_REJECTED_FINAL_CHIP } from '@/lib/field/recce-api';
 
 /**
  * A tappable site card — code, name, town, a status chip, and (when sorting by distance) a distance
@@ -25,8 +26,11 @@ export function SiteCard({
   onClick: () => void;
 }) {
   // A rejected recce (needs re-capture) gets a red border + "Sent back" chip so it stands out from
-  // the never-recced outlets it sits beside in "Recce to do".
-  const rejected = site.hasRejectedRecce === true;
+  // the never-recced outlets it sits beside in "Recce to do". An ASM rejection is TERMINAL (D6):
+  // for the APP flow: it reads "App recce rejected by ASM (final)" instead — tapping opens the recce
+  // page in its final state, which still offers the manual-recce path.
+  const final = site.asmRejectedFinal === true;
+  const rejected = final || site.hasRejectedRecce === true;
   return (
     <button
       onClick={onClick}
@@ -43,12 +47,18 @@ export function SiteCard({
         <MapPin className={cn('h-5 w-5', rejected ? 'text-red-500' : 'text-[var(--brand-primary)]')} />
       </div>
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2">
+        {/* flex-wrap: on a narrow phone the chip drops to its own line instead of squeezing the code. */}
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <span className="text-[11px] font-mono font-semibold text-gray-500 shrink-0">{site.code}</span>
           <StatusChip status={site.status} />
           {rejected && (
-            <span className="shrink-0 rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-semibold text-red-700">
-              Sent back
+            <span
+              className="shrink-0 rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-semibold text-red-700"
+              // Short visible chip; the full meaning for screen readers.
+              aria-label={final ? ASM_REJECTED_FINAL_LABEL : undefined}
+              title={final ? ASM_REJECTED_FINAL_LABEL : undefined}
+            >
+              {final ? ASM_REJECTED_FINAL_CHIP : 'Sent back'}
             </span>
           )}
         </div>

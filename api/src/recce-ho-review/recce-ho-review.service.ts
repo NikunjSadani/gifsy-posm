@@ -48,7 +48,10 @@ export interface MediaRef {
  *   - approve → hoReviewStatus = APPROVED (status stays APPROVED). THIS is what now unlocks
  *     installation for the site (InstallationService requires both APPROVED + HO-APPROVED).
  *   - reject  → hoReviewStatus = REJECTED AND status = REJECTED (the recce returns to the field
- *     for re-capture via resubmit, which clears the HO fields back to NONE).
+ *     for re-capture via resubmit, which sends it STRAIGHT back to this queue — status SUBMITTED,
+ *     hoReviewStatus PENDING — keeping any ASM approval (`approvedById`/`reviewedAt`, D5)). Setting
+ *     hoReviewStatus REJECTED is also what distinguishes an HO rejection from an ASM one (ASM reject
+ *     leaves it NONE and is terminal for the APP flow only — D6; manual recces are unaffected).
  *
  * SCOPING mirrors the install-side HO console (HoReviewService): CLIENT_ADMIN is tenant-wide; an
  * un-assumed GIFSY_ADMIN is platform-wide, an assumed operator is pinned to the assumed tenant.
@@ -308,6 +311,8 @@ export class RecceHoReviewService {
             `"${other.name}" is serviced by a different fleet — this recce can't be attached to it.`,
           );
         }
+        // (D6 note: an ASM rejection closes only the APP flow; attaching a MANUAL walk-in onto that
+        // outlet is allowed — manual is outside the app flow.)
         // Re-validate the capture geo against the target's authoritative coordinates — a manual recce is
         // only fenced once we learn the real outlet (adversarial audit F1). A photo demonstrably OUTSIDE
         // the fence blocks the attach; an unverifiable fix is flagged (stored), matching the field path.

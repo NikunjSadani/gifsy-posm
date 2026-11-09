@@ -16,13 +16,17 @@
  *
  * Submit → POST /api/recce/manual. The backend is the sole authority on name-required (400),
  * attach/provision, and geo — this UI makes no verified/anti-spoof claims of its own.
+ *
+ * D6 (FUNNEL-RECCE-MODE-TOGGLE-PLAN.md): an ASM rejection closes only the APP flow at an outlet.
+ * MANUAL recces are unaffected — an Outlet ID that resolves to such an outlet still prefills,
+ * attaches and submits normally here (no pre-check, no lock).
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useRouter } from 'next/navigation';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
 import toast from 'react-hot-toast';
 import {
-  ArrowLeft, Plus, Loader2, AlertCircle, Store, ChevronRight, CheckCircle2, Info, Lock,
+  ArrowLeft, Plus, Loader2, AlertCircle, Store, ChevronRight, Info, Lock,
 } from 'lucide-react';
 import { api } from '@/lib/api-client';
 import {
@@ -55,8 +59,35 @@ type Expanded = 'outlet' | 0 | 1;
 const FIELD_CLASS =
   'w-full rounded-xl border-2 border-gray-200 px-3 py-3 text-sm text-gray-900 focus:border-[var(--brand-primary)] focus:outline-none';
 
+/** A `?outletId=` deep-link value worth prefilling: trimmed, non-blank, sane length; else ''. */
+function initialOutletIdParam(raw: string | null): string {
+  const v = raw?.trim() ?? '';
+  return v.length > 0 && v.length <= 64 ? v : '';
+}
+
 export default function ManualReccePage() {
+  // `useSearchParams` (the `?outletId=` deep link) needs a Suspense boundary in the App Router.
+  return (
+    <Suspense
+      fallback={
+        <div className="mt-6 flex items-center justify-center gap-2 py-16 text-sm text-gray-400">
+          <Loader2 className="h-4 w-4 animate-spin" />
+          Loading…
+        </div>
+      }
+    >
+      <ManualRecceInner />
+    </Suspense>
+  );
+}
+
+function ManualRecceInner() {
   const router = useRouter();
+  // Deep link from the recce page ("Log a manual recce instead"): `?outletId=<site code>` is read
+  // ONCE on load to seed the Outlet ID — the existing debounced lookup then attaches + prefills
+  // exactly as if typed. Blank / oversized values are ignored; the field stays editable.
+  const searchParams = useSearchParams();
+  const [seedOutletId] = useState(() => initialOutletIdParam(searchParams.get('outletId')));
 
   const [posmTypes, setPosmTypes] = useState<PosmTypeOption[]>([]);
   const [typesLoading, setTypesLoading] = useState(true);
@@ -64,12 +95,13 @@ export default function ManualReccePage() {
 
   // Outlet form.
   const [outletName, setOutletName] = useState('');
-  const [outletId, setOutletId] = useState('');
+  const [outletId, setOutletId] = useState(seedOutletId);
   const [outletAddress, setOutletAddress] = useState('');
   const [outletPhone, setOutletPhone] = useState('');
 
   // Outlet-ID lookup (D6): debounced; `attached` is the matched master outlet (fields read-only).
-  const [lookupLoading, setLookupLoading] = useState(false);
+  // A seeded Outlet ID starts its lookup on mount, so it starts in the "Checking…" state.
+  const [lookupLoading, setLookupLoading] = useState(seedOutletId !== '');
   const [attached, setAttached] = useState<SiteLookupMatch | null>(null);
 
   // Element capture (identical to the app recce).
@@ -118,47 +150,48 @@ export default function ManualReccePage() {
     };
   }, []);
 
+  // Set the attached outlet. When the attached outlet CHANGES, mirror the master's fields into the
+  // (read-only) inputs so the submitted body and the on-screen values agree; when the attach is
+  // cleared (the exec edits/empties the Outlet ID), clear those three fields again — otherwise a NEW
+  // outlet would silently carry the previously-attached outlet's name/address/phone. A repeat miss
+  // (null → null) leaves the exec's typed fields alone.
+  const attachedIdRef = useRef<string | undefined>(undefined);
+  const applyAttached = useCallback((match: SiteLookupMatch | null) => {
+    const prevId = attachedIdRef.current;
+    attachedIdRef.current = match?.id;
+    setAttached(match);
+    if (match?.id === prevId) return;
+    setOutletName(match?.name ?? '');
+    setOutletAddress(match?.address ?? '');
+    setOutletPhone(match?.phone ?? '');
+  }, []);
+
+  const onOutletIdChange = (value: string) => {
+    setOutletId(value);
+    if (!value.trim()) {
+      applyAttached(null);
+      setLookupLoading(false);
+    } else {
+      setLookupLoading(true);
+    }
+  };
+
   // Debounced Outlet-ID lookup: a hit attaches to the existing outlet (prefill read-only); a
   // miss / empty leaves the fields editable. An out-of-order response is dropped by sequence.
   const lookupSeq = useRef(0);
   useEffect(() => {
     const code = outletId.trim();
     const seq = ++lookupSeq.current;
-    if (!code) {
-      setAttached(null);
-      setLookupLoading(false);
-      return;
-    }
-    setLookupLoading(true);
+    if (!code) return;
     const t = setTimeout(async () => {
       const res = await lookupSiteByOutletId(code);
       if (seq !== lookupSeq.current) return; // superseded by a newer keystroke
-      if (res.success && res.data.exists && res.data.site) {
-        setAttached(res.data.site);
-      } else {
-        setAttached(null);
-      }
+      const match = res.success && res.data.exists && res.data.site ? res.data.site : null;
+      applyAttached(match);
       setLookupLoading(false);
     }, 400);
     return () => clearTimeout(t);
-  }, [outletId]);
-
-  // When attached, mirror the master's fields into the (read-only) inputs so the submitted body
-  // and the on-screen values agree. When the attach is cleared (the exec edits/empties the Outlet
-  // ID, so `attached` returns to null), clear those three fields again — otherwise a NEW outlet
-  // would silently carry the previously-attached outlet's name/address/phone.
-  useEffect(() => {
-    if (attached) {
-      setOutletName(attached.name ?? '');
-      setOutletAddress(attached.address ?? '');
-      setOutletPhone(attached.phone ?? '');
-    } else {
-      setOutletName('');
-      setOutletAddress('');
-      setOutletPhone('');
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [attached?.id]);
+  }, [outletId, applyAttached]);
 
   const setStateAt = useCallback((i: number, s: PosmCaptureState) => {
     setStates((prev) => {
@@ -303,7 +336,7 @@ export default function ManualReccePage() {
               <input
                 id="outlet-id"
                 value={outletId}
-                onChange={(e) => setOutletId(e.target.value)}
+                onChange={(e) => onOutletIdChange(e.target.value)}
                 placeholder="If you know it"
                 autoComplete="off"
                 className={`${FIELD_CLASS} mb-1.5`}

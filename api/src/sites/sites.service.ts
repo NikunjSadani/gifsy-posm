@@ -13,6 +13,7 @@ import { BulkUploadResult } from '../common/bulk-result';
 import { CreateSiteDto } from './dto/create-site.dto';
 import { UpdateSiteDto } from './dto/update-site.dto';
 import { ListSitesDto } from './dto/list-sites.dto';
+import { ASM_REJECTED_WHERE, closedSiteIds, isSiteClosedByAsm } from '../common/asm-rejected';
 import {
   SITE_UPLOAD_HEADERS,
   SITE_UPLOAD_REQUIRED_HEADERS,
@@ -222,6 +223,11 @@ export class SitesService {
         delete where.OR;
       }
       andClauses.push({ OR: pendingRecceOr });
+      // D6: an outlet whose APP flow is CLOSED by an ASM rejection (it carries an ASM-rejected recce —
+      // the shared common/asm-rejected marker) owes no app recce, so it is NOT "recce to do" (manual
+      // recces there remain possible from the manual flow). Applied to both findMany AND count, so the
+      // field "N to do" total excludes it too.
+      andClauses.push({ NOT: { recces: { some: { ...ASM_REJECTED_WHERE } } } });
       where.AND = andClauses;
     }
 
@@ -248,13 +254,18 @@ export class SitesService {
       }),
       this.prisma.site.count({ where }),
     ]);
+    // D6: which of this page's outlets have their APP flow CLOSED by an ASM rejection — ONE batched query for the
+    // page (no N+1), tenant-pinned; the ids come from the already-scoped rows (vendor/ASM pin held).
+    const closed = await closedSiteIds(this.prisma, tenantScope(user), rows.map((r) => r.id));
     const sites = rows.map((r) => {
       const rel = (r as { recces?: unknown[] }).recces;
       const hasRejectedRecce = Array.isArray(rel) && rel.length > 0;
-      // Strip the relation used only to derive the flag; return a clean Site row + the flag.
+      // Strip the relation used only to derive the flag; return a clean Site row + the flags.
       const { recces: _recces, ...site } = r as typeof r & { recces?: unknown[] };
       void _recces;
-      return { ...site, hasRejectedRecce };
+      // asmRejectedFinal (SITE semantics): the APP flow at this outlet is closed by an ASM rejection —
+      // the card shows "App recce rejected by ASM (final)" (no app recce action; manual still possible).
+      return { ...site, hasRejectedRecce, asmRejectedFinal: closed.has(r.id) };
     });
     return { sites, total, page, limit };
   }
@@ -330,7 +341,18 @@ export class SitesService {
   }
 
   // ── Get one (scoped) ───────────────────────────────────────────────────────────
+  /**
+   * GET /sites/:id — the scoped outlet + `asmRejectedFinal` (D6: APP flow closed by an ASM rejection). The
+   * closed check runs only AFTER the scoped read succeeds, so an out-of-scope id is a plain 404.
+   */
   async get(user: JwtPayload, id: string) {
+    const site = await this.loadScoped(user, id);
+    const asmRejectedFinal = await isSiteClosedByAsm(this.prisma, site.clientId, site.id);
+    return { ...site, asmRejectedFinal };
+  }
+
+  /** The raw scoped outlet (404 out of scope / fail-closed) — the write paths' loader. */
+  private async loadScoped(user: JwtPayload, id: string) {
     const scope = this.scopedWhere(user);
     if (scope === null) throw new NotFoundException('Outlet not found');
     const site = await this.prisma.site.findFirst({ where: { ...scope, id } });
@@ -352,6 +374,8 @@ export class SitesService {
     site?: {
       id: string; code: string; name: string; address: string | null; phone: string | null;
       pincode: string | null; rsName: string | null; gsbAllowed: boolean;
+      /** D6: the APP flow at this outlet is closed by an ASM rejection (manual recces still allowed). */
+      asmRejectedFinal: boolean;
     };
   }> {
     const code = (outletId ?? '').trim();
@@ -361,12 +385,16 @@ export class SitesService {
     const site = await this.prisma.site.findFirst({
       where: { ...scope, code },
       select: {
-        id: true, code: true, name: true, address: true, phone: true,
+        id: true, clientId: true, code: true, name: true, address: true, phone: true,
         pincode: true, rsName: true, gsbAllowed: true,
       },
     });
     if (!site) return { exists: false };
-    return { exists: true, site };
+    // Checked only for a site already resolved within the caller's scope (no existence leak), on the
+    // site's OWN tenant (an un-assumed operator's token clientId is not the outlet's tenant).
+    const { clientId: siteClientId, ...publicSite } = site;
+    const asmRejectedFinal = await isSiteClosedByAsm(this.prisma, siteClientId, site.id);
+    return { exists: true, site: { ...publicSite, asmRejectedFinal } };
   }
 
   // ── Create ─────────────────────────────────────────────────────────────────────
@@ -415,7 +443,7 @@ export class SitesService {
 
   // ── Update (scoped) ──────────────────────────────────────────────────────────
   async update(user: JwtPayload, id: string, dto: UpdateSiteDto) {
-    const existing = await this.get(user, id); // enforces scope → 404 if out of scope
+    const existing = await this.loadScoped(user, id); // enforces scope → 404 if out of scope
     await this.assertRefsInTenant(existing.clientId, dto.vendorId, dto.asmUserId);
 
     const data: Prisma.SiteUpdateInput = {};
@@ -457,7 +485,7 @@ export class SitesService {
 
   // ── Deactivate (scoped soft-delete) ──────────────────────────────────────────
   async deactivate(user: JwtPayload, id: string) {
-    const existing = await this.get(user, id); // enforces scope
+    const existing = await this.loadScoped(user, id); // enforces scope
     return this.performDeactivate(user, existing);
   }
 

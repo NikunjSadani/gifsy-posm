@@ -11,7 +11,7 @@
  * This is INSTALL polish only — the app stays online-only with NO service worker (see app/layout.tsx).
  */
 
-import { useEffect, useState } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import { Download, Share, X } from 'lucide-react';
 import { usePwaInstall } from './use-pwa-install';
 
@@ -25,14 +25,19 @@ function wasDismissed(): boolean {
   }
 }
 
+// localStorage isn't reactive, so there is nothing to subscribe to; the snapshot is re-read on render.
+const noopSubscribe = () => () => {};
+const serverDismissed = () => false;
+
 export function InstallPrompt() {
   const { status, install } = usePwaInstall();
-  const [dismissed, setDismissed] = useState(false);
-
-  // Read the persisted dismissal on the client (avoids a hydration mismatch).
-  useEffect(() => {
-    setDismissed(wasDismissed());
-  }, []);
+  // Read the persisted dismissal on the client via useSyncExternalStore: the server/hydration
+  // snapshot is `false` (avoids a hydration mismatch), then the client snapshot takes over.
+  const persistedDismissed = useSyncExternalStore(noopSubscribe, wasDismissed, serverDismissed);
+  // This session's dismissal (Dismiss / after Install) — also covers private mode where the
+  // persisted flag can't be written.
+  const [dismissedNow, setDismissed] = useState(false);
+  const dismissed = persistedDismissed || dismissedNow;
 
   if (dismissed || status === 'installed' || status === 'unavailable') return null;
 

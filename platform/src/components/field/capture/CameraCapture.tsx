@@ -84,14 +84,21 @@ export function CameraCapture({
   const cameraRef = useRef<HTMLDivElement>(null);
   const viewerRef = useRef<HTMLDivElement>(null);
 
+  // Photo cleared → drop the preview and close the viewer (nothing to view). Adjusted during
+  // render (guarded so it converges) rather than in the effect below.
+  if (!value && (preview !== null || viewerOpen)) {
+    setPreview(null);
+    setViewerOpen(false);
+  }
+
   // Object-URL preview of the captured file, revoked on change/unmount.
   useEffect(() => {
-    if (!value) {
-      setPreview(null);
-      setViewerOpen(false); // nothing to view once the photo is cleared
-      return;
-    }
+    if (!value) return;
     const url = URL.createObjectURL(value);
+    // The object URL is an external resource that must be created and revoked by the SAME effect
+    // (a render-time/useMemo URL would be revoked by StrictMode's simulated unmount and never
+    // recreated), so publishing it to state from here is the correct pattern.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setPreview(url);
     return () => URL.revokeObjectURL(url);
   }, [value]);
@@ -191,6 +198,10 @@ export function CameraCapture({
   }, [onAutoOpened]);
   useEffect(() => {
     if (!autoOpen) return;
+    // A parent-driven imperative "open now" signal: opening starts the device camera (an external
+    // system, getUserMedia) together with the overlay state, and must then ack the parent — this
+    // cannot run during render, so the effect is the right home for it.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     if (!disabled) openCamera();
     onAutoOpenedRef.current?.();
   }, [autoOpen, disabled, openCamera]);

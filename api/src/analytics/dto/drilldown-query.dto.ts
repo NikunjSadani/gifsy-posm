@@ -1,5 +1,6 @@
 import { IsEnum, IsInt, IsOptional, IsString, Max, Min } from 'class-validator';
 import { Type } from 'class-transformer';
+import { RecceModeFilter } from '../../common/recce-mode-filter';
 
 /**
  * The drillable Analytics tiles. Each value maps (in AnalyticsService.drilldown) to a scoped
@@ -80,4 +81,15 @@ export class DrilldownQueryDto {
   @Min(1)
   @Max(200)
   limit?: number;
+
+  /**
+   * Execution-funnel All / App / Manual toggle (default ALL = unfiltered). Narrows recce metrics by
+   * `recceMode` and installation metrics by `recce.recceMode`; IGNORED for `total-outlets` (D2). It
+   * only ever narrows the caller's resolved scope. Unknown value → 400.
+   */
+  @IsOptional()
+  @IsEnum(RecceModeFilter, {
+    message: `recceMode must be one of: ${Object.values(RecceModeFilter).join(', ')}`,
+  })
+  recceMode?: RecceModeFilter;
 }

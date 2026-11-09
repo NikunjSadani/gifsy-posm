@@ -20,6 +20,10 @@ describe('recordsExportUrl', () => {
     expect(recordsExportUrl('recce')).toBe('/api/approval/records.xlsx?stage=recce');
     expect(recordsExportUrl('pending-install')).toBe('/api/approval/records.xlsx?stage=pending-install');
   });
+  it('carries the funnel recceMode on the Excel export (ALL omitted)', () => {
+    expect(recordsExportUrl('installed', { recceMode: 'APP' })).toBe('/api/approval/records.xlsx?stage=installed&recceMode=APP');
+    expect(recordsExportUrl('installed', { recceMode: 'ALL' })).toBe('/api/approval/records.xlsx?stage=installed');
+  });
 });
 
 // ─── Fixtures ───────────────────────────────────────────────────────────────

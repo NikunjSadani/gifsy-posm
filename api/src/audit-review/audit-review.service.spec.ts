@@ -165,6 +165,44 @@ describe('AuditReviewService.getInstallation — scoped detail read (any status)
     await svc.getInstallation(user({ role: 'GIFSY_ADMIN', clientId: 'gifsy', assumed: false }), 'i1');
     expect(fns.installation.findFirst.mock.calls[0][0].where.clientId).toBeUndefined();
   });
+
+  it("exposes the installation tenant's geofence radius as fenceRadiusMeters (same source as install capture)", async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue({
+      ...installRow(),
+      client: { settings: { posmCapture: { geoFence: { enabled: true, radiusMeters: 75 } } } },
+    });
+    const svc = new AuditReviewService(prisma);
+    const item = await svc.getInstallation(user({ role: 'AUDITOR', clientId: 'c1' }), 'i1');
+    // The detail read pulls the tenant settings alongside the row (no extra round-trip).
+    expect(fns.installation.findFirst.mock.calls[0][0].include.client).toEqual({ select: { settings: true } });
+    expect(item.fenceRadiusMeters).toBe(75);
+  });
+
+  it('fenceRadiusMeters falls back to the shared default when the tenant has no fence config', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue({ ...installRow(), client: { settings: {} } });
+    const svc = new AuditReviewService(prisma);
+    const item = await svc.getInstallation(user({ role: 'AUDITOR', clientId: 'c1' }), 'i1');
+    expect(item.fenceRadiusMeters).toBe(100);
+  });
+
+  it('flags an installation closed by an HO-rejected element change (terminal) with HO remarks', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue({
+      ...installRow(),
+      status: 'AUDIT_REJECTED',
+      hoReviewStatus: 'REJECTED',
+      reclassifyStatus: 'REJECTED',
+      rejectionReasonCode: null,
+      hoRejectionReason: 'Wrong element installed',
+    });
+    const svc = new AuditReviewService(prisma);
+    const item = await svc.getInstallation(user({ role: 'AUDITOR', clientId: 'c1' }), 'i1');
+    expect(item.reclassifyRejectedFinal).toBe(true);
+    expect(item.hoReviewStatus).toBe('REJECTED');
+    expect(item.hoRejectionReason).toBe('Wrong element installed');
+  });
 });
 
 describe('AuditReviewService.approve/reject — transitions', () => {

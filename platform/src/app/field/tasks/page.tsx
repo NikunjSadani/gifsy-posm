@@ -27,26 +27,36 @@ export default function TasksPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
+  // Fetch only — state is set in the `.then` callback (asynchronously). The first load relies on
+  // `loading` starting true; Refresh / Retry go through load() below.
+  const fetchTasks = useCallback(
+    () =>
+      fetchMyTasks().then((res) => {
+        if (res.success) {
+          setTasks(res.data.items ?? []);
+          setError(null);
+        } else {
+          setError(
+            res.status === 403
+              ? 'Tasks are not available for your account. Please ask your admin to grant access.'
+              : res.error || 'Could not load your tasks.',
+          );
+          setTasks([]);
+        }
+        setLoading(false);
+      }),
+    [],
+  );
+
+  // Event-driven reload: spinner, then refetch.
+  const load = () => {
     setLoading(true);
-    const res = await fetchMyTasks();
-    if (res.success) {
-      setTasks(res.data.items ?? []);
-      setError(null);
-    } else {
-      setError(
-        res.status === 403
-          ? 'Tasks are not available for your account. Please ask your admin to grant access.'
-          : res.error || 'Could not load your tasks.',
-      );
-      setTasks([]);
-    }
-    setLoading(false);
-  }, []);
+    return fetchTasks();
+  };
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void fetchTasks();
+  }, [fetchTasks]);
 
   return (
     <div className="px-4 pt-4">

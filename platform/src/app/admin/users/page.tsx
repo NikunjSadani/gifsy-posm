@@ -62,22 +62,32 @@ export default function UsersPage() {
 
   const phoneId = useId();
 
-  const load = useCallback(async () => {
+  // Fetch only — state is set in the `.then` callback (asynchronously). The initial load relies
+  // on `loading` starting true; event-driven reloads go through load() below.
+  const fetchUsers = useCallback(
+    () =>
+      Promise.all([usersApi.list(), vendorsApi.list()]).then(([uRes, vRes]) => {
+        if (uRes.success) {
+          setUsers(uRes.data);
+          setLoadError(null);
+        } else {
+          setLoadError(uRes.error || 'Could not load users.');
+        }
+        if (vRes.success) setVendors(vRes.data);
+        setLoading(false);
+      }),
+    [],
+  );
+
+  // Event-driven reload (Retry / after a save, toggle or bulk action): spinner, then refetch.
+  const load = () => {
     setLoading(true);
-    const [uRes, vRes] = await Promise.all([usersApi.list(), vendorsApi.list()]);
-    if (uRes.success) {
-      setUsers(uRes.data);
-      setLoadError(null);
-    } else {
-      setLoadError(uRes.error || 'Could not load users.');
-    }
-    if (vRes.success) setVendors(vRes.data);
-    setLoading(false);
-  }, []);
+    return fetchUsers();
+  };
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void fetchUsers();
+  }, [fetchUsers]);
 
   const vendorName = useMemo(() => {
     const m = new Map<string, string>();

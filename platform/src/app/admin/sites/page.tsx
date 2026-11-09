@@ -83,11 +83,15 @@ export default function SitesPage() {
   const [confirmBusy, setConfirmBusy] = useState(false);
 
   // Reference lists for the pickers + display maps (loaded once).
-  const loadRefs = useCallback(async () => {
-    const [vRes, uRes] = await Promise.all([vendorsApi.list(), usersApi.list()]);
-    if (vRes.success) setVendors(vRes.data);
-    if (uRes.success) setAsms(uRes.data.filter((u) => u.role === 'ASM'));
-  }, []);
+  // State is only set in the `.then` callback, i.e. asynchronously.
+  const loadRefs = useCallback(
+    () =>
+      Promise.all([vendorsApi.list(), usersApi.list()]).then(([vRes, uRes]) => {
+        if (vRes.success) setVendors(vRes.data);
+        if (uRes.success) setAsms(uRes.data.filter((u) => u.role === 'ASM'));
+      }),
+    [],
+  );
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -116,10 +120,14 @@ export default function SitesPage() {
   }, [loadRefs]);
 
   // Any filter change returns to page 1 so the user never lands on an out-of-range page
-  // (e.g. was on page 5, then a filter narrows the result to a single page).
-  useEffect(() => {
+  // (e.g. was on page 5, then a filter narrows the result to a single page). Adjusted during
+  // render rather than in an effect.
+  const filterKey = JSON.stringify([search, vendorFilter, statusFilter]);
+  const [prevFilterKey, setPrevFilterKey] = useState(filterKey);
+  if (prevFilterKey !== filterKey) {
+    setPrevFilterKey(filterKey);
     setPage(1);
-  }, [search, vendorFilter, statusFilter]);
+  }
 
   // Debounce the search/filter/page-driven reload.
   useEffect(() => {

@@ -49,6 +49,19 @@ const user = (over: Partial<JwtPayload>): JwtPayload => ({
   sub: 'ho1', role: 'CLIENT_ADMIN', clientId: 'c1', phone: '9800000000', name: 'HO', ...over,
 });
 
+/** Is this findFirst the shared D6 outlet-closed check (common/asm-rejected)? */
+const isClosureQuery = (args: any) =>
+  args?.select?.id === true &&
+  args?.where?.recceMode === 'APP' &&
+  args?.where?.status === 'REJECTED' &&
+  args?.where?.hoReviewStatus === 'NONE';
+
+/** recce.findFirst → the D6 closed-outlet check answers `closed`; the load returns `row`. */
+const routeHo = (fns: Record<string, any>, row: unknown, closed = false) =>
+  fns.recce.findFirst.mockImplementation(async (args: any) =>
+    isClosureQuery(args) ? (closed ? { id: 'rAsm' } : null) : row,
+  );
+
 describe('RecceHoReviewService.listQueue — the recce-HO queue', () => {
   it('CLIENT_ADMIN: pins the tenant + matches ANY recce pending HO (hoReviewStatus PENDING)', async () => {
     const { prisma, fns } = makePrisma();
@@ -358,7 +371,7 @@ describe('RecceHoReviewService.approve — MANUAL recces (Outlet-ID gate)', () =
 
   it('ATTACH on collision (attachToExisting) — re-parents onto the existing outlet, approves, deactivates + audits the orphan provisional', async () => {
     const { prisma, fns } = makePrisma();
-    fns.recce.findFirst.mockResolvedValue(manualRecce()); // provisional MAN-abc, vendor V1
+    routeHo(fns, manualRecce()); // provisional MAN-abc, vendor V1
     // Target: active, same fleet, NO lat/lng → geo re-fence is skipped (returns {}).
     fns.site.findFirst.mockResolvedValue({ id: 's2', code: 'OUT-9', name: 'Shah Stores', vendorId: 'V1', status: 'ACTIVE' });
     fns.recce.update.mockResolvedValue({ id: 'rM', status: 'APPROVED', hoReviewStatus: 'APPROVED', siteId: 's2' });
@@ -388,7 +401,7 @@ describe('RecceHoReviewService.approve — MANUAL recces (Outlet-ID gate)', () =
 
   it('ATTACH onto a FLEET-LESS target → succeeds + the outlet adopts the recce\'s fleet (audit F5)', async () => {
     const { prisma, fns } = makePrisma();
-    fns.recce.findFirst.mockResolvedValue(manualRecce()); // provisional, vendor V1
+    routeHo(fns, manualRecce()); // provisional, vendor V1
     fns.site.findFirst.mockResolvedValue({ id: 's2', code: 'OUT-9', name: 'Unassigned Outlet', vendorId: null, status: 'ACTIVE' });
     fns.recce.update.mockResolvedValue({ id: 'rM', siteId: 's2' });
     fns.recce.count.mockResolvedValue(0);
@@ -422,6 +435,20 @@ describe('RecceHoReviewService.approve — MANUAL recces (Outlet-ID gate)', () =
     ).rejects.toThrow(/can't be moved to another outlet/i);
     expect(fns.recce.update).not.toHaveBeenCalled();
     expect(fns.site.update).not.toHaveBeenCalled();
+  });
+
+  it('D6 (manual unaffected): ATTACH a walk-in onto an outlet whose APP flow is closed by an ASM rejection → SUCCEEDS, no closed check', async () => {
+    const { prisma, fns } = makePrisma();
+    routeHo(fns, manualRecce(), true); // the target outlet s2 carries an ASM-rejected APP recce
+    fns.site.findFirst.mockResolvedValue({ id: 's2', code: 'OUT-9', name: 'Shah Stores', vendorId: 'V1', status: 'ACTIVE' });
+    fns.recce.update.mockResolvedValue({ id: 'rM', status: 'APPROVED', hoReviewStatus: 'APPROVED', siteId: 's2' });
+    fns.recce.count.mockResolvedValue(0);
+    fns.installation.count.mockResolvedValue(0);
+    const svc = new RecceHoReviewService(prisma);
+    await svc.approve(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'rM', { outletId: 'OUT-9', attachToExisting: true });
+    expect(fns.recce.update.mock.calls[0][0].data).toMatchObject({ siteId: 's2', status: 'APPROVED', hoReviewStatus: 'APPROVED' });
+    // Manual is outside the app flow: no outlet-closed query on the HO attach path.
+    expect(fns.recce.findFirst.mock.calls.some((c: any[]) => isClosureQuery(c[0]))).toBe(false);
   });
 
   it('without attachToExisting a colliding Outlet ID still 409s (default stays "pick another ID")', async () => {

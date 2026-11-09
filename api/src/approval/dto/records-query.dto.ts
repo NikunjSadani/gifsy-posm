@@ -1,5 +1,6 @@
 import { IsEnum, IsOptional, IsInt, IsString, Min, Max } from 'class-validator';
 import { Type } from 'class-transformer';
+import { RecceModeFilter } from '../../common/recce-mode-filter';
 
 /**
  * The dashboard tiles a `records` drill-down can target. Each maps 1:1 to a waterfall count
@@ -52,4 +53,15 @@ export class RecordsQueryDto {
   @Min(1)
   @Max(200)
   limit?: number;
+
+  /**
+   * Execution-funnel All / App / Manual toggle (default ALL = unfiltered). Narrows the recce stages
+   * by `recceMode` and the installed stage by `recce.recceMode`; IGNORED for `outlets` (D2). Only
+   * ever narrows the caller's scope. Unknown value → 400.
+   */
+  @IsOptional()
+  @IsEnum(RecceModeFilter, {
+    message: `recceMode must be one of: ${Object.values(RecceModeFilter).join(', ')}`,
+  })
+  recceMode?: RecceModeFilter;
 }

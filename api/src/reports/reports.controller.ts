@@ -90,7 +90,7 @@ export class ReportsController {
 
   /**
    * GET /v1/reports/outlet-execution.pptx?outletCodes=CODE1,CODE2,CODE3 — the Recce Report as a
-   * PowerPoint, ONE SLIDE PER OUTLET (1–3 outlets; a 0/4+ selection 400s in the service). Tenant-
+   * PowerPoint, ONE SLIDE PER OUTLET (1–20 outlets; a 0/21+ selection 400s in the service). Tenant-
    * scoped + role-gated like the rest of the report, and fleet-confined (fail-closed) for a
    * VENDOR_HO — the deck's Site `where` carries the same vendor pin, so a vendor can never
    * PPT-export a sibling fleet's outlet by code. Photo bytes are read server-side through the

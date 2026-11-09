@@ -3,14 +3,19 @@
 /**
  * ASM dashboard: how many recces await review, the site-execution funnel (waterfall), and a
  * quick link into the approval queue. Every panel has its own loading / error state; the funnel
- * degrades gracefully if only one of the two calls fails.
+ * degrades gracefully if only one of the calls fails.
  *
  * Every funnel tile is a button that opens the shared `MetricDrilldownSheet` for that stage — the
  * sheet lists the underlying outlet records (scoped server-side) and a per-element-type rollup,
  * and deep-links recce-backed rows into the recce detail view.
+ *
+ * The Execution funnel carries the All / App / Manual toggle (`?mode=`, FUNNEL-RECCE-MODE-TOGGLE-PLAN
+ * D1–D8): the waterfall + each tile's drill-down/Excel narrow by recce mode (Outlets never does, D2);
+ * under Manual the ASM-approved tile is a greyed, non-clickable N/A (D3). The pending-review count and
+ * the element funnel are NOT filtered (D7).
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import {
   ClipboardCheck,
@@ -25,15 +30,24 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { fetchWaterfall, fetchQueue, fetchRecords, recordsExportUrl, type Waterfall, type ApprovalRecord } from '@/lib/review/api';
-import { fetchSummary, type ElementFunnelRow } from '@/lib/analytics/api';
+import {
+  fetchSummary,
+  funnelDrillScope,
+  ASM_NOT_APPLICABLE_LABEL,
+  FUNNEL_COUNTS_CAPTION,
+  type ElementFunnelRow,
+  type RecceModeFilter,
+} from '@/lib/analytics/api';
+import { useFunnelMode } from '@/lib/analytics/use-funnel-mode';
 import { Spinner } from '@/components/ui/spinner';
 import { MetricDrilldownSheet } from '@/components/ui/metric-drilldown-sheet';
 import { ElementFunnel } from '@/components/analytics/ElementFunnel';
+import { RecceModeToggle } from '@/components/analytics/RecceModeToggle';
 
 interface DashboardState {
   loading: boolean;
-  error: string | null;
-  waterfall: Waterfall | null;
+  /** The pending-queue fetch error (the funnel loads/fails on its own). */
+  queueError: string | null;
   pending: number | null;
   /** Per-element funnel for this ASM's territory (from the scoped analytics summary). */
   elementFunnels: ElementFunnelRow[] | null;
@@ -45,6 +59,8 @@ interface DashboardState {
 interface DrillTarget {
   stage: string;
   title: string;
+  /** The recce mode of the clicked tile's numbers (undefined = unfiltered, e.g. Outlets). */
+  recceMode?: RecceModeFilter;
 }
 
 /** Whole-number percentage of `value` against `total`, or null when there's no denominator. */
@@ -53,54 +69,93 @@ function pctOf(value: number, total: number): number | null {
   return Math.round((value / total) * 100);
 }
 
+/** The approval waterfall for one recce mode (stable module-level fetcher for `useFunnelMode`). */
+function fetchModeWaterfall(mode: RecceModeFilter) {
+  return fetchWaterfall({ recceMode: mode });
+}
+
+/** Queue count + element funnel (both UNFILTERED by recce mode). State is set after the await. */
+async function getDashboard(): Promise<DashboardState> {
+  // The element-wise funnel rides the SCOPED analytics summary (territory-confined server-side for
+  // an ASM). It loads/fails INDEPENDENTLY of the approval waterfall + queue, so a summary error
+  // never blanks the main dashboard.
+  const [queue, summary] = await Promise.all([fetchQueue({ limit: 1 }), fetchSummary()]);
+  return {
+    loading: false,
+    queueError: queue.success ? null : queue.error || 'Could not load the dashboard.',
+    pending: queue.success ? queue.data.total : null,
+    elementFunnels: summary.success ? summary.data.elementFunnels : null,
+    elementFunnelsError: !summary.success,
+  };
+}
+
 export default function ReviewDashboardPage() {
+  // `useSearchParams` (the funnel's `?mode=`) needs a Suspense boundary in the App Router.
+  return (
+    <Suspense
+      fallback={
+        <div className="flex justify-center py-16">
+          <Spinner size="lg" />
+        </div>
+      }
+    >
+      <ReviewDashboardInner />
+    </Suspense>
+  );
+}
+
+function ReviewDashboardInner() {
   const [state, setState] = useState<DashboardState>({
     loading: true,
-    error: null,
-    waterfall: null,
+    queueError: null,
     pending: null,
     elementFunnels: null,
     elementFunnelsError: false,
   });
   const [drill, setDrill] = useState<DrillTarget | null>(null);
 
-  const load = useCallback(async () => {
-    setState((s) => ({ ...s, loading: true, error: null, elementFunnelsError: false }));
-    // The element-wise funnel rides the SCOPED analytics summary (territory-confined server-side for
-    // an ASM). It loads/fails INDEPENDENTLY of the approval waterfall + queue, so a summary error
-    // never blanks the main dashboard.
-    const [wf, queue, summary] = await Promise.all([
-      fetchWaterfall(),
-      fetchQueue({ limit: 1 }),
-      fetchSummary(),
-    ]);
-    setState({
-      loading: false,
-      // Surface the top-level error only if BOTH the waterfall AND queue failed; otherwise show what we have.
-      error: !wf.success && !queue.success ? wf.error || 'Could not load the dashboard.' : null,
-      waterfall: wf.success ? wf.data : null,
-      pending: queue.success ? queue.data.total : null,
-      elementFunnels: summary.success ? summary.data.elementFunnels : null,
-      elementFunnelsError: !summary.success,
-    });
-  }, []);
+  // The funnel (approval waterfall) is mode-scoped and owns its fetch + race guard.
+  const funnel = useFunnelMode<Waterfall>(fetchModeWaterfall);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    let alive = true;
+    void getDashboard().then((s) => alive && setState(s));
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const reload = () => {
+    setState((s) => ({ ...s, loading: true, queueError: null, elementFunnelsError: false }));
+    void getDashboard().then(setState);
+    funnel.refresh();
+  };
 
   // A recce-backed row deep-links into the recce detail; non-recce rows stay plain.
   const itemHref = useCallback(
     (item: ApprovalRecord) => (item.recceId ? `/review/recces/${item.recceId}` : null),
     [],
   );
-  // Rebuilt when the target stage changes (so the sheet re-fetches the right stage). The sheet owns
-  // paging and passes the last loaded row's id as the KEYSET cursor (`afterId`); `limit: 200` is
-  // the per-page size it walks through (infinite scroll) to reach ALL records for the stage.
+  // Rebuilt when the target stage/mode changes (so the sheet re-fetches the right slice). The sheet
+  // owns paging and passes the last loaded row's id as the KEYSET cursor (`afterId`); `limit: 200`
+  // is the per-page size it walks through (infinite scroll) to reach ALL records for the stage.
   const fetcher = useMemo(
-    () => (afterId?: string) => fetchRecords(drill?.stage ?? 'outlets', { afterId, limit: 200 }),
-    [drill?.stage],
+    () => (afterId?: string) =>
+      fetchRecords(drill?.stage ?? 'outlets', { afterId, limit: 200, recceMode: drill?.recceMode }),
+    [drill?.stage, drill?.recceMode],
   );
+
+  const wf = funnel.data;
+  const shownMode = funnel.dataMode;
+  const refreshing = funnel.loading && wf != null;
+  const asmNa = shownMode === 'MANUAL';
+  // A mode-scoped tile opens its drill-down narrowed to the mode of the numbers on screen.
+  const openTile = (stage: string, label: string, modeScoped = true) =>
+    setDrill({ stage, ...funnelDrillScope(label, modeScoped ? shownMode : undefined) });
+
+  const initialLoading = state.loading && state.pending == null && funnel.loading && wf == null;
+  const fatal = !state.loading && state.queueError && !funnel.loading && funnel.error && wf == null;
+  const busy = state.loading || funnel.loading;
 
   return (
     <div className="space-y-6 fade-in">
@@ -112,25 +167,25 @@ export default function ReviewDashboardPage() {
           </p>
         </div>
         <button
-          onClick={() => void load()}
-          disabled={state.loading}
+          onClick={reload}
+          disabled={busy}
           aria-label="Refresh"
           className="shrink-0 flex items-center gap-1.5 text-sm font-medium text-gray-600 hover:text-gray-900 bg-white border border-gray-200 rounded-xl px-3 py-2 active:scale-95 transition-all disabled:opacity-50"
         >
-          <RefreshCw className={`h-4 w-4 ${state.loading ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`h-4 w-4 ${busy ? 'animate-spin' : ''}`} />
           <span className="hidden sm:inline">Refresh</span>
         </button>
       </div>
 
-      {state.loading && state.waterfall == null && state.pending == null ? (
+      {initialLoading ? (
         <div className="flex justify-center py-16">
           <Spinner size="lg" />
         </div>
-      ) : state.error ? (
-        <ErrorPanel message={state.error} onRetry={() => void load()} />
+      ) : fatal ? (
+        <ErrorPanel message={funnel.error || state.queueError || 'Could not load the dashboard.'} onRetry={reload} />
       ) : (
         <>
-          {/* Pending review — the ASM's primary call to action */}
+          {/* Pending review — the ASM's primary call to action (never mode-filtered). */}
           <Link
             href="/review/recces"
             className="block rounded-2xl bg-[var(--brand-primary)] text-white p-5 shadow-sm hover:bg-[var(--brand-primary-dark)] active:scale-[0.99] transition-all"
@@ -155,77 +210,107 @@ export default function ReviewDashboardPage() {
             </div>
           </Link>
 
-          {/* Execution funnel — every tile opens the per-stage drill-down sheet */}
+          {/* Execution funnel — every applicable tile opens the per-stage drill-down sheet */}
           <div>
-            <h2 className="text-sm font-semibold text-gray-700 mb-2">Execution funnel</h2>
-            {state.waterfall ? (
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-gray-700">Execution funnel</h2>
+                <p className="text-xs text-gray-400">{FUNNEL_COUNTS_CAPTION}</p>
+              </div>
+              <RecceModeToggle value={funnel.mode} onChange={funnel.setMode} busy={funnel.loading} />
+            </div>
+            {wf ? (
+              <div
+                className={`grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 transition-opacity ${refreshing ? 'opacity-50' : ''}`}
+                aria-busy={refreshing || undefined}
+                data-testid="review-funnel"
+              >
                 <FunnelCard
                   icon={<MapPin className="h-5 w-5" />}
                   label="Outlets"
-                  value={state.waterfall.totalSites}
+                  value={wf.totalSites}
                   tone="gray"
                   stage="outlets"
-                  onOpen={(stage) => setDrill({ stage, title: 'Outlets' })}
+                  inactive={refreshing}
+                  onOpen={(stage) => openTile(stage, 'Outlets', false)}
                 />
                 <FunnelCard
                   icon={<ClipboardCheck className="h-5 w-5" />}
                   label="Recce"
-                  value={state.waterfall.recced}
-                  pct={pctOf(state.waterfall.sitesRecced, state.waterfall.totalSites)}
+                  value={wf.recced}
+                  pct={pctOf(wf.sitesRecced, wf.totalSites)}
                   tone="blue"
                   stage="recce"
-                  onOpen={(stage) => setDrill({ stage, title: 'Recce' })}
+                  inactive={refreshing}
+                  onOpen={(stage) => openTile(stage, 'Recce')}
                 />
-                <FunnelCard
-                  icon={<CheckCircle2 className="h-5 w-5" />}
-                  label="ASM approved"
-                  value={state.waterfall.approved}
-                  tone="indigo"
-                  stage="asm-approved"
-                  onOpen={(stage) => setDrill({ stage, title: 'ASM approved' })}
-                />
+                {asmNa ? (
+                  <NotApplicableCard icon={<CheckCircle2 className="h-5 w-5" />} label="ASM approved" stage="asm-approved" />
+                ) : (
+                  <FunnelCard
+                    icon={<CheckCircle2 className="h-5 w-5" />}
+                    label="ASM approved"
+                    value={wf.approved}
+                    tone="indigo"
+                    stage="asm-approved"
+                    inactive={refreshing}
+                  onOpen={(stage) => openTile(stage, 'ASM approved')}
+                  />
+                )}
                 <FunnelCard
                   icon={<ShieldCheck className="h-5 w-5" />}
                   label="HO approved"
-                  value={state.waterfall.hoApproved}
+                  value={wf.hoApproved}
                   tone="green"
                   stage="ho-approved"
-                  onOpen={(stage) => setDrill({ stage, title: 'HO approved' })}
+                  inactive={refreshing}
+                  onOpen={(stage) => openTile(stage, 'HO approved')}
                 />
                 <FunnelCard
                   icon={<Clock className="h-5 w-5" />}
                   label="Pending install"
-                  value={state.waterfall.pendingInstall}
+                  value={wf.pendingInstall}
                   tone="orange"
                   stage="pending-install"
-                  onOpen={(stage) => setDrill({ stage, title: 'Pending install' })}
+                  inactive={refreshing}
+                  onOpen={(stage) => openTile(stage, 'Pending install')}
                 />
                 <FunnelCard
                   icon={<Hammer className="h-5 w-5" />}
                   label="Installed"
-                  value={state.waterfall.installed}
-                  pct={pctOf(state.waterfall.sitesInstalled, state.waterfall.totalSites)}
+                  value={wf.installed}
+                  pct={pctOf(wf.sitesInstalled, wf.totalSites)}
                   tone="amber"
                   stage="installed"
-                  onOpen={(stage) => setDrill({ stage, title: 'Installed' })}
+                  inactive={refreshing}
+                  onOpen={(stage) => openTile(stage, 'Installed')}
                 />
+              </div>
+            ) : funnel.loading ? (
+              <div className="flex justify-center rounded-2xl border border-gray-100 bg-white py-10">
+                <Spinner size="lg" />
               </div>
             ) : (
               <div className="rounded-2xl border border-gray-100 bg-white p-4 text-sm text-gray-500">
-                The funnel could not be loaded right now.
+                <span data-testid="review-funnel-error">
+                  {funnel.error ? `The funnel could not be loaded: ${funnel.error}` : 'The funnel could not be loaded right now.'}
+                </span>{' '}
+                <button onClick={funnel.retry} className="font-medium text-[var(--brand-primary)] hover:underline">
+                  Try again
+                </button>
               </div>
             )}
           </div>
 
-          {/* The SAME funnel broken down per element type — directly below the execution funnel. */}
+          {/* The SAME funnel broken down per element type — directly below the execution funnel.
+              NOT filtered by the funnel's recce mode (D7). */}
           <ElementFunnel
             rows={state.elementFunnels}
             // Show the spinner on a manual Refresh (content stays mounted once loaded) rather than
             // leaving stale element rows while the rest of the dashboard re-animates.
             loading={state.loading && !state.elementFunnelsError}
             error={state.elementFunnelsError ? 'The element funnel could not be loaded right now.' : null}
-            onRetry={() => void load()}
+            onRetry={reload}
           />
         </>
       )}
@@ -233,12 +318,12 @@ export default function ReviewDashboardPage() {
       <MetricDrilldownSheet
         open={drill !== null}
         title={drill?.title ?? ''}
-        // Reset the sheet on the TARGET identity (the stage), not the display title.
-        targetKey={drill?.stage ?? ''}
+        // Reset the sheet on the TARGET identity (stage + mode), not the display title.
+        targetKey={drill ? `${drill.stage}|${drill.recceMode ?? 'ALL'}` : ''}
         onClose={() => setDrill(null)}
         fetcher={fetcher}
         onItemHref={itemHref}
-        exportHref={drill ? recordsExportUrl(drill.stage) : null}
+        exportHref={drill ? recordsExportUrl(drill.stage, { recceMode: drill.recceMode }) : null}
       />
     </div>
   );
@@ -261,33 +346,57 @@ function FunnelCard({
   tone,
   stage,
   onOpen,
+  inactive = false,
 }: {
   icon: React.ReactNode;
   label: string;
-  value: number;
+  value: number | null;
   pct?: number | null;
   tone: keyof typeof toneStyles;
   stage: string;
   onOpen: (stage: string) => void;
+  /** True while a mode change loads — the dimmed previous-mode tile is not interactive. */
+  inactive?: boolean;
 }) {
+  const shown = value ?? '—';
   return (
     <button
       type="button"
-      onClick={() => onOpen(stage)}
+      onClick={() => {
+        if (!inactive) onOpen(stage);
+      }}
       data-testid={`funnel-tile-${stage}`}
-      aria-label={`${label}: ${value}${pct != null ? ` (${pct}%)` : ''} — open records`}
-      className="group relative text-left rounded-2xl border border-gray-100 bg-white p-4 shadow-sm hover:border-gray-200 hover:shadow-md active:scale-[0.98] transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)]"
+      aria-disabled={inactive || undefined}
+      tabIndex={inactive ? -1 : undefined}
+      aria-label={`${label}: ${shown}${pct != null ? ` (${pct}%)` : ''} — open records`}
+      className={`group relative text-left rounded-2xl border border-gray-100 bg-white p-4 shadow-sm hover:border-gray-200 hover:shadow-md active:scale-[0.98] transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)] ${inactive ? 'pointer-events-none' : ''}`}
     >
       <div className="flex items-start justify-between">
         <div className={`inline-flex rounded-lg p-2 ${toneStyles[tone]}`}>{icon}</div>
         <ChevronRight className="h-4 w-4 text-gray-300 group-hover:text-gray-400 transition-colors" aria-hidden />
       </div>
       <p className="text-2xl font-black text-gray-900 mt-2 leading-none">
-        {value}
+        {shown}
         {pct != null && <span className="ml-1 text-sm font-bold text-gray-400">({pct}%)</span>}
       </p>
       <p className="text-xs text-gray-500 mt-1">{label}</p>
     </button>
+  );
+}
+
+/** A greyed, non-clickable tile for a stage that doesn't apply to the mode (ASM under Manual, D3). */
+function NotApplicableCard({ icon, label, stage }: { icon: React.ReactNode; label: string; stage: string }) {
+  return (
+    <div
+      data-testid={`funnel-tile-${stage}`}
+      aria-disabled="true"
+      className="rounded-2xl border border-dashed border-gray-200 bg-gray-50 p-4 text-left"
+    >
+      <div className="inline-flex rounded-lg p-2 text-gray-400 bg-gray-100">{icon}</div>
+      <p className="text-2xl font-black text-gray-300 mt-2 leading-none">N/A</p>
+      <p className="text-xs text-gray-500 mt-1">{label}</p>
+      <p className="text-[11px] text-gray-400 mt-0.5">{ASM_NOT_APPLICABLE_LABEL.replace(/^N\/A — /, '')}</p>
+    </div>
   );
 }
 

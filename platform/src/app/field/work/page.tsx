@@ -14,6 +14,9 @@
  *   - MANUAL-rejected → has NO outlet-list home (a manual outlet carries no RS/Beat and never shows
  *                       in Recce to do), so it WOULD be stranded. This screen gives it the only
  *                       re-capture surface: a 'Needs re-capture' entry → /field/recce/:siteId?recceId=.
+ *   - ASM-rejected APP (`asmRejectedFinal`, D6) → TERMINAL for the app flow and no longer in Recce to
+ *                       do, so this screen is where the rep LEARNS of it: a read-only "App recce
+ *                       rejected by ASM (final)" group with the reason + "Log a manual recce".
  *
  * Data is `GET /api/recce` (vendor + submitter scoped server-side). Note: that list carries no
  * installation linkage, so an APPROVED recce always offers "Start installation"; a recce that
@@ -35,6 +38,8 @@ import {
   RefreshCw,
   SlidersHorizontal,
   Search,
+  Ban,
+  ClipboardPlus,
 } from 'lucide-react';
 import { Spinner } from '@/components/ui/spinner';
 import { SortToggle } from '@/components/field/sort-toggle';
@@ -47,6 +52,8 @@ import {
   type RecceGroup,
   type RecceGroupKey,
   type InstallableOutlet,
+  asmRejectionReasonText,
+  ASM_REJECTED_FINAL_CHIP,
 } from '@/lib/field/recce-api';
 import {
   fetchAllSites,
@@ -72,6 +79,7 @@ const STATUS_META: Record<
   READY_TO_INSTALL: { label: 'Ready to install', icon: CheckCircle2, tint: 'text-emerald-600', dot: '#16a34a' },
   AWAITING_HO: { label: 'Awaiting HO approval', icon: ShieldCheck, tint: 'text-sky-600', dot: '#0284c7' },
   AWAITING_ASM: { label: 'Awaiting ASM approval', icon: Clock, tint: 'text-amber-600', dot: '#d97706' },
+  ASM_REJECTED_FINAL: { label: 'App recce rejected by ASM (final)', icon: Ban, tint: 'text-red-700', dot: '#b91c1c' },
   // Never rendered — a recce already submitted for installation is dropped from My Work by
   // groupRecces (not in RECCE_GROUP_ORDER). Present only to satisfy the exhaustive Record type.
   INSTALLED: { label: 'Submitted for installation', icon: CheckCircle2, tint: 'text-gray-500', dot: '#6b7280' },
@@ -80,8 +88,11 @@ const STATUS_META: Record<
 export default function MyWorkPage() {
   const router = useRouter();
 
-  // `undefined` = not yet read; `null` = read, none set (redirecting away); object = active.
-  const [outlet, setOutlet] = useState<OutletFilter | null | undefined>(undefined);
+  // The per-device outlet filter, read once at mount (lazy initial state — it never changes while
+  // this screen is open). `null` = none set (redirecting away); object = active. Safe for hydration:
+  // the /field layout's RequireAuth renders nothing until it has read the client-only stored user,
+  // so this page only ever first-renders on the client.
+  const [outlet] = useState<OutletFilter | null>(() => getOutletFilter());
   const [recces, setRecces] = useState<RecceListRow[] | null>(null);
   // Outlet geotags (site.id → lat/lng). The recce list carries NO coordinates, so the device-
   // distance sort joins against the sites list for the same RS/Beat. Manual outlets aren't in it
@@ -102,70 +113,72 @@ export default function MyWorkPage() {
 
   // Gate: a device with no outlet filter is sent to the filter screen before any work loads.
   useEffect(() => {
-    const f = getOutletFilter();
-    if (!f) {
-      setOutlet(null);
-      router.replace('/field/sites');
-      return;
-    }
-    setOutlet(f);
-  }, [router]);
+    if (!outlet) router.replace('/field/sites');
+  }, [outlet, router]);
 
-  const load = useCallback(async (f: OutletFilter) => {
+  // Fetch-only half: state is set only in the promise callbacks (asynchronously). The first load
+  // relies on the initial state (loading true, no error, empty coords); Retry goes through load().
+  const fetchWork = useCallback((f: OutletFilter) => {
     const gen = ++loadGenRef.current; // guards against a stale coords fetch landing after a newer load
-    setLoading(true);
-    setError(null);
-    setCoordsBySite(new Map()); // clear stale coords; refilled best-effort below
     // The work LIST needs only the recces — load + render those FIRST, don't block on the cosmetic
     // outlet-geotag fetch. Two recce fetches (all pages): the APP recces for the chosen RS/Beat, plus
     // the exec's own MANUAL recces regardless of beat (a manual outlet has a null RS/Beat, so without
     // this a manual submission — incl. a rejected one that must be re-captured here — would never show).
-    const [appRes, manualRes] = await Promise.all([
+    return Promise.all([
       fetchAllMyRecces({ rsCode: f.rsCode, beatNames: f.beatNames }),
       fetchAllMyRecces({ recceMode: 'MANUAL' }),
-    ]);
-    if (appRes.success) {
-      // Merge + dedupe by id (a manual recce could in principle surface in both lists), then sort
-      // newest-first so the two sources interleave by capture/receive time, not by source.
-      const byId = new Map<string, RecceListRow>();
-      for (const r of appRes.data.recces ?? []) byId.set(r.id, r);
-      if (manualRes.success) {
-        for (const r of manualRes.data.recces ?? []) byId.set(r.id, r);
-      }
-      const merged = [...byId.values()].sort((a, b) => b.receivedAt.localeCompare(a.receivedAt));
-      setRecces(merged);
-    } else {
-      setError(
-        appRes.status === 403
-          ? 'Installation is not available for your account. Please ask your admin to grant access.'
-          : appRes.error || 'Could not load your work. Please try again.',
-      );
-      setRecces(null);
-    }
-    setLoading(false);
-
-    // Outlet geotags for the distance sort — best-effort, AFTER the list renders (the recce list
-    // carries none). A failure/slowness leaves distances blank but never blocks the work list; a
-    // stale response from a superseded load is ignored via the generation guard.
-    if (appRes.success) {
-      const sitesRes = await fetchAllSites({ rsCode: f.rsCode, beatNames: f.beatNames });
-      if (gen === loadGenRef.current && sitesRes.success) {
-        const coordMap = new Map<string, LatLng>();
-        for (const s of sitesRes.data.sites) {
-          if (s.lat != null && s.lng != null) {
-            const lat = Number(s.lat);
-            const lng = Number(s.lng);
-            if (Number.isFinite(lat) && Number.isFinite(lng)) coordMap.set(s.id, { lat, lng });
-          }
+    ]).then(async ([appRes, manualRes]) => {
+      if (appRes.success) {
+        // Merge + dedupe by id (a manual recce could in principle surface in both lists), then sort
+        // newest-first so the two sources interleave by capture/receive time, not by source.
+        const byId = new Map<string, RecceListRow>();
+        for (const r of appRes.data.recces ?? []) byId.set(r.id, r);
+        if (manualRes.success) {
+          for (const r of manualRes.data.recces ?? []) byId.set(r.id, r);
         }
-        setCoordsBySite(coordMap);
+        const merged = [...byId.values()].sort((a, b) => b.receivedAt.localeCompare(a.receivedAt));
+        setRecces(merged);
+      } else {
+        setError(
+          appRes.status === 403
+            ? 'Installation is not available for your account. Please ask your admin to grant access.'
+            : appRes.error || 'Could not load your work. Please try again.',
+        );
+        setRecces(null);
       }
-    }
+      setLoading(false);
+
+      // Outlet geotags for the distance sort — best-effort, AFTER the list renders (the recce list
+      // carries none). A failure/slowness leaves distances blank but never blocks the work list; a
+      // stale response from a superseded load is ignored via the generation guard.
+      if (appRes.success) {
+        const sitesRes = await fetchAllSites({ rsCode: f.rsCode, beatNames: f.beatNames });
+        if (gen === loadGenRef.current && sitesRes.success) {
+          const coordMap = new Map<string, LatLng>();
+          for (const s of sitesRes.data.sites) {
+            if (s.lat != null && s.lng != null) {
+              const lat = Number(s.lat);
+              const lng = Number(s.lng);
+              if (Number.isFinite(lat) && Number.isFinite(lng)) coordMap.set(s.id, { lat, lng });
+            }
+          }
+          setCoordsBySite(coordMap);
+        }
+      }
+    });
   }, []);
 
+  // Event-driven reload (Retry): spinner, clear the error + stale coords, then refetch.
+  const load = (f: OutletFilter) => {
+    setLoading(true);
+    setError(null);
+    setCoordsBySite(new Map()); // clear stale coords; refilled best-effort by fetchWork
+    return fetchWork(f);
+  };
+
   useEffect(() => {
-    if (outlet) void load(outlet);
-  }, [outlet, load]);
+    if (outlet) void fetchWork(outlet);
+  }, [outlet, fetchWork]);
 
   // Client-side name/code search over the already-loaded (bounded) list — mirrors the recce
   // screen's search box. Filtering happens before grouping so empty status groups drop out.
@@ -173,12 +186,12 @@ export default function MyWorkPage() {
   const filtered = recces
     ? recces.filter((r) => !q || r.site.name.toLowerCase().includes(q) || r.site.code.toLowerCase().includes(q))
     : null;
-  // Drop APP-rejected recces BEFORE grouping: those are re-captured from "Recce to do", not here.
-  // What survives into NEEDS_RECAPTURE is therefore only MANUAL rejects — the strand-prone case that
-  // has no outlet-list home and needs this screen's re-capture entry. (groupRecces drops the group
-  // entirely when nothing is left, so a rep with no manual rejects sees no 'Needs re-capture'.)
+  // Drop re-capturable APP-rejected recces BEFORE grouping: those are re-captured from "Recce to do",
+  // not here. What survives into NEEDS_RECAPTURE is therefore only MANUAL rejects — the strand-prone
+  // case with no outlet-list home. KEEP the ASM-final APP recce (D6): its outlet has left Recce to do,
+  // so this read-only ASM_REJECTED_FINAL group is where the rep learns of the rejection.
   const forWork = filtered
-    ? filtered.filter((r) => !(r.status === 'REJECTED' && r.recceMode === 'APP'))
+    ? filtered.filter((r) => !(r.status === 'REJECTED' && r.recceMode === 'APP' && r.asmRejectedFinal !== true))
     : null;
   const groups: RecceGroup[] = forWork ? groupRecces(forWork) : [];
   const hasAnyWork = !!recces && recces.length > 0;
@@ -188,9 +201,8 @@ export default function MyWorkPage() {
   const hasFix = !!coords;
   const coordsOfSite = (siteId: string): LatLng | null => coordsBySite.get(siteId) ?? null;
 
-  // Until the device filter has been read (and while redirecting when none is set), show a
-  // spinner rather than flashing empty work.
-  if (outlet === undefined || outlet === null) {
+  // While redirecting when no device filter is set, show a spinner rather than flashing empty work.
+  if (outlet === null) {
     return (
       <div className="flex justify-center py-16">
         <Spinner size="lg" />
@@ -401,15 +413,42 @@ function RecceCard({
             <DistanceTag distanceMeters={distanceMeters} noLocation={noLocation} />
           </p>
         </div>
-        <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-gray-50 px-2.5 py-1 text-[11px] font-semibold text-gray-600">
-          <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ backgroundColor: meta.dot }} />
-          {meta.label}
+        <span
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-gray-50 px-2.5 py-1 text-[11px] font-semibold text-gray-600"
+          // The final group's label is long — a short chip keeps the outlet name readable at 375px;
+          // the full meaning stays in the accessible name.
+          aria-label={key === 'ASM_REJECTED_FINAL' ? meta.label : undefined}
+          title={key === 'ASM_REJECTED_FINAL' ? meta.label : undefined}
+          data-testid={`work-chip-${recce.id}`}
+        >
+          <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ backgroundColor: meta.dot }} aria-hidden="true" />
+          {key === 'ASM_REJECTED_FINAL' ? ASM_REJECTED_FINAL_CHIP : meta.label}
         </span>
       </div>
 
       {/* MANUAL-rejected re-capture — the only re-capture surface for a manual reject (no "Recce to
           do" home). Carries the recceId so the recce page loads THIS rejected recce and re-captures
           with element type + dimensions locked to the original. */}
+      {/* D6: terminal for the app flow — read-only, with the reason and the manual-recce path. */}
+      {key === 'ASM_REJECTED_FINAL' && (
+        <>
+          {asmRejectionReasonText({ reasonCode: recce.rejectionReasonCode, reason: recce.rejectionReason }) && (
+            <p className="mt-3 flex items-start gap-1.5 text-xs text-red-700" data-testid="asm-final-reason">
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              Reason: {asmRejectionReasonText({ reasonCode: recce.rejectionReasonCode, reason: recce.rejectionReason })}
+            </p>
+          )}
+          <p className="mt-1 text-xs text-gray-500">No further app recce at this outlet — a manual recce is still possible.</p>
+          <Link
+            href={`/field/manual?outletId=${encodeURIComponent(recce.site.code)}`}
+            className="mt-3 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-2xl border-2 border-[var(--brand-primary)] py-3 text-sm font-bold text-[var(--brand-primary)] active:scale-95 transition-transform"
+          >
+            <ClipboardPlus className="h-4 w-4" />
+            Log a manual recce
+          </Link>
+        </>
+      )}
+
       {key === 'NEEDS_RECAPTURE' && (
         <>
           {rejectionLabel(recce.hoRejectionReasonCode ?? recce.rejectionReasonCode) && (

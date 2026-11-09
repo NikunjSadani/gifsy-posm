@@ -6,10 +6,11 @@ import { Readable } from 'node:stream';
 import * as XLSX from 'xlsx';
 import { ApprovalService } from './approval.service';
 import { RejectRecceDto } from './dto/reject-recce.dto';
-import { RecordsStage } from './dto/records-query.dto';
+import { RecordsQueryDto, RecordsStage } from './dto/records-query.dto';
+import { RecceModeFilter } from '../common/recce-mode-filter';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import type { PrismaService } from '../prisma/prisma.service';
-import type { ReportsService } from '../reports/reports.service';
+import { ReportsService } from '../reports/reports.service';
 
 /**
  * A stub ReportsService for the ApprovalService constructor. The records drill-down export now
@@ -18,7 +19,7 @@ import type { ReportsService } from '../reports/reports.service';
  */
 function makeReports() {
   const outletExecutionXlsxStream = jest.fn(
-    (_user: JwtPayload, _q: { mode?: string }, _opts: { siteIds?: Set<string> }) =>
+    (_user: JwtPayload, _q: { mode?: string }, _opts: { siteIds?: Set<string>; onlyRecceIds?: Set<string> }) =>
       Readable.from(['stub-xlsx']),
   );
   return {
@@ -85,6 +86,101 @@ function makePrisma() {
 const user = (over: Partial<JwtPayload>): JwtPayload => ({
   sub: 'u1', role: 'CLIENT_ADMIN', clientId: 'c1', phone: '9800000000', name: 'T', ...over,
 });
+
+// ── A tiny IN-MEMORY Prisma: evaluates the where-subset these services build (equality, null,
+// {not}, {in}, {isNot}, to-one relation filters, `some` on a to-many, AND/OR/NOT) against fixture
+// rows — so tests assert what a query RETURNS, not just the shape of the where. ────────────────
+function memMatch(row: any, where: any): boolean {
+  if (!where) return true;
+  for (const [k, v] of Object.entries(where)) {
+    if (v === undefined) continue;
+    if (k === 'AND') { if (!(Array.isArray(v) ? v : [v]).every((w) => memMatch(row, w))) return false; continue; }
+    if (k === 'OR') { if (!(v as any[]).some((w) => memMatch(row, w))) return false; continue; }
+    if (k === 'NOT') { if ((Array.isArray(v) ? v : [v]).some((w) => memMatch(row, w))) return false; continue; }
+    const val = row?.[k];
+    if (v === null) { if (val != null) return false; continue; }
+    if (typeof v === 'object' && !(v instanceof Date)) {
+      const o = v as Record<string, any>;
+      if ('not' in o) { if (o.not === null ? val == null : val === o.not) return false; continue; }
+      if ('in' in o) { if (!o.in.includes(val)) return false; continue; }
+      if ('isNot' in o) { if (o.isNot === null ? val == null : !memMatch(val, o.isNot)) return false; continue; }
+      if ('some' in o) { if (!Array.isArray(val) || !val.some((x) => memMatch(x, o.some))) return false; continue; }
+      if ('none' in o) { if (Array.isArray(val) && val.some((x) => memMatch(x, o.none))) return false; continue; }
+      if (val == null || !memMatch(val, o)) return false; // to-one relation filter
+      continue;
+    }
+    if (val !== v) return false;
+  }
+  return true;
+}
+
+/** A recce fixture row (+ its optional installation), carrying its site relation. */
+function mkRecce(o: {
+  id: string; site: Record<string, any>; recceMode: string; status: string; hoReviewStatus: string;
+  approvedById?: string | null; installed?: string;
+}) {
+  const capturedAt = new Date('2026-10-01T00:00:00Z');
+  const base = {
+    id: o.id, clientId: o.site.clientId, siteId: o.site.id, site: o.site,
+    status: o.status, recceMode: o.recceMode, hoReviewStatus: o.hoReviewStatus,
+    approvedById: o.approvedById ?? null, approvedBy: null, reviewedAt: null,
+    hoReviewedBy: null, hoReviewedAt: null, submittedBy: { id: 'u1', name: 'F' },
+    rejectionReasonCode: null, rejectionReason: null, hoRejectionReasonCode: null, hoRejectionReason: null,
+    capturedAt, receivedAt: capturedAt, createdAt: capturedAt, version: 1, observedOutletName: null,
+    captureLat: null, captureLng: null, captureAccuracy: null, distanceMeters: null, geoFenceOk: null,
+    posms: [] as unknown[],
+  };
+  const installation = o.installed
+    ? {
+        id: o.installed, clientId: o.site.clientId, siteId: o.site.id, recceId: o.id, site: o.site,
+        status: 'SUBMITTED', hoReviewStatus: 'NONE', capturedAt, receivedAt: capturedAt, createdAt: capturedAt,
+        recce: { recceMode: o.recceMode, capturedAt }, posms: [] as unknown[],
+        auditedBy: null, auditedAt: null, hoReviewedBy: null, hoReviewedAt: null, isDirect: false,
+      }
+    : null;
+  return { ...base, installation };
+}
+
+function makeMemPrisma(data: { recces: ReturnType<typeof mkRecce>[] }) {
+  const recces = data.recces;
+  const installs = recces.flatMap((r) => (r.installation ? [r.installation] : []));
+  const siteMap = new Map<string, any>();
+  for (const r of recces) {
+    if (!siteMap.has(r.site.id)) {
+      siteMap.set(r.site.id, { status: 'ACTIVE', lat: null, lng: null, createdAt: r.createdAt, ...r.site, recces: [] });
+    }
+    siteMap.get(r.site.id).recces.push(r);
+  }
+  const sites = [...siteMap.values()];
+  const page = (rows: any[], a: any = {}) => {
+    let out = rows.filter((r) => memMatch(r, a.where));
+    if (a.distinct?.includes('siteId')) {
+      const seen = new Set<string>();
+      out = out.filter((r) => (seen.has(r.siteId) ? false : (seen.add(r.siteId), true)));
+    }
+    return out.slice(a.skip ?? 0, a.take != null ? (a.skip ?? 0) + a.take : undefined);
+  };
+  const model = (rows: any[]) => ({
+    findMany: jest.fn(async (a: any = {}) => page(rows, a)),
+    findFirst: jest.fn(async (a: any = {}) => rows.find((r) => memMatch(r, a.where)) ?? null),
+    count: jest.fn(async (a: any = {}) => rows.filter((r) => memMatch(r, a.where)).length),
+    update: jest.fn(),
+    updateMany: jest.fn(async () => ({ count: 0 })),
+  });
+  const fns: Record<string, any> = {
+    recce: model(recces),
+    installation: model(installs),
+    site: model(sites),
+    reccePosm: { groupBy: jest.fn(async () => []) },
+    posmType: { findMany: jest.fn(async () => []) },
+    imageHash: { findMany: jest.fn(async () => []) },
+    auditLog: { create: jest.fn(), createMany: jest.fn() },
+  };
+  fns.$transaction = jest.fn((arg: unknown) =>
+    typeof arg === 'function' ? (arg as (tx: unknown) => unknown)(fns) : Promise.all(arg as Promise<unknown>[]),
+  );
+  return { prisma: fns as unknown as PrismaService, fns };
+}
 
 describe('ApprovalService.listQueue — scoping', () => {
   it('ASM: where pins the tenant AND site.asmUserId = user.sub, status SUBMITTED', async () => {
@@ -451,9 +547,11 @@ describe('ApprovalService.waterfall — scoped counts', () => {
       totalSites: 10, recced: 8, approved: 6, hoApproved: 4, installed: 3, audited: 2, pendingInstall: 1,
       // Distinct-outlet coverage for the % tiles (findMany defaults to [] → 0 here).
       sitesRecced: 0, sitesInstalled: 0,
+      // Echo of the funnel toggle (omitted → ALL).
+      recceMode: 'ALL',
     });
     // hoApproved (4) is a strict subset of approved (6) — never conflated.
-    expect(res.hoApproved).toBeLessThanOrEqual(res.approved);
+    expect(res.hoApproved).toBeLessThanOrEqual(res.approved as number);
   });
 });
 
@@ -722,7 +820,7 @@ describe('ApprovalService.recordsXlsx — delegates to the shared full-column re
   it('a recce stage resolves the matched outlet siteIds and hands them to the report builder (recce mode)', async () => {
     const { prisma, fns } = makePrisma();
     // The stage's matched recces resolve to a DISTINCT siteId set (the outlets the export covers).
-    fns.recce.findMany.mockResolvedValueOnce([{ siteId: 's1' }, { siteId: 's2' }]);
+    fns.recce.findMany.mockResolvedValueOnce([{ id: 'r1', siteId: 's1' }, { id: 'r2', siteId: 's1' }, { id: 'r3', siteId: 's2' }]);
     const { reports, outletExecutionXlsxStream } = makeReports();
     const svc = new ApprovalService(prisma, reports);
 
@@ -730,30 +828,32 @@ describe('ApprovalService.recordsXlsx — delegates to the shared full-column re
     const file = await svc.recordsXlsx(u, { stage: RecordsStage.RECCE });
     expect(file).toBeInstanceOf(StreamableFile);
 
-    // The siteId resolution runs against the SAME scoped recce `where` (select siteId, distinct).
+    // The resolution runs against the SAME scoped recce `where` and pulls each matched recce's id + site.
     const resolveCall = fns.recce.findMany.mock.calls[0][0];
-    expect(resolveCall.select).toEqual({ siteId: true });
-    expect(resolveCall.distinct).toEqual(['siteId']);
+    expect(resolveCall.select).toEqual({ id: true, siteId: true });
 
-    // The builder is invoked with the caller, recce mode, and the resolved siteIds set.
+    // The builder is invoked with the caller, recce mode, the resolved siteIds AND — record-strict —
+    // the matched recce ids, so the sheet is EXACTLY those recces.
     expect(outletExecutionXlsxStream).toHaveBeenCalledTimes(1);
-    const [callUser, reportQ, opts] = outletExecutionXlsxStream.mock.calls[0];
+    const [callUser, reportQ, opts] = outletExecutionXlsxStream.mock.calls[0] as any[];
     expect(callUser).toBe(u);
     expect(reportQ).toEqual({ mode: 'recce' });
     expect([...opts.siteIds!].sort()).toEqual(['s1', 's2']);
+    expect([...opts.onlyRecceIds!].sort()).toEqual(['r1', 'r2', 'r3']);
   });
 
   it('the install stage uses installed mode and resolves siteIds from the installations', async () => {
     const { prisma, fns } = makePrisma();
-    fns.installation.findMany.mockResolvedValueOnce([{ siteId: 's9' }]);
+    fns.installation.findMany.mockResolvedValueOnce([{ siteId: 's9', recceId: 'r9' }]);
     const { reports, outletExecutionXlsxStream } = makeReports();
     const svc = new ApprovalService(prisma, reports);
 
     await svc.recordsXlsx(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), { stage: RecordsStage.INSTALLED });
-    const [, reportQ, opts] = outletExecutionXlsxStream.mock.calls[0];
+    const [, reportQ, opts] = outletExecutionXlsxStream.mock.calls[0] as any[];
     expect(reportQ).toEqual({ mode: 'installed' });
     expect([...opts.siteIds!]).toEqual(['s9']);
-    expect(fns.installation.findMany.mock.calls[0][0].select).toEqual({ siteId: true });
+    expect([...opts.onlyRecceIds!]).toEqual(['r9']); // the installations' recces, record-strict
+    expect(fns.installation.findMany.mock.calls[0][0].select).toEqual({ siteId: true, recceId: true });
   });
 
   it('ASM export is TERRITORY-SCOPED (isolation): the siteId resolution query is pinned to site.asmUserId', async () => {
@@ -762,5 +862,174 @@ describe('ApprovalService.recordsXlsx — delegates to the shared full-column re
     const svc = new ApprovalService(prisma, reports);
     await svc.recordsXlsx(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), { stage: RecordsStage.RECCE });
     expect(fns.recce.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', site: { asmUserId: 'asm-7' } });
+  });
+});
+
+// ── Execution-funnel All / App / Manual toggle (FUNNEL-RECCE-MODE-TOGGLE-PLAN.md) ──────────────
+describe('ApprovalService — recceMode funnel toggle (waterfall + records)', () => {
+  it('waterfall ALL / omitted: identical queries; echoes ALL', async () => {
+    const a = makePrisma();
+    const b = makePrisma();
+    const u = user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' });
+    await new ApprovalService(a.prisma, makeReports().reports).waterfall(u);
+    const res = await new ApprovalService(b.prisma, makeReports().reports).waterfall(u, RecceModeFilter.ALL);
+    expect(b.fns.recce.count.mock.calls).toEqual(a.fns.recce.count.mock.calls);
+    expect(b.fns.installation.count.mock.calls).toEqual(a.fns.installation.count.mock.calls);
+    expect(b.fns.recce.findMany.mock.calls).toEqual(a.fns.recce.findMany.mock.calls);
+    expect(JSON.stringify(a.fns.recce.count.mock.calls)).not.toContain('recceMode');
+    expect(res.recceMode).toBe('ALL');
+  });
+
+  it('waterfall APP: every recce/install stage narrowed ON TOP of the ASM-territory pin; outlet universe untouched', async () => {
+    const { prisma, fns } = makePrisma();
+    const res = await new ApprovalService(prisma, makeReports().reports).waterfall(
+      user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), RecceModeFilter.APP,
+    );
+    const pin = { clientId: 'c1', site: { asmUserId: 'asm-7' } };
+    expect(fns.site.count.mock.calls[0][0].where).toEqual({ clientId: 'c1', asmUserId: 'asm-7' }); // D2
+    const rc = fns.recce.count.mock.calls.map((c: any[]) => c[0].where);
+    expect(rc[0]).toEqual({ ...pin, recceMode: 'APP' });
+    expect(rc[1]).toEqual({ ...pin, recceMode: 'APP', status: 'APPROVED', approvedById: { not: null } });
+    expect(rc[2]).toEqual({ ...pin, recceMode: 'APP', status: 'APPROVED', hoReviewStatus: 'APPROVED' });
+    expect(rc[3]).toEqual({ ...pin, status: 'APPROVED', hoReviewStatus: 'APPROVED', installation: null, recceMode: 'APP' });
+    const ic = fns.installation.count.mock.calls.map((c: any[]) => c[0].where);
+    expect(ic[0]).toEqual({ ...pin, recce: { recceMode: 'APP' } });
+    expect(ic[1]).toEqual({ ...pin, recce: { recceMode: 'APP' }, status: 'AUDIT_APPROVED' });
+    // Distinct-outlet coverage (% tiles inside the Recce / Installed cards) is narrowed too.
+    expect(fns.recce.findMany.mock.calls[0][0].where).toEqual({ ...pin, recceMode: 'APP' });
+    expect(fns.installation.findMany.mock.calls[0][0].where).toEqual({ ...pin, recce: { recceMode: 'APP' } });
+    expect(res.recceMode).toBe('APP');
+  });
+
+  it('waterfall MANUAL: ASM-approved is null (N/A — matches summary), no ASM-approved count issued', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.recce.count.mockResolvedValue(5);
+    const res = await new ApprovalService(prisma, makeReports().reports).waterfall(
+      user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), RecceModeFilter.MANUAL,
+    );
+    expect(res.approved).toBeNull();
+    expect(res.recceMode).toBe('MANUAL');
+    expect(fns.recce.count.mock.calls.some((c: any[]) => 'approvedById' in c[0].where)).toBe(false);
+    // Other stages are still counted (narrowed to MANUAL).
+    expect(res.recced).toBe(5);
+    expect(res.hoApproved).toBe(5);
+    // Under APP / ALL it stays a number.
+    const app = makePrisma();
+    expect(typeof (await new ApprovalService(app.prisma, makeReports().reports).waterfall(user({}), RecceModeFilter.APP)).approved).toBe('number');
+  });
+
+  it('records: ho-approved narrows by recceMode; installed by recce.recceMode; outlets IGNORE it (D2)', async () => {
+    const asm = user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' });
+    const r = makePrisma();
+    await new ApprovalService(r.prisma, makeReports().reports).records(asm, { stage: RecordsStage.HO_APPROVED, recceMode: RecceModeFilter.MANUAL });
+    expect(r.fns.recce.findMany.mock.calls[0][0].where).toEqual({
+      clientId: 'c1', site: { asmUserId: 'asm-7' }, status: 'APPROVED', hoReviewStatus: 'APPROVED', recceMode: 'MANUAL',
+    });
+    expect(r.fns.recce.count.mock.calls[0][0].where).toEqual(r.fns.recce.findMany.mock.calls[0][0].where);
+
+    const i = makePrisma();
+    await new ApprovalService(i.prisma, makeReports().reports).records(asm, { stage: RecordsStage.INSTALLED, recceMode: RecceModeFilter.APP });
+    expect(i.fns.installation.findMany.mock.calls[0][0].where).toEqual({
+      clientId: 'c1', site: { asmUserId: 'asm-7' }, recce: { recceMode: 'APP' },
+    });
+
+    const o = makePrisma();
+    await new ApprovalService(o.prisma, makeReports().reports).records(asm, { stage: RecordsStage.OUTLETS, recceMode: RecceModeFilter.APP });
+    expect(o.fns.site.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', asmUserId: 'asm-7' });
+  });
+
+  it('records.xlsx honours recceMode through the shared plan', async () => {
+    const { prisma, fns } = makePrisma();
+    const { reports } = makeReports();
+    await new ApprovalService(prisma, reports).recordsXlsx(
+      user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), { stage: RecordsStage.RECCE, recceMode: RecceModeFilter.APP },
+    );
+    expect(fns.recce.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', recceMode: 'APP' });
+  });
+
+  it('RecordsQueryDto: recceMode=foo → validation error (400); valid values pass', async () => {
+    const bad = await validate(plainToInstance(RecordsQueryDto, { stage: 'recce', recceMode: 'foo' }));
+    expect(bad.map((e) => e.property)).toContain('recceMode');
+    for (const ok of [undefined, 'ALL', 'APP', 'MANUAL']) {
+      expect(await validate(plainToInstance(RecordsQueryDto, { stage: 'recce', recceMode: ok }))).toHaveLength(0);
+    }
+  });
+});
+
+// ── D5: an HO-rejected-then-recaptured APP recce keeps approvedById but stays OUT of the ASM lane ──
+describe('ApprovalService — D5: SUBMITTED + approvedById (re-captured after HO reject) is never ASM work', () => {
+  // The ASM-lane queries are EVALUATED against a real in-memory dataset (not compared literal-to-literal),
+  // so these prove the actual query the service builds excludes a re-captured recce.
+  const asm7Site = { id: 's1', clientId: 'c1', asmUserId: 'asm-7', code: 'S1', name: 'S1', town: null, vendor: null };
+  const recaptured = mkRecce({ id: 'rRecap', site: asm7Site, status: 'SUBMITTED', recceMode: 'APP', hoReviewStatus: 'PENDING', approvedById: 'asm-1' });
+  const genuine = mkRecce({ id: 'rAsm', site: { ...asm7Site, id: 's2' }, status: 'SUBMITTED', recceMode: 'APP', hoReviewStatus: 'NONE' });
+
+  it('listQueue: the ACTUAL ASM-queue query returns the genuine ASM-pending recce and NOT the re-captured one (approvedById + PENDING)', async () => {
+    const mem = makeMemPrisma({ recces: [recaptured, genuine] });
+    const res = await new ApprovalService(mem.prisma, makeReports().reports).listQueue(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), {});
+    expect(res.items.map((i) => i.id)).toEqual(['rAsm']);
+    expect(res.total).toBe(1);
+  });
+
+  it('bulkApprove + approve: a re-captured recce is never a candidate (NOT_FOUND / 404), even though it carries approvedById', async () => {
+    const mem = makeMemPrisma({ recces: [recaptured, genuine] });
+    const svc = new ApprovalService(mem.prisma, makeReports().reports);
+    const asm = user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' });
+    const res = await svc.bulkApprove(asm, { ids: ['rRecap'] });
+    expect(res).toMatchObject({ approvedCount: 0, skipped: [{ id: 'rRecap', reason: 'NOT_FOUND' }] });
+    await expect(svc.approve(asm, 'rRecap')).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('ASM-approved records: a SUBMITTED re-capture carrying approvedById is NOT listed as ASM-approved (needs status APPROVED)', async () => {
+    const approved = mkRecce({ id: 'rOk', site: asm7Site, status: 'APPROVED', recceMode: 'APP', hoReviewStatus: 'APPROVED', approvedById: 'asm-1' });
+    const mem = makeMemPrisma({ recces: [recaptured, approved] });
+    const res = await new ApprovalService(mem.prisma, makeReports().reports).records(
+      user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), { stage: RecordsStage.ASM_APPROVED },
+    );
+    expect(res.items.map((i) => i.id)).toEqual(['rOk']);
+    expect(res.total).toBe(1);
+  });
+});
+
+// ── Audit fix: the records Excel is RECORD-STRICT — its row count equals the list total ──────────
+describe('ApprovalService.recordsXlsx — row count equals the on-screen list total (every stage × mode)', () => {
+  // s1: an ASM-approved+HO-approved+installed APP recce, an HO-approved MANUAL (not installed), and a
+  //     MANUAL awaiting HO. s2: an HO-approved+installed MANUAL and an ASM-rejected APP recce.
+  // Without record-strict filtering every recce at a matched outlet becomes a row (the dev bug:
+  // ho-approved MANUAL list 12 vs Excel 17).
+  const s1 = { id: 's1', clientId: 'c1', asmUserId: 'asm-7', code: 'S1', name: 'One', town: null, vendor: null };
+  const s2 = { id: 's2', clientId: 'c1', asmUserId: 'asm-7', code: 'S2', name: 'Two', town: null, vendor: null };
+  const rA = mkRecce({ id: 'rA', site: s1, recceMode: 'APP', status: 'APPROVED', hoReviewStatus: 'APPROVED', approvedById: 'asm-7', installed: 'iA' });
+  const rM1 = mkRecce({ id: 'rM1', site: s1, recceMode: 'MANUAL', status: 'APPROVED', hoReviewStatus: 'APPROVED' });
+  const rM2 = mkRecce({ id: 'rM2', site: s1, recceMode: 'MANUAL', status: 'SUBMITTED', hoReviewStatus: 'PENDING' });
+  const rM3 = mkRecce({ id: 'rM3', site: s2, recceMode: 'MANUAL', status: 'APPROVED', hoReviewStatus: 'APPROVED', installed: 'iM3' });
+  const rB = mkRecce({ id: 'rB', site: s2, recceMode: 'APP', status: 'REJECTED', hoReviewStatus: 'NONE' });
+  const all = [rA, rM1, rM2, rM3, rB];
+
+  const stages = [RecordsStage.RECCE, RecordsStage.ASM_APPROVED, RecordsStage.HO_APPROVED, RecordsStage.PENDING_INSTALL, RecordsStage.INSTALLED];
+  const modes = [undefined, RecceModeFilter.ALL, RecceModeFilter.APP, RecceModeFilter.MANUAL];
+
+  for (const stage of stages) {
+    for (const recceMode of modes) {
+      it(`${stage} × ${recceMode ?? 'omitted'}: Excel data rows === list total`, async () => {
+        const mem = makeMemPrisma({ recces: all });
+        // A REAL ReportsService over the same in-memory data — the actual outlet-execution row builder.
+        const reports = new ReportsService(mem.prisma, {} as never, {} as never);
+        const svc = new ApprovalService(mem.prisma, reports);
+        const u = user({ role: 'CLIENT_ADMIN', clientId: 'c1' });
+        const list = await svc.records(u, { stage, recceMode, limit: 200 });
+        const rows = await readStreamedRows(await svc.recordsXlsx(u, { stage, recceMode }));
+        expect(rows.length - 1).toBe(list.total); // minus the header row
+      });
+    }
+  }
+
+  it('sanity: ho-approved × MANUAL is 2 records (rM1, rM3) and the Excel has exactly 2 rows, not every recce at s1/s2', async () => {
+    const mem = makeMemPrisma({ recces: all });
+    const svc = new ApprovalService(mem.prisma, new ReportsService(mem.prisma, {} as never, {} as never));
+    const u = user({ role: 'CLIENT_ADMIN', clientId: 'c1' });
+    const q = { stage: RecordsStage.HO_APPROVED, recceMode: RecceModeFilter.MANUAL };
+    expect((await svc.records(u, q)).total).toBe(2);
+    expect((await readStreamedRows(await svc.recordsXlsx(u, q))).length - 1).toBe(2);
   });
 });

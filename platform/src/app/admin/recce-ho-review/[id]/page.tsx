@@ -59,11 +59,18 @@ export default function RecceHoReviewDetailPage({ params }: { params: Promise<{ 
   // Advisory pre-flight lookup: the typed Outlet ID resolves to a DIFFERENT existing outlet.
   const [idInUseName, setIdInUseName] = useState<string | null>(null);
 
-  useEffect(() => {
-    let cancelled = false;
+  // Navigating to another id resets the view to loading (adjusted during render; the initial
+  // state already covers the first load).
+  const [prevId, setPrevId] = useState(id);
+  if (prevId !== id) {
+    setPrevId(id);
     setLoading(true);
     setError(null);
     setGone(false);
+  }
+
+  useEffect(() => {
+    let cancelled = false;
     fetchHoRecce(id).then((res) => {
       if (cancelled) return;
       if (res.success) {
@@ -90,11 +97,13 @@ export default function RecceHoReviewDetailPage({ params }: { params: Promise<{ 
   // a DIFFERENT outlet than this recce's own. Only for manual recces; skipped when the id equals
   // the recce's current code (that's this outlet itself).
   const lookupSeq = useRef(0);
+  const shouldLookup = !!isManual && trimmedOutletId !== '' && trimmedOutletId !== (item?.outletId ?? '');
+  // No lookup applies → clear any warning (adjusted during render; guarded so it converges).
+  if (!shouldLookup && idInUseName !== null) {
+    setIdInUseName(null);
+  }
   useEffect(() => {
-    if (!isManual || trimmedOutletId === '' || trimmedOutletId === (item?.outletId ?? '')) {
-      setIdInUseName(null);
-      return;
-    }
+    if (!shouldLookup) return;
     const seq = ++lookupSeq.current;
     const t = setTimeout(async () => {
       const res = await lookupSiteByOutletId(trimmedOutletId);
@@ -106,7 +115,7 @@ export default function RecceHoReviewDetailPage({ params }: { params: Promise<{ 
       }
     }, 400);
     return () => clearTimeout(t);
-  }, [isManual, trimmedOutletId, item?.outletId, item?.site.id]);
+  }, [shouldLookup, isManual, trimmedOutletId, item?.outletId, item?.site.id]);
 
   const siteLabel = item ? `${item.site.name} (${item.site.code})` : 'this recce';
 

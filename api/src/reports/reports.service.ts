@@ -26,6 +26,7 @@ import { istDateLabel, istDateOnlyUtc, istHour } from './reports.time';
 import { UpdateEmailReportsConfigDto } from './dto/update-email-reports-config.dto';
 import { ListOutletReportDto } from './dto/list-outlet-report.dto';
 import { tenantScope, vendorScope } from '../common/tenant-scope';
+import { ASM_REJECTED_WHERE } from '../common/asm-rejected';
 import { streamXlsx, type HyperlinkCell } from '../common/xlsx';
 import type { Readable } from 'node:stream';
 import {
@@ -42,8 +43,16 @@ const OUTLET_EXPORT_BATCH = 1_000;
 
 /** The header band colour (a clean brand-ish green) for the Recce Report PPT slides. */
 const PPTX_HEADER_GREEN = '1F7A3D';
-/** Max outlets per PPT export (owner spec) — keeps full-res base64 images bounded in memory. */
-const PPTX_MAX_OUTLETS = 3;
+/**
+ * Max outlets per PPT export (owner spec; raised 3 → 20 on 2026-11-07). Keeps the in-memory deck of
+ * downscaled, quality-75 base64 JPEGs bounded (a 20-outlet deck measured ~2.5 MB).
+ */
+export const PPTX_MAX_OUTLETS = 20;
+/**
+ * JPEG quality for embedded slide photos. jimp's encoder defaults to 100; 75 measured ~4× smaller
+ * decks at the same build time with no visible loss on a slide.
+ */
+export const PPTX_JPEG_QUALITY = 75;
 /**
  * Longest-side cap (px) for an embedded recce photo. Phone photos are multi-thousand-px; downscaling
  * to this before the JPEG re-encode bounds each slide's image bytes (and peak memory) for EVERY
@@ -604,8 +613,18 @@ export class ReportsService {
           hoReviewedAt: { gte: since24h },
         },
       }),
+      // Recces rejected in the last 24h, each keyed on ITS OWN decision time: an ASM rejection
+      // (APP + REJECTED + hoReviewStatus NONE — terminal, D6) by the ASM `reviewedAt`, PLUS an HO
+      // rejection (hoReviewStatus REJECTED) by `hoReviewedAt`. An HO-rejected recce keeps its ASM
+      // `reviewedAt` (D5), so keying it on that would count an HO rejection via the ASM date.
       this.prisma.recce.count({
-        where: { clientId, status: 'REJECTED', reviewedAt: { gte: since24h } },
+        where: {
+          clientId,
+          OR: [
+            { ...ASM_REJECTED_WHERE, reviewedAt: { gte: since24h } },
+            { status: 'REJECTED', hoReviewStatus: 'REJECTED', hoReviewedAt: { gte: since24h } },
+          ],
+        },
       }),
     ]);
 
@@ -942,7 +961,7 @@ export class ReportsService {
   // ── Recce Report PowerPoint export (owner spec 2026-10-24) ──────────────────────────
 
   /**
-   * GET /v1/reports/outlet-execution.pptx — a PowerPoint with ONE SLIDE PER OUTLET (1–3 outlets).
+   * GET /v1/reports/outlet-execution.pptx — a PowerPoint with ONE SLIDE PER OUTLET (1–PPTX_MAX_OUTLETS, i.e. 1–20 outlets).
    * Each slide has a wide green header band (identity + "(W X H) - date - GPS", GPS linking to Google
    * Maps) and, on the LEFT, the recce element photo(s) at natural aspect with the element-placement
    * box drawn as a thin green rectangle mapped from the stored markup. The right half is left as the
@@ -951,7 +970,8 @@ export class ReportsService {
    * Tenant-scoped like the rest of the report (a CLIENT_ADMIN / assumed operator is pinned to their
    * tenant; an un-assumed GIFSY_ADMIN is platform-wide). Photo bytes are read SERVER-SIDE through the
    * same media/storage driver the `/v1/media/view` endpoint uses (never an HTTP call to our own API),
-   * embedded as base64 JPEG. Bounded memory: capped at 3 outlets × ≤2 elements of full-res images.
+   * embedded as base64 JPEG (quality PPTX_JPEG_QUALITY). Bounded memory: capped at PPTX_MAX_OUTLETS
+   * slides × ≤2 elements (×2 photos in installed mode) of downscaled (≤PPTX_IMG_MAX_PX) images.
    */
   async outletExecutionPptx(
     user: JwtPayload,
@@ -997,16 +1017,16 @@ export class ReportsService {
 
     // Order the slides by the caller's requested code order (nice UX); a platform-wide GIFSY read can
     // match the same code in >1 tenant, so there may be more than `codes.length` sites — keep them all
-    // (still bounded: ≤3 codes, images fetched + released one element at a time).
+    // (still bounded: ≤PPTX_MAX_OUTLETS codes, images fetched + released one element at a time).
     const ordered: RepSite[] = [];
     for (const code of codes) {
       for (const s of sites) if (s.code === code) ordered.push(s);
     }
 
     // Bound the RESULTING sites, not just the codes: an un-assumed GIFSY platform-wide read can match
-    // the same code in >1 tenant (Site.code is unique only per tenant), so 3 codes could resolve to
-    // many sites. Cap to PPTX_MAX_OUTLETS in the deterministic (requested-code, then code+id) order
-    // above so a platform-wide export can never materialise more than 3 slides.
+    // the same code in >1 tenant (Site.code is unique only per tenant), so N codes could resolve to
+    // more than N sites. Cap to PPTX_MAX_OUTLETS in the deterministic (requested-code, then code+id)
+    // order above so a platform-wide export can never materialise more than PPTX_MAX_OUTLETS slides.
     const capped = ordered.slice(0, PPTX_MAX_OUTLETS);
 
     const pptx = new PptxGenJS();
@@ -1021,13 +1041,13 @@ export class ReportsService {
   }
 
   /**
-   * Parse + validate the `outletCodes` query (comma-separated). 1–3 distinct non-empty codes, else a
-   * 400 with the owner's exact message. De-dupes (case-sensitively — outlet codes are exact keys).
+   * Parse + validate the `outletCodes` query (comma-separated). 1–PPTX_MAX_OUTLETS distinct non-empty
+   * codes, else a 400 with the owner's message. De-dupes (case-sensitively — outlet codes are exact keys).
    */
   private parsePptxOutletCodes(raw: string | undefined): string[] {
     const codes = [...new Set((raw ?? '').split(',').map((c) => c.trim()).filter(Boolean))];
     if (codes.length < 1 || codes.length > PPTX_MAX_OUTLETS) {
-      throw new BadRequestException('Select 1–3 outlets for a PPT export.');
+      throw new BadRequestException(`Select 1–${PPTX_MAX_OUTLETS} outlets for a PPT export.`);
     }
     return codes;
   }
@@ -1171,9 +1191,9 @@ export class ReportsService {
       const outW = img.bitmap.width;
       const outH = img.bitmap.height;
       // Re-encode to JPEG so the embedded image is always a PowerPoint-supported format (webp/gif are
-      // normalised away), at the (possibly downscaled) size.
+      // normalised away), at the (possibly downscaled) size and PPTX_JPEG_QUALITY (not jimp's 100).
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const jpeg: Buffer = await (img as any).getBuffer('image/jpeg');
+      const jpeg: Buffer = await (img as any).getBuffer('image/jpeg', { quality: PPTX_JPEG_QUALITY });
       return { dataUrl: `data:image/jpeg;base64,${jpeg.toString('base64')}`, natW: outW, natH: outH };
     } catch (e) {
       this.logger.warn(`pptx: could not embed photo ${key}: ${this.reason(e)}`);

@@ -21,11 +21,19 @@ vi.mock('next/navigation', () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
 }));
 
-// A saved per-device RS filter is present so the list renders without interaction.
+// A saved per-device RS filter is present so the list renders without interaction (tests may
+// swap `saved.value`, e.g. to a stale out-of-scope RS).
+const { saved, clearOutletFilterMock } = vi.hoisted(() => ({
+  saved: { value: { rsCode: 'RS1', beatNames: [] as string[] } as null | { rsCode: string; beatNames: string[] } },
+  clearOutletFilterMock: vi.fn(),
+}));
 vi.mock('@/lib/field/outlet-filter', () => ({
-  getOutletFilter: () => ({ rsCode: 'RS1', beatNames: [] }),
+  getOutletFilter: () => saved.value,
   setOutletFilter: vi.fn(),
-  clearOutletFilter: vi.fn(),
+  clearOutletFilter: () => {
+    clearOutletFilterMock();
+    saved.value = null;
+  },
 }));
 
 const { apiGet } = vi.hoisted(() => ({ apiGet: vi.fn() }));
@@ -42,6 +50,8 @@ const SITES = [
 
 beforeEach(() => {
   geoState.coords = null;
+  saved.value = { rsCode: 'RS1', beatNames: [] };
+  clearOutletFilterMock.mockReset();
   apiGet.mockReset();
   apiGet.mockImplementation((url: string) => {
     if (url.includes('/filter-options/rs-codes'))
@@ -81,5 +91,28 @@ describe('SitesPage — distance sort', () => {
     expect(screen.queryByTestId('sort-geo-hint')).toBeNull();
     // Distance chips are shown on the cards when a fix exists (C ~120 km, A ~1150 km).
     expect(screen.getAllByText(/km$/).length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+// Lint-fix regression (react-hooks/set-state-in-effect): the saved-filter pre-fill moved to lazy
+// initial state and the stale-RS drop moved from an effect into the RS-options load callback.
+describe('SitesPage — saved RS/Beat filter', () => {
+  it('restores the saved RS and loads its beats on mount', async () => {
+    await act(async () => {
+      render(<SitesPage />);
+    });
+    expect(await screen.findByText('Aaa Store')).toBeInTheDocument();
+    expect(apiGet).toHaveBeenCalledWith(expect.stringContaining('/filter-options/beats'));
+    expect(clearOutletFilterMock).not.toHaveBeenCalled();
+  });
+
+  it('drops a saved RS that is no longer in the vendor’s scope once RS options load', async () => {
+    saved.value = { rsCode: 'RS9', beatNames: ['B1'] };
+    await act(async () => {
+      render(<SitesPage />);
+    });
+    expect(await screen.findByText('Pick your RS to see your outlets')).toBeInTheDocument();
+    expect(clearOutletFilterMock).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('Aaa Store')).toBeNull();
   });
 });

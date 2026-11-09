@@ -5,7 +5,12 @@
  * each a marked photo + dimensions). The backend `GET /v1/recce` list is already vendor-scoped
  * AND submitter-scoped (a VENDOR_FIELD login only ever sees its OWN recces). The workflow is:
  *
- *   SUBMITTED → (ASM) APPROVED → installation   |   SUBMITTED → (ASM) REJECTED → re-capture
+ *   SUBMITTED → (ASM) APPROVED → (HO) APPROVED → installation
+ *   SUBMITTED → (HO) REJECTED  → re-capture (straight back to HO)
+ *   SUBMITTED → (ASM) REJECTED → TERMINAL for the APP flow ("App recce rejected by ASM (final)",
+ *                                 D6 of FUNNEL-RECCE-MODE-TOGGLE-PLAN.md): no re-capture and no new
+ *                                 APP recce at that outlet (`asmRejectedFinal`; the API 409s).
+ *                                 MANUAL recces at the outlet are unaffected.
  *
  * A REJECTED recce is NOT re-created with a fresh `POST /v1/recce` (that returns 409 — one live
  * recce per site); it is re-captured via `POST /v1/recce/:id/resubmit` with the fresh POSM
@@ -70,12 +75,19 @@ export interface RecceListRow {
   capturedAt: string | null;
   receivedAt: string;
   rejectionReasonCode: RejectReasonCode | null;
+  /** The ASM's free-text rejection note, when the list payload carries it (optional). */
+  rejectionReason?: string | null;
   /** HO's rejection reason — set only when HO sent the recce back (hoReviewStatus === 'REJECTED'). */
   hoRejectionReasonCode: RejectReasonCode | null;
   /** The recce's installation status (SUBMITTED / AUDIT_APPROVED / AUDIT_REJECTED), or null when it
    *  has never been installed. Non-null ⇒ the install job is done, so My Work drops it from
    *  "Ready to install" (a second submit 409s — see classifyRecce). */
   installStatus: string | null;
+  /**
+   * D6 (FUNNEL-RECCE-MODE-TOGGLE-PLAN.md): true only for the ASM-rejected APP recce itself — TERMINAL,
+   * no re-capture (manual recces are always false). Optional: an older payload omits it (→ false).
+   */
+  asmRejectedFinal?: boolean;
 }
 
 /** The `GET /v1/recce` envelope payload (already unwrapped by the api-client). */
@@ -122,6 +134,22 @@ export interface RecceDetail {
   hoRejectionReasonCode: RejectReasonCode | null;
   hoRejectionReason: string | null;
   posms: RecceDetailPosm[];
+  /** D6: true only for the ASM-rejected APP recce itself — terminal (no re-capture). Manual → false. */
+  asmRejectedFinal?: boolean;
+}
+
+/** Badge copy for an outlet whose APP flow is closed by a final ASM rejection (D6). */
+export const ASM_REJECTED_FINAL_LABEL = 'App recce rejected by ASM (final)';
+
+/** Short chip form of the badge (list rows); the full label goes in its aria-label. */
+export const ASM_REJECTED_FINAL_CHIP = 'ASM rejected (final)';
+
+/**
+ * True when a failed APP recce create/resubmit is the D6 refusal (409 with the API's "Rejected by
+ * ASM — this is final; no further app recces at this outlet." message). Pure — unit-tested.
+ */
+export function isAsmRejectedFinalError(res: { status?: number; error?: string }): boolean {
+  return res.status === 409 && /rejected by asm/i.test(res.error ?? '');
 }
 
 // ── API edge ────────────────────────────────────────────────────────────────
@@ -196,9 +224,35 @@ export function fetchRecce(id: string) {
 }
 
 /** The `GET /v1/recce/for-site/:siteId` resolver payload: the single REJECTED recce this user may resubmit, or null. */
+/** The ASM's terminal rejection of the outlet's APP recce (D6), as carried by `for-site`. */
+export interface AsmRejectionInfo {
+  reasonCode?: RejectReasonCode | null;
+  reason?: string | null;
+  rejectedAt?: string | null;
+}
+
+/**
+ * The ASM rejection reason for display: BOTH the code label and the ASM's free-text note when present
+ * ("Wrong outlet — Board is on the neighbouring shop"), else whichever exists; null when neither.
+ */
+export function asmRejectionReasonText(
+  r: { reasonCode?: RejectReasonCode | null; reason?: string | null } | null | undefined,
+): string | null {
+  if (!r) return null;
+  const parts = [rejectionLabel(r.reasonCode ?? null), r.reason?.trim() || null].filter((x): x is string => !!x);
+  return parts.length ? parts.join(' — ') : null;
+}
+
 export interface RecceForSiteResult {
   /** The REJECTED recce for this site the current user may re-capture, or null when there is none. */
   recce: RecceDetail | null;
+  /**
+   * D6: true when the APP flow at this outlet is closed by a final ASM rejection — no re-capture and
+   * no new APP recce (manual recces are still possible). Optional: an older payload omits it (→ false).
+   */
+  asmRejectedFinal?: boolean;
+  /** D6: the ASM's rejection (reason code / free text / when), present when the app flow is closed. Optional. */
+  asmRejection?: AsmRejectionInfo | null;
 }
 
 /**
@@ -300,16 +354,25 @@ export function submitManualRecce(input: ManualRecceInput) {
  * and installation, so APPROVED splits in two: only an HO-approved recce is 'Ready to install';
  * an ASM-approved one still awaiting HO is read-only 'Awaiting HO approval'.
  *
- *   NEEDS_RECAPTURE   ← status REJECTED (ASM or HO sent it back)              — rep re-captures
- *   READY_TO_INSTALL  ← status APPROVED && hoReviewStatus APPROVED            — rep can start install
- *   AWAITING_HO       ← status APPROVED && hoReviewStatus !== APPROVED, OR    — read-only
- *                       a SUBMITTED MANUAL recce (no ASM stage — straight to HO)
- *   AWAITING_ASM      ← status SUBMITTED on an APP recce                      — read-only
+ *   NEEDS_RECAPTURE    ← status REJECTED, re-capturable (HO sent it back)      — rep re-captures
+ *   READY_TO_INSTALL   ← status APPROVED && hoReviewStatus APPROVED           — rep can start install
+ *   AWAITING_HO        ← status APPROVED && hoReviewStatus !== APPROVED, OR   — read-only
+ *                        a SUBMITTED recce already at HO (hoReviewStatus PENDING: a MANUAL recce, or
+ *                        an HO-rejected re-capture that went straight back to HO)
+ *   AWAITING_ASM       ← status SUBMITTED on an APP recce not yet at HO        — read-only
+ *   ASM_REJECTED_FINAL ← the ASM-rejected APP recce itself (`asmRejectedFinal`, D6) — read-only;
+ *                        the only action offered is a MANUAL recce at the outlet
  */
 // 'INSTALLED' is a terminal classification for a recce that already has an installation submitted.
 // It is intentionally NOT in RECCE_GROUP_ORDER, so groupRecces DROPS it from the My Work screen
 // (the rep's install job is done; a second submit would 409).
-export type RecceGroupKey = 'NEEDS_RECAPTURE' | 'READY_TO_INSTALL' | 'AWAITING_HO' | 'AWAITING_ASM' | 'INSTALLED';
+export type RecceGroupKey =
+  | 'NEEDS_RECAPTURE'
+  | 'READY_TO_INSTALL'
+  | 'AWAITING_HO'
+  | 'AWAITING_ASM'
+  | 'ASM_REJECTED_FINAL'
+  | 'INSTALLED';
 
 /**
  * Group order for the My Work list — action-priority first: re-capture needs the rep, then
@@ -321,6 +384,9 @@ export const RECCE_GROUP_ORDER: RecceGroupKey[] = [
   'READY_TO_INSTALL',
   'AWAITING_HO',
   'AWAITING_ASM',
+  // Terminal + read-only (D6) — last: nothing to do in the app flow, but the rep must SEE it (the
+  // outlet has left "Recce to do"), with a manual-recce path.
+  'ASM_REJECTED_FINAL',
 ];
 
 /** Short labels for each group (the My Work section headings). */
@@ -329,6 +395,7 @@ export const RECCE_GROUP_LABELS: Record<RecceGroupKey, string> = {
   READY_TO_INSTALL: 'Ready to install',
   AWAITING_HO: 'Awaiting HO approval',
   AWAITING_ASM: 'Awaiting ASM approval',
+  ASM_REJECTED_FINAL: 'App recce rejected by ASM (final)',
   // Never rendered (not in RECCE_GROUP_ORDER) — present only to satisfy the exhaustive Record type.
   INSTALLED: 'Submitted for installation',
 };
@@ -348,9 +415,12 @@ export interface RecceGroup {
  * recce (ASM or HO sent it back, APP or MANUAL alike) needs re-capture. Pure — unit-tested.
  */
 export function classifyRecce(
-  r: Pick<RecceListRow, 'status' | 'hoReviewStatus' | 'recceMode'> & { installStatus?: string | null },
+  r: Pick<RecceListRow, 'status' | 'hoReviewStatus' | 'recceMode'> & {
+    installStatus?: string | null;
+    asmRejectedFinal?: boolean;
+  },
 ): RecceGroupKey {
-  if (r.status === 'REJECTED') return 'NEEDS_RECAPTURE';
+  if (r.status === 'REJECTED') return r.asmRejectedFinal === true ? 'ASM_REJECTED_FINAL' : 'NEEDS_RECAPTURE';
   if (r.status === 'APPROVED') {
     if (r.hoReviewStatus === 'APPROVED') {
       // Already submitted for installation → DONE for the rep (a second submit 409s). Classify it
@@ -359,8 +429,9 @@ export function classifyRecce(
     }
     return 'AWAITING_HO';
   }
-  // SUBMITTED: a manual recce has no ASM stage — it waits on Head-Office, not the ASM.
-  return r.recceMode === 'MANUAL' ? 'AWAITING_HO' : 'AWAITING_ASM';
+  // SUBMITTED: a manual recce has no ASM stage, and an HO-rejected re-capture goes straight back to
+  // HO (hoReviewStatus PENDING) — both wait on Head-Office, not the ASM.
+  return r.recceMode === 'MANUAL' || r.hoReviewStatus === 'PENDING' ? 'AWAITING_HO' : 'AWAITING_ASM';
 }
 
 /**

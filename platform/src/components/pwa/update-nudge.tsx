@@ -23,19 +23,23 @@ const POLL_MS = 5 * 60 * 1000; // every 5 minutes + on tab focus
 export function UpdateNudge() {
   const [stale, setStale] = useState(false);
 
-  // Stable identity (no deps) so the effect below arms polling exactly once.
-  const check = useCallback(async () => {
-    try {
-      const res = await fetch('/version', { cache: 'no-store' });
-      if (!res.ok) return;
-      const data = (await res.json()) as { buildId?: string };
-      const server = data?.buildId;
-      // Only nudge on a real, different, non-"dev" server build id (dev has no stable id).
-      if (server && server !== 'dev' && server !== LOADED_BUILD_ID) setStale(true);
-    } catch {
-      /* offline / transient — try again next tick */
-    }
-  }, []);
+  // Stable identity (no deps) so the effect below arms polling exactly once. State is only set
+  // in the promise callback (asynchronously), never synchronously when the effect calls it.
+  const check = useCallback(
+    () =>
+      fetch('/version', { cache: 'no-store' })
+        .then(async (res) => {
+          if (!res.ok) return;
+          const data = (await res.json()) as { buildId?: string };
+          const server = data?.buildId;
+          // Only nudge on a real, different, non-"dev" server build id (dev has no stable id).
+          if (server && server !== 'dev' && server !== LOADED_BUILD_ID) setStale(true);
+        })
+        .catch(() => {
+          /* offline / transient — try again next tick */
+        }),
+    [],
+  );
 
   useEffect(() => {
     if (stale) return; // decision made — tear the poller down and never re-arm it

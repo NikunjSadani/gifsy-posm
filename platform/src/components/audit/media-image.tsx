@@ -135,10 +135,12 @@ export function Lightbox({
   const [errored, setErrored] = useState(false);
   const open = !!src;
 
-  // Reset the error state whenever a new photo is shown.
-  useEffect(() => {
+  // Reset the error state whenever a new photo is shown (adjusted during render, not in an effect).
+  const [prevSrc, setPrevSrc] = useState(src);
+  if (prevSrc !== src) {
+    setPrevSrc(src);
     setErrored(false);
-  }, [src]);
+  }
 
   // Escape-to-close (unconditional — the lightbox has no in-flight action to guard).
   useEffect(() => {

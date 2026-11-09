@@ -4,7 +4,8 @@ import { plainToInstance } from 'class-transformer';
 import { Prisma } from '@prisma/client';
 import * as XLSX from 'xlsx';
 import type { Readable } from 'node:stream';
-import { ReportsService } from './reports.service';
+import { Jimp } from 'jimp';
+import { ReportsService, PPTX_JPEG_QUALITY, PPTX_MAX_OUTLETS } from './reports.service';
 import { CURATED_COLUMNS, columnsForMode, type RepSite, type RepRecce } from './outlet-execution.helper';
 import { UpdateEmailReportsConfigDto } from './dto/update-email-reports-config.dto';
 import {
@@ -267,6 +268,29 @@ describe('ReportsService.computeCounts', () => {
       hoApprovedRecceLast24h: 4,
       rejectedRecceLast24h: 2,
     });
+  });
+
+  it('rejectedRecceLast24h: ASM rejections by the ASM time (reviewedAt) PLUS HO rejections by the HO time (hoReviewedAt) — an HO rejection is never counted via the ASM date', async () => {
+    const { service, fns } = makeService();
+    const now = new Date('2026-08-28T10:00:00Z');
+    const since = new Date('2026-08-27T10:00:00Z');
+    await service.computeCounts('c1', fullConfig() as never, now);
+    const rejectedCall = fns.recce.count.mock.calls.find((c: any[]) => Array.isArray(c[0].where.OR));
+    expect(rejectedCall).toBeDefined();
+    expect(rejectedCall[0].where).toEqual({
+      clientId: 'c1',
+      OR: [
+        // ASM rejection (the only REJECTED + hoReviewStatus NONE recce), by the ASM decision time.
+        { recceMode: 'APP', status: 'REJECTED', hoReviewStatus: 'NONE', reviewedAt: { gte: since } },
+        // HO rejection, by the HO decision time — never via the (older) ASM reviewedAt.
+        { status: 'REJECTED', hoReviewStatus: 'REJECTED', hoReviewedAt: { gte: since } },
+      ],
+    });
+    // No count keys "REJECTED" on reviewedAt alone any more (the old HO-via-ASM-date leak).
+    const leaky = fns.recce.count.mock.calls.find(
+      (c: any[]) => c[0].where.status === 'REJECTED' && c[0].where.reviewedAt && !c[0].where.hoReviewStatus,
+    );
+    expect(leaky).toBeUndefined();
   });
 
   it('counts pendingHoReview as ANY recce at hoReviewStatus PENDING (app/manual/resubmit), and renders the digest line', async () => {
@@ -938,27 +962,89 @@ const pptxSite = (over: Partial<RepSite> = {}): RepSite => ({
   ...over,
 });
 
+/** `n` distinct outlet codes A1..An, comma-joined (the `outletCodes` query shape). */
+const codesCsv = (n: number): string => Array.from({ length: n }, (_, i) => `A${i + 1}`).join(',');
+
 describe('ReportsService.outletExecutionPptx (validation)', () => {
+  it('caps a PPT export at 20 outlets (owner decision 2026-11-07)', () => {
+    expect(PPTX_MAX_OUTLETS).toBe(20);
+  });
+
   it('400s with the owner message when 0 outlet codes are given', async () => {
     const { service } = makeService();
     await expect(service.outletExecutionPptx(admin(), '')).rejects.toBeInstanceOf(BadRequestException);
-    await expect(service.outletExecutionPptx(admin(), undefined)).rejects.toThrow('Select 1–3 outlets for a PPT export.');
+    await expect(service.outletExecutionPptx(admin(), undefined)).rejects.toThrow('Select 1–20 outlets for a PPT export.');
   });
 
-  it('400s when more than 3 distinct outlet codes are given', async () => {
+  it('400s when 21 distinct outlet codes are given', async () => {
     const { service } = makeService();
-    await expect(service.outletExecutionPptx(admin(), 'A1,A2,A3,A4')).rejects.toThrow(
-      'Select 1–3 outlets for a PPT export.',
+    const p = service.outletExecutionPptx(admin(), codesCsv(21));
+    await expect(p).rejects.toBeInstanceOf(BadRequestException);
+    await expect(service.outletExecutionPptx(admin(), codesCsv(21))).rejects.toThrow(
+      'Select 1–20 outlets for a PPT export.',
     );
   });
 
-  it('accepts 1–3 codes (de-duped) and does not 400', async () => {
+  it('accepts 1–20 codes (de-duped) and does not 400', async () => {
     const { service, fns } = makeService();
     fns.site.findMany.mockResolvedValue([]);
     // Duplicate collapses to one distinct code → still valid; the Site query is keyed by the de-duped set.
     await expect(service.buildRecceDeck(admin(), 'A8, A8')).resolves.toBeDefined();
     expect(fns.site.findMany.mock.calls[0][0].where.code).toEqual({ in: ['A8'] });
     await expect(service.buildRecceDeck(admin(), 'A1,A2,A3')).resolves.toBeDefined();
+    // Exactly 20 distinct codes is the inclusive upper bound.
+    await expect(service.buildRecceDeck(admin(), codesCsv(20))).resolves.toBeDefined();
+    expect(fns.site.findMany.mock.calls[2][0].where.code.in).toHaveLength(20);
+    // 21 codes that de-dupe down to 20 distinct are still accepted.
+    await expect(service.buildRecceDeck(admin(), `${codesCsv(20)},A1`)).resolves.toBeDefined();
+  });
+});
+
+describe('ReportsService.buildRecceDeck (20-outlet cap + JPEG quality)', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it('builds one slide per outlet for a full 20-outlet selection', async () => {
+    const { service, fns } = makeService();
+    fns.site.findMany.mockResolvedValue(
+      Array.from({ length: 20 }, (_, i) => pptxSite({ id: `s${i + 1}`, code: `A${i + 1}`, name: `Outlet ${i + 1}` })),
+    );
+    const deck: any = await service.buildRecceDeck(admin(), codesCsv(20));
+    expect(deck.slides).toHaveLength(20);
+    // Slides follow the caller's requested code order.
+    expect(slideText(deck.slides[0])).toContain('Outlet 1');
+    expect(slideText(deck.slides[19])).toContain('Outlet 20');
+  });
+
+  it('platform-wide GIFSY read: 20 codes each matching 2 tenants still yields at most 20 slides', async () => {
+    const { service, fns } = makeService();
+    // Site.code is unique only per tenant, so an un-assumed GIFSY read can match each code twice.
+    const sites: RepSite[] = [];
+    for (let i = 1; i <= 20; i++) {
+      sites.push(pptxSite({ id: `t1-s${i}`, code: `A${i}`, name: `T1 Outlet ${i}` }));
+      sites.push(pptxSite({ id: `t2-s${i}`, code: `A${i}`, name: `T2 Outlet ${i}` }));
+    }
+    fns.site.findMany.mockResolvedValue(sites);
+    const deck: any = await service.buildRecceDeck(
+      admin({ role: 'GIFSY_ADMIN', clientId: undefined as never }),
+      codesCsv(20),
+    );
+    expect(fns.site.findMany.mock.calls[0][0].where.clientId).toBeUndefined();
+    expect(deck.slides).toHaveLength(20);
+    // Deterministic order: requested code first, both tenants' A1 before A2, … → cut at slide 20 (A10).
+    expect(slideText(deck.slides[0])).toContain('T1 Outlet 1');
+    expect(slideText(deck.slides[1])).toContain('T2 Outlet 1');
+    expect(slideText(deck.slides[19])).toContain('T2 Outlet 10');
+  });
+
+  it('re-encodes each embedded photo as JPEG at quality 75 (not jimp’s default 100)', async () => {
+    const getBuffer = jest.spyOn(Jimp.prototype as any, 'getBuffer');
+    const { service, fns } = makeService();
+    fns.site.findMany.mockResolvedValue([pptxSite()]);
+    const deck: any = await service.buildRecceDeck(admin(), 'A8');
+    expect(hasImage(deck.slides[0])).toBe(true);
+    expect(PPTX_JPEG_QUALITY).toBe(75);
+    expect(getBuffer).toHaveBeenCalledWith('image/jpeg', { quality: 75 });
+    expect(getBuffer.mock.calls.every((c) => (c[1] as any)?.quality === 75)).toBe(true);
   });
 });
 

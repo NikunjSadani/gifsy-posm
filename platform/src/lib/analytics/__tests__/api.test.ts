@@ -1,9 +1,16 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { api } from '@/lib/api-client';
 import {
   formatPct,
   conversionPct,
+  barPct,
   formatDays,
   buildFunnel,
+  fetchSummary,
+  fetchFunnelWaterfall,
+  parseRecceModeParam,
+  recceModeUrlValue,
+  funnelDrillScope,
   stageColor,
   geoFenceLabel,
   exportUrl,
@@ -17,6 +24,10 @@ import {
   type SummaryWaterfall,
   type FurthestStage,
 } from '@/lib/analytics/api';
+
+// Only the network-call tests use this; the pure-helper tests never touch the client.
+vi.mock('@/lib/api-client', () => ({ api: { get: vi.fn() } }));
+const mockGet = api.get as unknown as ReturnType<typeof vi.fn>;
 
 // ─── formatPct ──────────────────────────────────────────────────────────────
 
@@ -49,6 +60,18 @@ describe('conversionPct', () => {
   });
   it('formats through formatPct as "—" when denominator is 0', () => {
     expect(formatPct(conversionPct(0, 0))).toBe('—');
+  });
+  it('is NOT clamped at 100% (D4 — the cap hid real data)', () => {
+    expect(conversionPct(17, 15)).toBeCloseTo(113.333, 2);
+    expect(formatPct(conversionPct(17, 15))).toBe('113%');
+  });
+});
+
+describe('barPct', () => {
+  it('clamps a bar width to [0, 100] and keeps null for a 0 base', () => {
+    expect(barPct(150, 100)).toBe(100);
+    expect(barPct(40, 100)).toBe(40);
+    expect(barPct(5, 0)).toBeNull();
   });
 });
 
@@ -90,14 +113,49 @@ describe('buildFunnel', () => {
     expect(stages[5].pctOfTotal).toBe(20); // audited
   });
 
-  it('computes step-to-step conversion from the previous stage', () => {
+  it('computes step conversion from each stage’s reference stage (ALL: HO vs Recce, D4)', () => {
     const stages = buildFunnel(w);
     expect(stages[0].conversionFromPrev).toBeNull(); // first stage
     expect(stages[1].conversionFromPrev).toBe(80); // recced 80/100
     expect(stages[2].conversionFromPrev).toBe(75); // ASM approved 60/80
-    expect(stages[3].conversionFromPrev).toBeCloseTo(83.333, 2); // HO approved 50/60
+    expect(stages[3].conversionFromPrev).toBeCloseTo(62.5, 5); // HO approved 50/80 — vs Recce under ALL
     expect(stages[4].conversionFromPrev).toBe(80); // installed 40/50 (from HO approved, not ASM)
     expect(stages[5].conversionFromPrev).toBe(50); // audited 20/40
+  });
+
+  it('APP: HO "% of prev" is vs ASM approved', () => {
+    const stages = buildFunnel(w, 'APP');
+    expect(stages[3].conversionFromPrev).toBeCloseTo(83.333, 2); // 50/60
+    expect(stages[2].notApplicable).toBeUndefined();
+  });
+
+  it('MANUAL: ASM approved is n/a (not clickable data), HO is vs Recce', () => {
+    const manual: SummaryWaterfall = { totalSites: 100, recced: 2, approved: null, hoApproved: 2, installed: 1, audited: 0 };
+    const stages = buildFunnel(manual, 'MANUAL');
+    const asm = stages[2];
+    expect(asm.key).toBe('approved');
+    expect(asm.notApplicable).toBe(true);
+    expect(asm.count).toBeNull();
+    expect(asm.conversionFromPrev).toBeNull();
+    expect(asm.pctOfTotal).toBeNull();
+    expect(stages[3].conversionFromPrev).toBe(100); // HO 2 / Recce 2
+  });
+
+  it('MANUAL is decided by the MODE, not by a null count (the approval waterfall returns 0)', () => {
+    const stages = buildFunnel({ totalSites: 10, recced: 2, approved: 0, hoApproved: 2, installed: 0, audited: 0 }, 'MANUAL');
+    expect(stages[2].notApplicable).toBe(true);
+    expect(stages[2].count).toBeNull();
+  });
+
+  it('does not clamp "% of prev" but clamps the bar width (recces can exceed outlets, D1)', () => {
+    const stages = buildFunnel({ totalSites: 10, recced: 12, approved: 9, hoApproved: 11, installed: 0, audited: 0 });
+    expect(stages[1].conversionFromPrev).toBe(120); // 12 recces / 10 outlets
+    expect(stages[1].pctOfTotal).toBe(100); // bar never wider than the track
+    expect(stages[3].conversionFromPrev).toBeCloseTo(91.667, 2); // ALL: 11/12 vs Recce
+  });
+
+  it('only Total outlets is mode-independent (its drill-down never carries the mode, D2)', () => {
+    expect(buildFunnel(w, 'APP').map((s) => s.modeScoped)).toEqual([false, true, true, true, true, true]);
   });
 
   it('maps every stage to a drill-down metric — including Total outlets and HO approved', () => {
@@ -230,5 +288,79 @@ describe('toAnalyticsMediaUrl', () => {
   it('leaves an already-/api or empty path unchanged', () => {
     expect(toAnalyticsMediaUrl('/api/media/view?key=abc')).toBe('/api/media/view?key=abc');
     expect(toAnalyticsMediaUrl('')).toBe('');
+  });
+});
+
+// ─── recce-mode toggle: URL param + API query (FUNNEL-RECCE-MODE-TOGGLE-PLAN) ─────
+
+describe('parseRecceModeParam / recceModeUrlValue', () => {
+  it('parses all|app|manual case-insensitively; missing/unknown → ALL', () => {
+    expect(parseRecceModeParam('app')).toBe('APP');
+    expect(parseRecceModeParam('MANUAL')).toBe('MANUAL');
+    expect(parseRecceModeParam('all')).toBe('ALL');
+    expect(parseRecceModeParam(null)).toBe('ALL');
+    expect(parseRecceModeParam('bogus')).toBe('ALL');
+  });
+  it('serialises lower-case and drops ALL from the URL', () => {
+    expect(recceModeUrlValue('APP')).toBe('app');
+    expect(recceModeUrlValue('MANUAL')).toBe('manual');
+    expect(recceModeUrlValue('ALL')).toBeNull();
+  });
+});
+
+describe('funnelDrillScope', () => {
+  it('suffixes the title + carries the mode only for APP/MANUAL', () => {
+    expect(funnelDrillScope('Recce', 'APP')).toEqual({ title: 'Recce · App', recceMode: 'APP' });
+    expect(funnelDrillScope('Recce', 'ALL')).toEqual({ title: 'Recce' });
+    expect(funnelDrillScope('Total outlets')).toEqual({ title: 'Total outlets' });
+  });
+});
+
+describe('fetchSummary / fetchFunnelWaterfall — recceMode', () => {
+  const summary = (recceMode?: string) => ({
+    waterfall: { totalSites: 5, recced: 3, approved: null, hoApproved: 2, installed: 1, audited: 0 },
+    kpis: {}, byRecceMode: { app: 0, manual: 3 }, elementFunnels: [], manual: { openTasks: 0, pendingReview: 0 },
+    ...(recceMode ? { recceMode } : {}),
+  });
+  beforeEach(() => {
+    mockGet.mockReset();
+    mockGet.mockResolvedValue({ success: true, data: summary() });
+  });
+
+  it('omits recceMode for ALL / no option (byte-identical request)', async () => {
+    await fetchSummary();
+    expect(mockGet).toHaveBeenLastCalledWith('/api/analytics/summary');
+    await fetchSummary({ recceMode: 'ALL' });
+    expect(mockGet).toHaveBeenLastCalledWith('/api/analytics/summary');
+  });
+  it('adds ?recceMode=APP / MANUAL', async () => {
+    await fetchSummary({ recceMode: 'APP' });
+    expect(mockGet).toHaveBeenLastCalledWith('/api/analytics/summary?recceMode=APP');
+    await fetchSummary({ recceMode: 'MANUAL' });
+    expect(mockGet).toHaveBeenLastCalledWith('/api/analytics/summary?recceMode=MANUAL');
+  });
+  it('fetchFunnelWaterfall returns the mode-scoped waterfall (echo absent or matching)', async () => {
+    const res = await fetchFunnelWaterfall('MANUAL');
+    expect(res.success && res.data.approved).toBeNull();
+    mockGet.mockResolvedValueOnce({ success: true, data: summary('MANUAL') });
+    expect((await fetchFunnelWaterfall('MANUAL')).success).toBe(true);
+  });
+  it('fetchFunnelWaterfall fails loudly when the backend echoes a different mode', async () => {
+    mockGet.mockResolvedValueOnce({ success: true, data: summary('ALL') });
+    const res = await fetchFunnelWaterfall('APP');
+    expect(res.success).toBe(false);
+  });
+});
+
+describe('drill-down URLs carry recceMode', () => {
+  it('drilldownQueryString appends recceMode (APP/MANUAL) and omits ALL', () => {
+    expect(drilldownQueryString('recce', { limit: 200, recceMode: 'APP' })).toBe('?metric=recce&limit=200&recceMode=APP');
+    expect(drilldownQueryString('ho-approved', { recceMode: 'MANUAL' })).toBe('?metric=ho-approved&recceMode=MANUAL');
+    expect(drilldownQueryString('recce', { recceMode: 'ALL' })).toBe('?metric=recce');
+  });
+  it('drilldownExportUrl (Excel) carries recceMode and omits ALL', () => {
+    expect(drilldownExportUrl('installed', { recceMode: 'MANUAL' })).toContain('recceMode=MANUAL');
+    expect(drilldownExportUrl('installed', { vendorId: 'v-1', recceMode: 'APP' })).toMatch(/metric=installed&vendorId=v-1&recceMode=APP/);
+    expect(drilldownExportUrl('installed', { recceMode: 'ALL' })).not.toContain('recceMode');
   });
 });

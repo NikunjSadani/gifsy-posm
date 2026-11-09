@@ -34,14 +34,22 @@ export default function AuditQueuePage() {
   const filtersKey = JSON.stringify(filters);
 
   // Changing the filters resets to the first page (otherwise a page-3 filter could land on an
-  // empty page). The fetch effect below then refetches page 1.
-  useEffect(() => {
+  // empty page). The fetch effect below then refetches page 1. Any filter/page change or refresh
+  // also shows the spinner again. Both are adjusted during render, not inside the fetch effect.
+  const [prevFiltersKey, setPrevFiltersKey] = useState(filtersKey);
+  if (prevFiltersKey !== filtersKey) {
+    setPrevFiltersKey(filtersKey);
     setPage(1);
-  }, [filtersKey]);
+  }
+  const requestKey = `${filtersKey}|${page}|${reloadKey}`;
+  const [prevRequestKey, setPrevRequestKey] = useState(requestKey);
+  if (prevRequestKey !== requestKey) {
+    setPrevRequestKey(requestKey);
+    setLoading(true);
+  }
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
     const t = setTimeout(async () => {
       const res = await fetchAuditQueue({ ...filters, page, limit: PAGE_SIZE });
       if (cancelled) return;

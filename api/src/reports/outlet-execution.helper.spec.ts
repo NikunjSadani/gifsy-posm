@@ -264,6 +264,23 @@ describe('remarksLabel — active rejection reason(s) + stage', () => {
     expect(remarksLabel({ status: 'APPROVED', hoReviewStatus: 'APPROVED' } as RepRecce, { status: 'AUDIT_APPROVED' } as RepInstallation)).toBe('');
   });
 
+  it('HO-rejected element change (terminal, owner 2026-11-07): Remarks = HO remarks only, Audit Status = Rejected', () => {
+    // The terminal shape rejectReclassify writes: no auditor sign-off / reason, HO remarks in hoRejectionReason.
+    const inst = {
+      status: 'AUDIT_REJECTED',
+      hoReviewStatus: 'REJECTED',
+      hoRejectionReason: 'Wrong element installed',
+      rejectionReasonCode: null,
+      rejectionReason: null,
+      auditedBy: null,
+      auditedAt: null,
+    } as RepInstallation;
+    expect(remarksLabel({ status: 'APPROVED', hoReviewStatus: 'APPROVED' } as RepRecce, inst)).toBe(
+      'Install HO: Wrong element installed',
+    );
+    expect(auditStatusLabel(inst)).toBe('Rejected');
+  });
+
   it('FIX 5: an HO-stage recce reject (status REJECTED, reason in HO fields) reads "HO: …" with NO dangling "Recce:" token', () => {
     const recce = {
       status: 'REJECTED',

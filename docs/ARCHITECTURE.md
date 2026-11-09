@@ -180,9 +180,26 @@ A recce carries **two orthogonal axes**: `status ∈ {SUBMITTED, APPROVED, REJEC
 ### Recce — APP path
 1. `POST /v1/recce` → `status=SUBMITTED, recceMode=APP, hoReviewStatus=NONE`.
 2. **ASM** (queue = SUBMITTED + APP + hoReviewStatus NONE): approve → `status=APPROVED, approvedById set,
-   hoReviewStatus=PENDING`; reject → `status=REJECTED` + reason code.
+   hoReviewStatus=PENDING`; reject → `status=REJECTED` + reason code, `hoReviewStatus` left `NONE`.
+   **An ASM rejection is TERMINAL for the APP flow only** (owner D6 final, 2026-11-07): the marker `APP +
+   REJECTED + hoReviewStatus NONE` (ASM-only — an HO reject always sets `hoReviewStatus=REJECTED`) closes
+   the outlet's APP flow (`api/src/common/asm-rejected.ts`). 409 "Rejected by ASM — this is final; no
+   further app recces at this outlet." on: resubmit of that ASM-rejected APP recce, and a new APP recce at
+   the outlet. **MANUAL recces are fully unaffected** ("manual is outside the app flow"): manual create
+   (incl. resolving to that outlet by Outlet ID), manual resubmit, HO attach of a walk-in and HO approve
+   never consult the rule. The outlet leaves the field "Recce to do" (app) list (`GET /sites?pendingRecce=
+   true`, rows AND total). `asmRejectedFinal` has two meanings: on **SITE** payloads (`GET /sites` rows —
+   one batched lookup per page — `GET /sites/:id`, `GET /sites/lookup`, and the top-level flag of `GET
+   /recce/for-site/:siteId`) = "the APP flow at this outlet is closed by an ASM rejection"; on **RECCE**
+   payloads (recce detail/list, `for-site`'s `recce`) = true ONLY for the ASM-rejected APP recce itself (a
+   manual recce at that outlet → false). `for-site` never offers the ASM-rejected APP recce but still
+   returns an HO-rejected MANUAL recce at that outlet.
 3. **HO recce review** (queue = any hoReviewStatus PENDING): approve → `hoReviewStatus=APPROVED` (and
    `status=APPROVED`) — **this unlocks installation**; reject → `status=REJECTED, hoReviewStatus=REJECTED`.
+
+Drill-down funnel badge (`common/drilldown-record.ts`): a SUBMITTED recce with `hoReviewStatus=PENDING`
+(MANUAL, or an HO-rejected re-capture) is rung `HO_REVIEW_PENDING` → "HO approval pending" (only a
+SUBMITTED + NONE recce reads "ASM approval pending"); on the geo map it stays in the `RECCED` bucket.
 
 ### Recce — MANUAL path (walk-in / off-master)
 1. `POST /v1/recce/manual` → `status=SUBMITTED, recceMode=MANUAL, hoReviewStatus=PENDING` — **skips ASM
@@ -193,10 +210,14 @@ A recce carries **two orthogonal axes**: `status ∈ {SUBMITTED, APPROVED, REJEC
    approve sets both `status=APPROVED` and `hoReviewStatus=APPROVED`.
 
 ### Recce — resubmit (both modes)
-`POST /v1/recce/:id/resubmit` (only a REJECTED recce): the Element **count** is pinned (type and
-dimensions are editable and re-validated); sets `status=SUBMITTED, hoReviewStatus=PENDING, version++`,
-clears ASM + HO fields. **A resubmitted recce — APP or MANUAL — goes straight to the HO queue; it does
-not return to ASM.** (This diverged from the original design where an APP resubmit re-entered ASM.)
+`POST /v1/recce/:id/resubmit` (only an **HO-rejected** recce, APP or MANUAL — the ASM-rejected APP recce
+is terminal, see above; the status-guarded write excludes the ASM-reject marker): the Element **count** is pinned (type
+and dimensions are editable and re-validated); sets `status=SUBMITTED, hoReviewStatus=PENDING, version++`,
+clears the ASM reject reason + the HO fields, but **keeps the ASM approval (`approvedById`, `reviewedAt`)**
+(owner D5) — so once HO re-approves, the recce counts as ASM-approved again (under App, HO ⊆ ASM). **A
+resubmitted recce — APP or MANUAL — goes straight to the HO queue; it does not return to ASM** (every ASM
+lane — queue, bulk approve, approve/reject guard, reminders, "pending ASM" counts — pins
+`hoReviewStatus=NONE`, so a SUBMITTED recce carrying `approvedById` never appears there).
 
 ### Installation
 Axes: `status ∈ {SUBMITTED, AUDIT_APPROVED, AUDIT_REJECTED}` and `hoReviewStatus ∈ {NONE, PENDING,
@@ -209,6 +230,28 @@ APPROVED, REJECTED}`.
 3. **HO escalation** (only after AUDIT_REJECTED): approve → `hoReviewStatus=APPROVED` (overrides the
    reject; `status` stays `AUDIT_REJECTED`); reject → `hoReviewStatus=REJECTED` (upholds; terminal).
    "Audit Status" and "HO Approval Status" are reported as two independent facts.
+4. **Auditor element change (reclassify)** — a third axis `reclassifyStatus ∈ {NONE, PENDING, APPROVED,
+   REJECTED}`. While SUBMITTED the auditor may propose a new element type per slot (staged on
+   `InstallPosm.proposedPosmTypeId`) → `reclassifyStatus=PENDING`, status stays SUBMITTED, the audit
+   approve/reject is locked (409) and the row sits in the **install-HO queue** (kind `RECLASSIFY`).
+   - HO **apply** → commits the type to `ReccePosm` (UNIT dims cleared), `reclassifyStatus=APPROVED`,
+     status stays SUBMITTED → back in the audit queue for a final audit.
+   - HO **reject — FINAL** (owner decision 2026-11-07): HO **remarks are required** (`reason`, trimmed,
+     1–500 chars; blank → 400). One status-guarded transaction (`where reclassifyStatus=PENDING AND
+     status=SUBMITTED`, lost race → 409) clears the staged proposal (no type change) and sets
+     `reclassifyStatus=REJECTED`, `status=AUDIT_REJECTED`, `hoReviewStatus=REJECTED`, `hoReviewedById/At`,
+     `hoRejectionReason=<remarks>` — the **same terminal end state as an HO-upheld audit rejection**. It
+     deliberately does NOT write `auditedById/auditedAt/rejectionReasonCode/rejectionReason` (the auditor
+     never settled the audit), so the report's Audit Approval Date/By stay blank, Audit Status reads
+     "Rejected", Remarks reads `Install HO: <remarks>`, and the funnel/drill-downs read "Install
+     rejected". It leaves every queue and every further transition 409s (audit approve/reject/propose
+     need SUBMITTED; HO approve/reject need `hoReviewStatus=PENDING`); no re-install (one installation
+     per recce). Marker for UIs: `reclassifyRejectedFinal` (`common/reclassify-rejected.ts`: reclassify
+     REJECTED + AUDIT_REJECTED + HO REJECTED + no auditor reason code).
+
+The auditor + install-HO detail reads also return `fenceRadiusMeters` (the tenant's
+`posmCapture.geoFence.radiusMeters`, default 100 — the same source as the install capture fence); the
+consoles colour each element's recce↔install distance pill by it (≤R green, ≤2R amber, >2R red).
 
 ---
 
@@ -264,8 +307,19 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
 ### Read / reporting / config
 - **`analytics`** (floor CLIENT_ADMIN, GIFSY_ADMIN, VENDOR_HO, ASM; export drops ASM; `resolveScope`):
   `GET /analytics/{summary, vendor-scorecards, geo, records, drilldown, drilldown.xlsx, export}`.
+- **Execution-funnel All / App / Manual toggle** (`recceMode=ALL|APP|MANUAL`, optional, default ALL,
+  anything else → 400) on `GET /analytics/summary`, `/analytics/drilldown(.xlsx)`, `/approval/waterfall`,
+  `/approval/records(.xlsx)`. Recce stages AND `{recceMode}`, install stages AND `{recce:{recceMode}}`, on
+  top of the caller's scope (never widens it); ALL = byte-identical queries. The outlet universe
+  (`totalSites` / `total-outlets` / `outlets`) ignores it. `summary` filters ONLY `waterfall` (KPIs,
+  `byRecceMode`, `elementFunnels`, the analytics export stay unfiltered), echoes `recceMode`, and returns
+  `waterfall.approved: null` under MANUAL (manual recces skip ASM); `/approval/waterfall` echoes the mode
+  and likewise returns `approved: null` under MANUAL. Helper: `api/src/common/recce-mode-filter.ts`.
+  Both drill-down Excels (`/analytics/drilldown.xlsx`, `/approval/records.xlsx`) are RECORD-STRICT for the
+  status stages (`onlyRecceIds` = the matched recces / installations' recces) → Excel rows = list total.
 - **`reports`** (floor admin): `GET/PUT /reports/config`, `GET /reports/preview`, `POST /reports/send-now`
-  (throttled); Outlet Execution Report `GET /reports/outlet-execution(.xlsx/.pptx)` widened to VENDOR_HO
+  (throttled); digest "Recces rejected" = ASM rejections by `reviewedAt` + HO rejections by `hoReviewedAt`;
+  Outlet Execution Report `GET /reports/outlet-execution(.xlsx/.pptx)` widened to VENDOR_HO
   (fleet-confined). Hourly `@Cron` digest, idempotent via `EmailDigestLog`.
 - **`settings`** (floor admin): `GET/PUT /settings/capture` — per-tenant geo-fence config into
   `Client.settings.posmCapture`.

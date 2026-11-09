@@ -277,10 +277,10 @@ function InstallPosmCapture({
   // Trap focus inside the open lightbox + restore on close — matches the CameraCapture lightboxes.
   useFocusTrap(refViewerOpen, refViewerRef);
 
-  const beforeUrl = useMemo(
-    () => (posm.photo?.key ? mediaViewUrl(posm.photo.key) : null),
-    [posm.photo?.key],
-  );
+  // Read the key once so the memo's dependency is exactly what the callback uses (the compiler
+  // can't preserve a memo whose dep list is an optional-chain into a prop).
+  const beforeKey = posm.photo?.key;
+  const beforeUrl = useMemo(() => (beforeKey ? mediaViewUrl(beforeKey) : null), [beforeKey]);
 
   const captureAndUpload = async (picked: File) => {
     setError(null);

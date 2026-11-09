@@ -123,7 +123,7 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
   const [lightbox, setLightbox] = useState<{ src: string; alt: string; markup?: unknown } | null>(null);
 
   // PPT export selection — BY OUTLET CODE (a multi-recce outlet has >1 row but counts once), capped at
-  // PPTX_MAX_OUTLETS. Persisted across pages/filters so a user can gather up to 3 before exporting.
+  // PPTX_MAX_OUTLETS. Persisted across pages/filters so a user can gather up to the cap before exporting.
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const atSelectionCap = selected.size >= PPTX_MAX_OUTLETS;
   const toggleOutlet = (code: string) =>
@@ -147,11 +147,23 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
     vendorsApi.list().then((res) => { if (res.success) setVendors(res.data); });
   }, [showVendorFilter]);
 
-  useEffect(() => { setPage(1); }, [filtersKey, mode]);
+  // A filter/mode change jumps back to page 1, and any filter/mode/page change or reload shows the
+  // loading state again — both adjusted during render (not synchronously inside the fetch effect).
+  const pageResetKey = `${filtersKey}|${mode}`;
+  const [prevPageResetKey, setPrevPageResetKey] = useState(pageResetKey);
+  if (prevPageResetKey !== pageResetKey) {
+    setPrevPageResetKey(pageResetKey);
+    setPage(1);
+  }
+  const requestKey = `${pageResetKey}|${page}|${reloadKey}`;
+  const [prevRequestKey, setPrevRequestKey] = useState(requestKey);
+  if (prevRequestKey !== requestKey) {
+    setPrevRequestKey(requestKey);
+    setLoading(true);
+  }
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
     const t = setTimeout(async () => {
       const res = await fetchOutletReport({ ...filters, mode, page, limit: PAGE_SIZE });
       if (cancelled) return;
@@ -243,7 +255,7 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
           <button
             onClick={onExportPptx}
             disabled={selected.size === 0 || exportingPptx}
-            title={selected.size === 0 ? 'Select 1–3 outlets to export a PPT' : undefined}
+            title={selected.size === 0 ? `Select 1–${PPTX_MAX_OUTLETS} outlets to export a PPT` : undefined}
             className="inline-flex items-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-gray-700 hover:border-gray-300 disabled:opacity-50 disabled:cursor-not-allowed active:scale-95 transition-all"
           >
             {exportingPptx ? <Spinner size="sm" /> : <Presentation className="h-4 w-4" />}
@@ -262,7 +274,7 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
 
       {atSelectionCap && (
         <p className="mb-3 -mt-1 text-xs font-medium text-amber-600">
-          PPT export is limited to 3 outlets — deselect one to choose a different outlet.
+          PPT export is limited to {PPTX_MAX_OUTLETS} outlets — deselect one to choose a different outlet.
         </p>
       )}
 
@@ -372,7 +384,7 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
                         checked={isSelected}
                         disabled={disableSelect}
                         onChange={() => toggleOutlet(r.outletCode)}
-                        title={disableSelect ? 'PPT export is limited to 3 outlets' : `Select ${r.outletCode} for PPT export`}
+                        title={disableSelect ? `PPT export is limited to ${PPTX_MAX_OUTLETS} outlets` : `Select ${r.outletCode} for PPT export`}
                         aria-label={`Select outlet ${r.outletCode} for PPT export`}
                         className="h-4 w-4 cursor-pointer accent-[var(--brand-primary)] disabled:cursor-not-allowed disabled:opacity-40"
                       />

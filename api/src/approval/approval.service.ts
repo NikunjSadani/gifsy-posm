@@ -27,6 +27,7 @@ import { ListRecceQueueDto } from './dto/list-recce-queue.dto';
 import { RejectRecceDto } from './dto/reject-recce.dto';
 import { BulkApproveDto } from './dto/bulk-approve.dto';
 import { RecordsQueryDto, RecordsStage } from './dto/records-query.dto';
+import { RecceModeFilter, withRecceMode, withInstallRecceMode } from '../common/recce-mode-filter';
 
 /**
  * The per-tile drill-down row is the ONE shared enriched shape ({@link DrilldownRecordItem}) so
@@ -287,7 +288,13 @@ export class ApprovalService {
     });
   }
 
-  /** Recce SUBMITTED → REJECTED with a required reason code (+ optional note). */
+  /**
+   * Recce SUBMITTED → REJECTED with a required reason code (+ optional note). hoReviewStatus is left
+   * at NONE (loadForMutation pins NONE) — that `APP + REJECTED + NONE` marker is what identifies an
+   * ASM rejection, which is TERMINAL for the APP flow (D6): RecceService refuses any resubmit of it and
+   * any new APP recce at that outlet; MANUAL recces there are unaffected. (An HO rejection sets
+   * hoReviewStatus REJECTED and stays re-capturable.)
+   */
   async reject(user: JwtPayload, id: string, dto: RejectRecceDto) {
     const recce = await this.loadForMutation(user, id);
     this.assertSubmitted(recce.status);
@@ -431,10 +438,13 @@ export class ApprovalService {
    * work that is cleared to install but still outstanding. All counts reuse the SAME scope
    * helpers, so the ASM-territory / tenant / platform confinement holds identically.
    */
-  async waterfall(user: JwtPayload) {
+  async waterfall(user: JwtPayload, recceMode?: RecceModeFilter) {
+    // The outlet universe is the same in every mode (D2) — never narrowed by recceMode.
     const siteWhere = this.siteWhere(user);
-    const recceWhere = this.recceWhere(user);
-    const installWhere = this.installWhere(user);
+    // The funnel All / App / Manual toggle narrows every recce / install stage ON TOP of the scope
+    // (AND only — never widens the tenant / ASM-territory pin). ALL → the scoped where unchanged.
+    const recceWhere = withRecceMode(this.recceWhere(user), recceMode);
+    const installWhere = withInstallRecceMode(this.installWhere(user), recceMode);
 
     const [totalSites, recced, approved, hoApproved, installed, audited, pendingInstall] =
       await Promise.all([
@@ -442,10 +452,13 @@ export class ApprovalService {
         this.prisma.recce.count({ where: recceWhere }),
         // ASM-approved = recces an ASM actually signed off: status APPROVED AND `approvedById` set.
         // The approvedById stamp is written ONLY by the ASM approve / bulkApprove paths — a MANUAL
-        // recce (HO-approved, never ASM) and a RESUBMITTED APP recce (nulls approvedById, reaches
-        // APPROVED via HO) both leave it null, so neither is counted. This is stricter than the old
-        // `recceMode: APP` proxy, which wrongly counted a resubmitted-then-HO-approved APP recce.
-        this.prisma.recce.count({ where: { ...recceWhere, status: 'APPROVED', approvedById: { not: null } } }),
+        // recce (HO-approved, never ASM) never carries it. An HO-rejected APP recce KEEPS it through
+        // re-capture (D5), so after HO re-approves it counts here again (HO ⊆ ASM under App); an
+        // ASM-rejected recce is terminal (D6) and can never reach HO. Under MANUAL the stage is N/A
+        // → null (manual recces skip ASM), matching analytics summary; no query is issued.
+        recceMode === RecceModeFilter.MANUAL
+          ? Promise.resolve(null)
+          : this.prisma.recce.count({ where: { ...recceWhere, status: 'APPROVED', approvedById: { not: null } } }),
         // HO-approved / installable: ASM-approved AND signed off by HO.
         this.prisma.recce.count({ where: { ...recceWhere, status: 'APPROVED', hoReviewStatus: 'APPROVED' } }),
         this.prisma.installation.count({ where: installWhere }),
@@ -453,7 +466,7 @@ export class ApprovalService {
         // Pending-install: HO-approved recces whose site has no installation yet (installable but
         // still outstanding). The ASM site-territory pin is MERGED into the site filter, never
         // overwritten, so an ASM still sees only their own outlets.
-        this.prisma.recce.count({ where: this.pendingInstallWhere(user) }),
+        this.prisma.recce.count({ where: withRecceMode(this.pendingInstallWhere(user), recceMode) }),
       ]);
 
     // DISTINCT-OUTLET coverage for the dashboard % — recced/installed count rows (a site can have
@@ -468,6 +481,8 @@ export class ApprovalService {
       totalSites, recced, approved, hoApproved, installed, audited, pendingInstall,
       sitesRecced: recceSites.length,
       sitesInstalled: installSites.length,
+      // Echo of the applied funnel filter (ALL when omitted).
+      recceMode: recceMode ?? RecceModeFilter.ALL,
     };
   }
 
@@ -499,7 +514,8 @@ export class ApprovalService {
    *
    * `recceId` is set for the recce-based stages (so the FE can link to /review/recces/:id) and
    * null for `outlets` / `installed`, where a row maps to no single recce. (Like the waterfall
-   * counts, the recce stages do not filter by recceMode, so the list total matches its tile.)
+   * counts, the stages honour the SAME optional `recceMode` funnel toggle — default ALL, ignored for
+   * `outlets` — so the list total matches its tile in every mode.)
    *
    * `byElementType` is the element-LINE breakdown grouped by PosmType (code + name, line count,
    * busiest-first) across ALL matched records for the stage — NOT just the current page — so the
@@ -520,7 +536,7 @@ export class ApprovalService {
     // `byElementType` is a WHOLE-STAGE rollup the sheet reads from the FIRST page only; skip the
     // extra group-by on cursor pages (the FE never re-sums it).
     const wantBreakdown = !afterId;
-    const plan = this.recordsPlan(user, q.stage);
+    const plan = this.recordsPlan(user, q.stage, q.recceMode);
 
     if (plan.kind === 'site') {
       const { where } = plan;
@@ -695,13 +711,18 @@ export class ApprovalService {
   private recordsPlan(
     user: JwtPayload,
     stage: RecordsStage,
+    recceMode?: RecceModeFilter,
   ):
     | { kind: 'site'; where: Prisma.SiteWhereInput }
     | { kind: 'install'; where: Prisma.InstallationWhereInput }
     | { kind: 'recce'; where: Prisma.RecceWhereInput } {
+    // The outlet universe ignores the funnel toggle (D2); every other stage is narrowed by it on top
+    // of the scope (AND only). ALL / omitted → the scoped where unchanged (byte-identical).
     if (stage === RecordsStage.OUTLETS) return { kind: 'site', where: this.siteWhere(user) };
-    if (stage === RecordsStage.INSTALLED) return { kind: 'install', where: this.installWhere(user) };
-    return { kind: 'recce', where: this.recceRecordsWhere(user, stage) };
+    if (stage === RecordsStage.INSTALLED) {
+      return { kind: 'install', where: withInstallRecceMode(this.installWhere(user), recceMode) };
+    }
+    return { kind: 'recce', where: withRecceMode(this.recceRecordsWhere(user, stage), recceMode) };
   }
 
   /**
@@ -718,12 +739,16 @@ export class ApprovalService {
    * common/drilldown-record for any non-outlet surface, but is no longer used for THIS export.)
    */
   async recordsXlsx(user: JwtPayload, q: RecordsQueryDto): Promise<StreamableFile> {
-    const plan = this.recordsPlan(user, q.stage);
-    const siteIds = await this.resolveStageSiteIds(plan);
+    const plan = this.recordsPlan(user, q.stage, q.recceMode);
+    const { siteIds, recceIds } = await this.resolveStageScope(plan);
     const mode = q.stage === RecordsStage.INSTALLED ? 'installed' : 'recce';
     const reportQ = { mode } as ListOutletReportDto;
+    // RECORD-STRICT (mirrors analytics drilldownXlsx): for a recce / install stage keep ONLY the matched
+    // recces' rows, so the Excel row count equals the on-screen list total. Without it, every recce at a
+    // matched outlet became a row (dev: ho-approved MANUAL list 12 vs Excel 17). The outlet stage passes
+    // no record filter (one row per recce + a Not-started row per outlet, by design).
     return new StreamableFile(
-      this.reports.outletExecutionXlsxStream(user, reportQ, { siteIds }),
+      this.reports.outletExecutionXlsxStream(user, reportQ, { siteIds, onlyRecceIds: recceIds ?? undefined }),
       {
         type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         disposition: `attachment; filename="posm-records-${q.stage}.xlsx"`,
@@ -732,32 +757,34 @@ export class ApprovalService {
   }
 
   /**
-   * The DISTINCT outlet (Site) ids the stage matches under the caller's scope — the exact set handed
-   * to the report builder's `siteIds` narrowing. The outlet stage yields the site ids directly; the
-   * recce / install stages yield the siteIds of the matched records. Scope rides the plan's own
-   * `where`, so this can never exceed the drill-down's confinement.
+   * The export target for a stage under the caller's scope: the DISTINCT outlet (Site) ids handed to
+   * the report builder's `siteIds` narrowing AND — for the record stages — the matched RECCE ids
+   * (`onlyRecceIds`, record-strict). Outlet stage → site ids only (recceIds null); recce stages → each
+   * matched recce's id + siteId; installed stage → each matched installation's recceId + siteId.
+   * Scope rides the plan's own `where`, so neither set can exceed the drill-down's confinement.
    */
-  private async resolveStageSiteIds(
+  private async resolveStageScope(
     plan: ReturnType<ApprovalService['recordsPlan']>,
-  ): Promise<Set<string>> {
+  ): Promise<{ siteIds: Set<string>; recceIds: Set<string> | null }> {
     if (plan.kind === 'site') {
       const rows = await this.prisma.site.findMany({ where: plan.where, select: { id: true } });
-      return new Set(rows.map((r) => r.id));
+      return { siteIds: new Set(rows.map((r) => r.id)), recceIds: null };
     }
     if (plan.kind === 'install') {
       const rows = await this.prisma.installation.findMany({
         where: plan.where,
-        select: { siteId: true },
-        distinct: ['siteId'],
+        select: { siteId: true, recceId: true },
       });
-      return new Set(rows.map((r) => r.siteId));
+      return {
+        siteIds: new Set(rows.map((r) => r.siteId)),
+        recceIds: new Set(rows.map((r) => r.recceId).filter((id): id is string => !!id)),
+      };
     }
     const rows = await this.prisma.recce.findMany({
       where: plan.where,
-      select: { siteId: true },
-      distinct: ['siteId'],
+      select: { id: true, siteId: true },
     });
-    return new Set(rows.map((r) => r.siteId));
+    return { siteIds: new Set(rows.map((r) => r.siteId)), recceIds: new Set(rows.map((r) => r.id)) };
   }
 
   /**
@@ -795,9 +822,9 @@ export class ApprovalService {
         return this.recceWhere(user);
       case RecordsStage.ASM_APPROVED:
         // Actually ASM-signed-off: status APPROVED AND `approvedById` stamped (written only by the
-        // ASM approve/bulkApprove paths). A MANUAL recce (HO-approved) and a resubmitted APP recce
-        // (approvedById nulled, HO-approved) both leave it null, so neither is listed here — the
-        // list total matches the waterfall `approved` count exactly.
+        // ASM approve/bulkApprove paths). A MANUAL recce (HO-approved) never carries it, so it is
+        // never listed; an HO-rejected-then-recaptured APP recce keeps it (D5) and is listed once HO
+        // re-approves — the list total matches the waterfall `approved` count exactly.
         return { ...this.recceWhere(user), status: 'APPROVED', approvedById: { not: null } };
       case RecordsStage.HO_APPROVED:
         return { ...this.recceWhere(user), status: 'APPROVED', hoReviewStatus: 'APPROVED' };

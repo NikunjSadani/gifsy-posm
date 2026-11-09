@@ -82,10 +82,11 @@ try {
   assert(/ppt\/slides\/slide1\.xml/.test(text), 'no slide1.xml in the archive');
   assert(/ppt\/media\/image[-0-9]*\.(jpe?g|png)/.test(text), 'embedded recce photo (ppt/media/image*) missing');
 
-  // Validation path: 0 and 4 codes must 400 with the owner message.
-  for (const bad of ['', 'A1,A2,A3,A4']) {
+  // Validation path: 0 and 21 codes must 400 with the owner message (cap = 20).
+  const twentyOne = Array.from({ length: 21 }, (_, i) => `A${i + 1}`).join(',');
+  for (const bad of ['', twentyOne]) {
     let threw = false;
-    try { await svc.outletExecutionPptx(admin, bad); } catch (e) { threw = true; assert(/1–3 outlets/.test(e.message), `wrong 400 message: ${e.message}`); }
+    try { await svc.outletExecutionPptx(admin, bad); } catch (e) { threw = true; assert(/1–20 outlets/.test(e.message), `wrong 400 message: ${e.message}`); }
     assert(threw, `expected a 400 for outletCodes="${bad}"`);
   }
 

@@ -51,21 +51,31 @@ export default function PosmTypesPage() {
   const [confirmError, setConfirmError] = useState<string | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
 
-  const load = useCallback(async () => {
+  // Fetch only — state is set in the `.then` callback (asynchronously). The initial load relies
+  // on `loading` starting true; event-driven reloads go through load() below.
+  const fetchTypes = useCallback(
+    () =>
+      posmTypesApi.list().then((res) => {
+        if (res.success) {
+          setItems(res.data);
+          setLoadError(null);
+        } else {
+          setLoadError(res.error || 'Could not load Element types.');
+        }
+        setLoading(false);
+      }),
+    [],
+  );
+
+  // Event-driven reload (Retry / after a save or delete): spinner, then refetch.
+  const load = () => {
     setLoading(true);
-    const res = await posmTypesApi.list();
-    if (res.success) {
-      setItems(res.data);
-      setLoadError(null);
-    } else {
-      setLoadError(res.error || 'Could not load Element types.');
-    }
-    setLoading(false);
-  }, []);
+    return fetchTypes();
+  };
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void fetchTypes();
+  }, [fetchTypes]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();

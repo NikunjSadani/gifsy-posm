@@ -4,7 +4,7 @@
 
 import { BadRequestException, ForbiddenException, NotFoundException, ConflictException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { RecceService } from './recce.service';
+import { RecceService, ASM_REJECTED_FINAL_MESSAGE } from './recce.service';
 
 const mockPrisma = {
   site: { findFirst: jest.fn() },
@@ -62,6 +62,22 @@ const activeSite = {
   id: 's1', clientId: 'kwality', vendorId: 'vA', status: 'ACTIVE', lat: 19.076, lng: 72.877,
 };
 
+/** Is this findFirst the shared D6 outlet-closed check (common/asm-rejected isSiteClosedByAsm)? */
+const isClosureQuery = (args: any) =>
+  args?.select?.id === true &&
+  args?.where?.recceMode === 'APP' &&
+  args?.where?.status === 'REJECTED' &&
+  args?.where?.hoReviewStatus === 'NONE';
+
+/**
+ * Route recce.findFirst: the D6 outlet-closed check answers `closed` (an ASM-rejected recce at the
+ * site, or none); every other findFirst (the load / existing-APP lookup) returns `row`.
+ */
+const routeFindFirst = (row: unknown, closed = false) =>
+  mockPrisma.recce.findFirst.mockImplementation(async (args: any) =>
+    isClosureQuery(args) ? (closed ? { id: 'rAsm' } : null) : row,
+  );
+
 describe('RecceService', () => {
   let service: RecceService;
 
@@ -116,7 +132,7 @@ describe('RecceService', () => {
 
   it('409s when a site already has a live (submitted) recce (immutable)', async () => {
     mockPrisma.site.findFirst.mockResolvedValue(activeSite);
-    mockPrisma.recce.findFirst.mockResolvedValue({ id: 'r1', status: 'SUBMITTED' });
+    routeFindFirst({ id: 'r1', status: 'SUBMITTED' });
     await expect(
       service.create(vendorField, { siteId: 's1', posms: [line({ lat: 19.076, lng: 72.877 })] }),
     ).rejects.toBeInstanceOf(ConflictException);
@@ -198,7 +214,7 @@ describe('RecceService', () => {
   });
 
   // ── Resubmit sends the recce straight to HO (hoReviewStatus PENDING for ALL modes) ──────────
-  it('resubmit: a REJECTED recce → SUBMITTED, clears the stale HO reviewer fields, re-enters HO (hoReviewStatus PENDING)', async () => {
+  it('resubmit: an HO-REJECTED recce → SUBMITTED, KEEPS the ASM approval (D5), clears the stale HO reviewer fields, re-enters HO (hoReviewStatus PENDING)', async () => {
     mockPrisma.posmType.findMany.mockResolvedValue([{ id: 'pt1', isActive: true }]);
     mockPrisma.client.findUnique.mockResolvedValue({ settings: { geoFence: { enabled: false, radiusMeters: 100 } } });
     mockIntegrity.fetchImageBytes.mockResolvedValue(Buffer.alloc(16, 1));
@@ -206,8 +222,9 @@ describe('RecceService', () => {
     // The scoped findFirst returns a REJECTED recce whose HO stage was previously stamped. Its
     // original POSM line (type + dimensions) is loaded so the resubmit lock can validate the
     // re-captured set EQUALS it — the resubmit body re-sends the SAME pt1 @ {2,3,ft}.
-    mockPrisma.recce.findFirst.mockResolvedValue({
-      id: 'r1', status: 'REJECTED', version: 2,
+    routeFindFirst({
+      id: 'r1', status: 'REJECTED', version: 2, recceMode: 'APP',
+      approvedById: 'asm-1', reviewedAt: new Date('2026-11-01T00:00:00Z'),
       hoReviewStatus: 'REJECTED', hoReviewedById: 'ho-9', hoReviewedAt: new Date(),
       hoRejectionReasonCode: 'BLURRY', hoRejectionReason: 'HO said redo',
       site: { ...activeSite },
@@ -225,7 +242,7 @@ describe('RecceService', () => {
       posms: [{ id: 'rp1', slotNo: 1, posmTypeId: 'pt1', dimensions: {}, photo: { key: KEY }, markup: null, qualityFlags: null, posmType: { id: 'pt1', code: 'PT1', name: 'Board' } }],
     };
     const tx = {
-      recce: { update: jest.fn().mockResolvedValue(updatedRow) },
+      recce: { findFirst: jest.fn().mockResolvedValue(null), update: jest.fn().mockResolvedValue(updatedRow) },
       reccePosm: { deleteMany: jest.fn().mockResolvedValue({ count: 1 }) },
       auditLog: { create: jest.fn().mockResolvedValue({}) },
     };
@@ -236,9 +253,14 @@ describe('RecceService', () => {
 
     const data = tx.recce.update.mock.calls[0][0].data;
     expect(data.status).toBe('SUBMITTED');
-    // ASM-review fields cleared (pre-existing contract)...
-    expect(data.approvedById).toBeNull();
-    expect(data.reviewedAt).toBeNull();
+    // D5: the ASM approval SURVIVES the HO rejection + re-capture — approvedById / reviewedAt are
+    // NOT touched by the write (so the funnel's ASM-approved count keeps it once HO re-approves).
+    expect(data).not.toHaveProperty('approvedById');
+    expect(data).not.toHaveProperty('reviewedAt');
+    // The status-guarded write also excludes the ASM-rejected marker (D6).
+    expect(tx.recce.update.mock.calls[0][0].where).toEqual({
+      id: 'r1', status: 'REJECTED', NOT: { recceMode: 'APP', hoReviewStatus: 'NONE' },
+    });
     expect(data.rejectionReasonCode).toBeNull();
     expect(data.rejectionReason).toBeNull();
     // ...AND the recce re-enters the pipeline STRAIGHT at HO (hoReviewStatus PENDING), skipping ASM
@@ -255,7 +277,7 @@ describe('RecceService', () => {
     mockPrisma.posmType.findMany.mockResolvedValue([{ id: 'pt1', isActive: true }]);
     mockPrisma.client.findUnique.mockResolvedValue({ settings: { geoFence: { enabled: false, radiusMeters: 100 } } });
     mockIntegrity.fetchImageBytes.mockResolvedValue(null);
-    mockPrisma.recce.findFirst.mockResolvedValue({
+    routeFindFirst({
       id: 'rM', status: 'REJECTED', version: 2, recceMode: 'MANUAL',
       hoReviewStatus: 'REJECTED', hoReviewedById: 'ho-9', hoReviewedAt: new Date(),
       hoRejectionReasonCode: 'BLURRY', hoRejectionReason: 'HO said redo',
@@ -273,7 +295,7 @@ describe('RecceService', () => {
       posms: [{ id: 'rp1', slotNo: 1, posmTypeId: 'pt1', dimensions: {}, photo: { key: KEY }, markup: null, qualityFlags: null, posmType: { id: 'pt1', code: 'PT1', name: 'Board' } }],
     };
     const tx = {
-      recce: { update: jest.fn().mockResolvedValue(updatedRow) },
+      recce: { findFirst: jest.fn().mockResolvedValue(null), update: jest.fn().mockResolvedValue(updatedRow) },
       reccePosm: { deleteMany: jest.fn().mockResolvedValue({ count: 1 }) },
       auditLog: { create: jest.fn().mockResolvedValue({}) },
     };
@@ -282,6 +304,9 @@ describe('RecceService', () => {
 
     await service.resubmit(vendorField, 'rM', { posms: [line({ lat: 19.0761, lng: 72.8771 })] });
     expect(tx.recce.update.mock.calls[0][0].data.hoReviewStatus).toBe('PENDING');
+    expect(tx.recce.update.mock.calls[0][0].data.status).toBe('SUBMITTED');
+    // A MANUAL recce has no ASM approval to keep — the write doesn't touch the ASM fields at all.
+    expect(tx.recce.update.mock.calls[0][0].data).not.toHaveProperty('approvedById');
   });
 
   // ── Resubmit element COUNT lock (type + dimensions are EDITABLE; count is pinned) ─────────
@@ -304,7 +329,7 @@ describe('RecceService', () => {
       posms: [{ id: 'rp1', slotNo: 1, posmTypeId: 'pt1', dimensions: {}, photo: { key: KEY }, markup: null, qualityFlags: null, posmType: { id: 'pt1', code: 'PT1', name: 'Board' } }],
     };
     const tx = {
-      recce: { update: jest.fn().mockResolvedValue(updatedRow) },
+      recce: { findFirst: jest.fn().mockResolvedValue(null), update: jest.fn().mockResolvedValue(updatedRow) },
       reccePosm: { deleteMany: jest.fn().mockResolvedValue({ count: 1 }) },
       auditLog: { create: jest.fn().mockResolvedValue({}) },
     };
@@ -318,7 +343,7 @@ describe('RecceService', () => {
     mockPrisma.client.findUnique.mockResolvedValue({ settings: { geoFence: { enabled: false, radiusMeters: 100 } } });
     mockIntegrity.fetchImageBytes.mockResolvedValue(null);
     // Original = pt1; the resubmit sends pt2 (a different, valid element) — now accepted (re-review follows).
-    mockPrisma.recce.findFirst.mockResolvedValue(
+    routeFindFirst(
       rejectedRecceWithPosms([{ posmTypeId: 'pt1', dimensions: { width: 2, height: 3, unit: 'ft' } }]),
     );
     const tx = resubmitHappyTx();
@@ -331,7 +356,7 @@ describe('RecceService', () => {
     mockPrisma.client.findUnique.mockResolvedValue({ settings: { geoFence: { enabled: false, radiusMeters: 100 } } });
     // Original had TWO elements; the resubmit drops one → count mismatch is rejected (the dropped
     // element can no longer be silently lost + skip re-review).
-    mockPrisma.recce.findFirst.mockResolvedValue(
+    routeFindFirst(
       rejectedRecceWithPosms([
         { posmTypeId: 'pt1', dimensions: { width: 2, height: 3, unit: 'ft' } },
         { posmTypeId: 'pt2', dimensions: { width: 4, height: 5, unit: 'ft' } },
@@ -348,7 +373,7 @@ describe('RecceService', () => {
     mockPrisma.client.findUnique.mockResolvedValue({ settings: { geoFence: { enabled: false, radiusMeters: 100 } } });
     mockIntegrity.fetchImageBytes.mockResolvedValue(null);
     // Original pt1 @ {2,3,ft}; resubmit re-sends pt1 at {9,9,ft} — a changed size is now accepted.
-    mockPrisma.recce.findFirst.mockResolvedValue(
+    routeFindFirst(
       rejectedRecceWithPosms([{ posmTypeId: 'pt1', dimensions: { width: 2, height: 3, unit: 'ft' } }]),
     );
     const tx = resubmitHappyTx();
@@ -363,7 +388,7 @@ describe('RecceService', () => {
     mockPrisma.posmType.findMany.mockResolvedValue([{ id: 'pt1', code: 'PT1', isGsb: false, isActive: true, measurement: 'DIMENSION', maxAreaSqFt: 10 }]);
     mockPrisma.client.findUnique.mockResolvedValue({ settings: { geoFence: { enabled: false, radiusMeters: 100 } } });
     mockIntegrity.fetchImageBytes.mockResolvedValue(null);
-    mockPrisma.recce.findFirst.mockResolvedValue(
+    routeFindFirst(
       rejectedRecceWithPosms([{ posmTypeId: 'pt1', dimensions: { width: 2, height: 3, unit: 'ft' } }]),
     );
     // The edited size 4×4 = 16 > 10 sq ft cap → rejected (the cap now applies on resubmit).
@@ -379,7 +404,7 @@ describe('RecceService', () => {
     mockPrisma.posmType.findMany.mockResolvedValue([{ id: 'pt1', isActive: true }, { id: 'pt2', isActive: true }]);
     mockPrisma.client.findUnique.mockResolvedValue({ settings: { geoFence: { enabled: false, radiusMeters: 100 } } });
     mockIntegrity.fetchImageBytes.mockResolvedValue(null);
-    mockPrisma.recce.findFirst.mockResolvedValue(
+    routeFindFirst(
       rejectedRecceWithPosms([
         { posmTypeId: 'pt1', dimensions: { width: 2, height: 3, unit: 'ft' } },
         { posmTypeId: 'pt2', dimensions: { width: 4, height: 5, unit: 'ft' } },
@@ -395,7 +420,7 @@ describe('RecceService', () => {
       posms: [{ id: 'rp1', slotNo: 1, posmTypeId: 'pt2', dimensions: {}, photo: { key: KEY }, markup: null, qualityFlags: null, posmType: { id: 'pt2', code: 'PT2', name: 'B' } }],
     };
     const tx = {
-      recce: { update: jest.fn().mockResolvedValue(updatedRow) },
+      recce: { findFirst: jest.fn().mockResolvedValue(null), update: jest.fn().mockResolvedValue(updatedRow) },
       reccePosm: { deleteMany: jest.fn().mockResolvedValue({ count: 2 }) },
       auditLog: { create: jest.fn().mockResolvedValue({}) },
     };
@@ -419,7 +444,7 @@ describe('RecceService', () => {
     mockIntegrity.fetchImageBytes.mockResolvedValue(null);
     // The outlet now disallows GSB. Because the element is editable on resubmit, the chosen element
     // must pass the gate like a fresh entry — so re-submitting a GSB element here is rejected.
-    mockPrisma.recce.findFirst.mockResolvedValue(
+    routeFindFirst(
       rejectedRecceWithPosms(
         [{ posmTypeId: 'gsb1', dimensions: { width: 2, height: 3, unit: 'ft' } }],
         { site: { ...activeSite, gsbAllowed: false } },
@@ -432,39 +457,216 @@ describe('RecceService', () => {
   });
 
   // ── forSite resolver (authoritative re-capture target) ──────────────────────────
-  it('forSite: returns the REJECTED recce for the site, scoped with the vendor pin', async () => {
-    mockPrisma.recce.findFirst.mockResolvedValue({
-      id: 'r1', status: 'REJECTED', recceMode: 'APP', version: 2,
-      clientId: 'kwality',
-      captureLat: null, captureLng: null, captureAccuracy: null, distanceMeters: null, geoFenceOk: null,
-      capturedAt: null, receivedAt: new Date(), rejectionReasonCode: 'BLURRY', rejectionReason: null,
-      hoReviewStatus: 'REJECTED', hoRejectionReasonCode: 'GEO_MISMATCH', hoRejectionReason: null,
-      site: { id: 's1', code: 'S1', name: 'Store', town: 'Mumbai', lat: 19.076, lng: 72.877 },
-      submittedBy: { id: 'u1', name: 'Field' },
-      posms: [{ id: 'rp1', slotNo: 1, posmTypeId: 'pt1', dimensions: { width: 2, height: 3, unit: 'ft' }, photo: { key: KEY }, markup: null, qualityFlags: null, posmType: { id: 'pt1', code: 'PT1', name: 'Board' } }],
-    });
+  const hoRejectedDetail = (over: Record<string, unknown> = {}) => ({
+    id: 'r1', status: 'REJECTED', recceMode: 'APP', version: 2,
+    clientId: 'kwality',
+    captureLat: null, captureLng: null, captureAccuracy: null, distanceMeters: null, geoFenceOk: null,
+    capturedAt: null, receivedAt: new Date(), rejectionReasonCode: 'BLURRY', rejectionReason: null,
+    hoReviewStatus: 'REJECTED', hoRejectionReasonCode: 'GEO_MISMATCH', hoRejectionReason: null,
+    site: { id: 's1', code: 'S1', name: 'Store', town: 'Mumbai', lat: 19.076, lng: 72.877 },
+    submittedBy: { id: 'u1', name: 'Field' },
+    posms: [{ id: 'rp1', slotNo: 1, posmTypeId: 'pt1', dimensions: { width: 2, height: 3, unit: 'ft' }, photo: { key: KEY }, markup: null, qualityFlags: null, posmType: { id: 'pt1', code: 'PT1', name: 'Board' } }],
+    ...over,
+  });
+
+  it('forSite: returns the HO-REJECTED recce for the site, scoped with the vendor pin', async () => {
+    mockPrisma.recce.findFirst.mockResolvedValueOnce(null); // the app flow is open here
+    mockPrisma.recce.findFirst.mockResolvedValueOnce(hoRejectedDetail());
     mockPrisma.imageHash.findMany.mockResolvedValue([]); // recceDuplicate → false
 
     const res = await service.forSite(vendorField, 's1');
-    const where = mockPrisma.recce.findFirst.mock.calls[0][0].where;
-    expect(where).toEqual({ clientId: 'kwality', site: { vendorId: 'vA' }, siteId: 's1', status: 'REJECTED' });
+    // 1st lookup: is the APP flow closed (ASM-rejected APP recce)? Same vendor-pinned scope.
+    expect(mockPrisma.recce.findFirst.mock.calls[0][0].where).toEqual({
+      clientId: 'kwality', site: { vendorId: 'vA' }, siteId: 's1',
+      recceMode: 'APP', status: 'REJECTED', hoReviewStatus: 'NONE',
+    });
+    // 2nd lookup: the re-capture target — REJECTED but NEVER the ASM-rejected APP recce.
+    expect(mockPrisma.recce.findFirst.mock.calls[1][0].where).toEqual({
+      clientId: 'kwality', site: { vendorId: 'vA' }, siteId: 's1', status: 'REJECTED',
+      NOT: { recceMode: 'APP', hoReviewStatus: 'NONE' },
+    });
     // Same RecceDetail shape as get() — the FE seeds + locks from recce.posms.
     expect(res.recce?.id).toBe('r1');
     expect(res.recce?.posms[0].posmType.code).toBe('PT1');
+    expect(res.asmRejectedFinal).toBe(false);
+    expect(res.asmRejection).toBeNull();
+    expect(res.recce?.asmRejectedFinal).toBe(false);
+    // Deterministic pick when several are re-capturable: the APP recce first (RecceMode enum order
+    // APP < MANUAL), then the newest.
+    expect(mockPrisma.recce.findFirst.mock.calls[1][0].orderBy).toEqual([{ recceMode: 'asc' }, { createdAt: 'desc' }]);
   });
 
-  it('forSite: no rejected recce for the caller → { recce: null }', async () => {
+  it('forSite: no rejected recce for the caller → { recce: null, asmRejectedFinal: false }', async () => {
     mockPrisma.recce.findFirst.mockResolvedValue(null);
     const res = await service.forSite(vendorField, 's1');
-    expect(res).toEqual({ recce: null });
+    expect(res).toEqual({ recce: null, asmRejectedFinal: false, asmRejection: null });
+  });
+
+  it('forSite (D6): app flow closed, nothing else to re-capture → { recce: null, asmRejectedFinal: true } (the ASM-rejected app recce is never offered)', async () => {
+    const rejectedAt = new Date('2026-11-01T10:00:00Z');
+    mockPrisma.recce.findFirst.mockResolvedValueOnce({ id: 'rAsm', rejectionReasonCode: 'BLURRY', rejectionReason: 'Photo unclear', reviewedAt: rejectedAt }); // app flow closed
+    mockPrisma.recce.findFirst.mockResolvedValueOnce(null); // no HO-rejected recce here
+    const res = await service.forSite(vendorField, 's1');
+    // The field can show WHY the app flow is closed: the ASM rejection reason + time.
+    expect(res).toEqual({
+      recce: null, asmRejectedFinal: true,
+      asmRejection: { reasonCode: 'BLURRY', reason: 'Photo unclear', rejectedAt },
+    });
+    // The closed-flow lookup selects exactly the reason fields (same vendor-pinned scope as before).
+    expect(mockPrisma.recce.findFirst.mock.calls[0][0].select).toEqual({
+      id: true, rejectionReasonCode: true, rejectionReason: true, reviewedAt: true,
+    });
+  });
+
+  it('forSite (D6, manual unaffected): app flow closed BUT an HO-rejected MANUAL recce exists → it IS offered; site flag true, recce flag false', async () => {
+    mockPrisma.recce.findFirst.mockResolvedValueOnce({ id: 'rAsm' }); // app flow closed
+    mockPrisma.recce.findFirst.mockResolvedValueOnce(hoRejectedDetail({ id: 'rM', recceMode: 'MANUAL' }));
+    mockPrisma.imageHash.findMany.mockResolvedValue([]);
+    const res = await service.forSite(vendorField, 's1');
+    expect(res.recce?.id).toBe('rM');
+    expect(res.asmRejectedFinal).toBe(true); // SITE semantics: the app flow at this outlet is closed
+    expect(res.asmRejection).toEqual({ reasonCode: null, reason: null, rejectedAt: null });
+    expect(res.recce?.asmRejectedFinal).toBe(false); // RECCE semantics: this manual recce isn't ASM-rejected
   });
 
   it('forSite: a vendor with NO vendorId is fail-closed → { recce: null }, no query issued', async () => {
     const vendorNoId = { sub: 'u1', role: 'VENDOR_FIELD', clientId: 'kwality', phone: '9', name: 'F' } as any;
     const res = await service.forSite(vendorNoId, 's1');
-    expect(res).toEqual({ recce: null });
+    expect(res).toEqual({ recce: null, asmRejectedFinal: false, asmRejection: null });
     expect(mockPrisma.recce.findFirst).not.toHaveBeenCalled();
   });
+
+  // ── D6 (final): an ASM rejection is TERMINAL for the APP flow ONLY — manual is unaffected ───────
+  const asmRejectedRow = {
+    id: 'rA', status: 'REJECTED', version: 1, recceMode: 'APP', hoReviewStatus: 'NONE',
+    approvedById: null, rejectionReasonCode: 'BLURRY',
+    site: { ...activeSite },
+    posms: [{ posmTypeId: 'pt1', dimensions: { width: 2, height: 3, unit: 'ft' } }],
+  };
+
+  it('D6: the 409 message names the APP flow', () => {
+    expect(ASM_REJECTED_FINAL_MESSAGE).toBe('Rejected by ASM — this is final; no further app recces at this outlet.');
+  });
+
+  it('D6 resubmit: the ASM-rejected APP recce → 409 final, NO write', async () => {
+    routeFindFirst(asmRejectedRow, true);
+    const err = await service
+      .resubmit(vendorField, 'rA', { posms: [line({ lat: 19.0761, lng: 72.8771 })] })
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(ConflictException);
+    expect(err.message).toBe(ASM_REJECTED_FINAL_MESSAGE);
+    expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+    expect(mockPrisma.posmType.findMany).not.toHaveBeenCalled(); // refused before prepare()
+  });
+
+  it('D6 resubmit: a lost race onto the ASM-rejected guard (guarded write matches 0 rows) → 409, not 500', async () => {
+    // Pre-read saw an HO-rejected recce, but the guarded write (NOT ASM-rejected) matches nothing.
+    routeFindFirst({ ...asmRejectedRow, hoReviewStatus: 'REJECTED' });
+    mockPrisma.posmType.findMany.mockResolvedValue([{ id: 'pt1', isActive: true }]);
+    mockPrisma.client.findUnique.mockResolvedValue({ settings: { geoFence: { enabled: false, radiusMeters: 100 } } });
+    const tx = {
+      recce: { findFirst: jest.fn().mockResolvedValue(null), update: jest.fn().mockRejectedValue(new Prisma.PrismaClientKnownRequestError('nf', { code: 'P2025', clientVersion: 'x' })) },
+      reccePosm: { deleteMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      auditLog: { create: jest.fn() },
+    };
+    mockPrisma.$transaction.mockImplementation(async (cb: any) => cb(tx));
+    await expect(
+      service.resubmit(vendorField, 'rA', { posms: [line({ lat: 19.0761, lng: 72.8771 })] }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(tx.auditLog.create).not.toHaveBeenCalled();
+  });
+
+  it('D6 (manual unaffected) resubmit: an HO-rejected MANUAL recce at an outlet whose APP flow is closed → SUCCEEDS (straight to HO)', async () => {
+    routeFindFirst(
+      { id: 'rM', clientId: 'kwality', siteId: 's1', status: 'REJECTED', version: 1, recceMode: 'MANUAL', hoReviewStatus: 'REJECTED',
+        site: { ...activeSite }, posms: [{ posmTypeId: 'pt1', dimensions: { width: 2, height: 3, unit: 'ft' } }] },
+      true, // the outlet's APP recce was rejected by the ASM
+    );
+    mockPrisma.posmType.findMany.mockResolvedValue([{ id: 'pt1', isActive: true }]);
+    mockPrisma.client.findUnique.mockResolvedValue({ settings: { geoFence: { enabled: false, radiusMeters: 100 } } });
+    const tx = resubmitHappyTx();
+    await service.resubmit(vendorField, 'rM', { posms: [line({ lat: 19.0761, lng: 72.8771 })] });
+    expect(tx.recce.update).toHaveBeenCalledTimes(1);
+    expect(tx.recce.update.mock.calls[0][0].data).toMatchObject({ status: 'SUBMITTED', hoReviewStatus: 'PENDING' });
+    // No outlet-closed check anywhere on the manual path.
+    expect(mockPrisma.recce.findFirst.mock.calls.some((c: any[]) => isClosureQuery(c[0]))).toBe(false);
+    expect(tx.recce.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('D6 create (APP): at an outlet whose APP recce the ASM rejected → 409 final, no write', async () => {
+    mockPrisma.site.findFirst.mockResolvedValue(activeSite);
+    routeFindFirst(null, true);
+    const err = await service
+      .create(vendorField, { siteId: 's1', posms: [line({ lat: 19.076, lng: 72.877 })] })
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(ConflictException);
+    expect(err.message).toBe(ASM_REJECTED_FINAL_MESSAGE);
+    expect(mockPrisma.recce.findFirst.mock.calls[0][0].where).toEqual({
+      clientId: 'kwality', siteId: 's1', recceMode: 'APP', status: 'REJECTED', hoReviewStatus: 'NONE',
+    });
+    expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('create (APP): an HO-rejected APP recce still points to resubmit (not the D6 message)', async () => {
+    mockPrisma.site.findFirst.mockResolvedValue(activeSite);
+    routeFindFirst({ id: 'r1', status: 'REJECTED', recceMode: 'APP', hoReviewStatus: 'REJECTED' });
+    const err = await service
+      .create(vendorField, { siteId: 's1', posms: [line({ lat: 19.076, lng: 72.877 })] })
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(ConflictException);
+    expect(err.message).toMatch(/resubmit/);
+  });
+
+  it('D6 (manual unaffected) create MANUAL: an outletId resolving to an outlet whose APP flow is closed → SUCCEEDS, no closed check', async () => {
+    manualPrepMocksD6();
+    mockPrisma.site.findFirst.mockResolvedValue({ id: 'sX', lat: 19.076, lng: 72.877, status: 'ACTIVE', gsbAllowed: false });
+    routeFindFirst(null, true); // the outlet carries an ASM-rejected APP recce
+    const tx = {
+      site: { create: jest.fn() },
+      recce: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'rAsm' }),
+        create: jest.fn().mockResolvedValue(manualRecceRow({ site: { id: 'sX', code: 'OUT-X', name: 'X', town: null, lat: 19.076, lng: 72.877 } })),
+      },
+      auditLog: { create: jest.fn().mockResolvedValue({}) },
+    };
+    mockPrisma.$transaction.mockImplementation(async (cb: any) => cb(tx));
+    const res = await service.createManual(vendorField, { outletId: 'OUT-X', outletName: 'X', posms: [line({ lat: 19.0761, lng: 72.8771 })] });
+    expect(res.recceMode).toBe('MANUAL');
+    expect(tx.recce.create.mock.calls[0][0].data).toMatchObject({ siteId: 'sX', recceMode: 'MANUAL', hoReviewStatus: 'PENDING' });
+    expect(mockPrisma.recce.findFirst.mock.calls.some((c: any[]) => isClosureQuery(c[0]))).toBe(false);
+    expect(tx.recce.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('list()/get(): a RECCE\'s asmRejectedFinal is true ONLY for the ASM-rejected APP recce itself (a manual recce at that outlet → false)', async () => {
+    const row = (id: string, siteId: string, mode: string, ho: string) => ({
+      id, status: 'REJECTED', recceMode: mode, hoReviewStatus: ho, version: 1, geoFenceOk: null, distanceMeters: null,
+      capturedAt: null, receivedAt: new Date(), rejectionReasonCode: null, hoRejectionReasonCode: null,
+      site: { id: siteId, code: siteId.toUpperCase(), name: siteId, town: null }, posms: [],
+    });
+    mockPrisma.recce.findMany.mockResolvedValueOnce([
+      row('a', 's1', 'APP', 'NONE'),        // the ASM-rejected APP recce itself
+      row('b', 's2', 'APP', 'REJECTED'),    // HO-rejected app
+      row('c', 's3', 'MANUAL', 'REJECTED'), // HO-rejected manual
+      row('d', 's1', 'MANUAL', 'REJECTED'), // HO-rejected manual at the outlet whose app flow is closed
+    ]);
+    mockPrisma.recce.count.mockResolvedValue(4);
+    const res = await service.list(vendorField, {} as any);
+    expect(res.recces.map((r) => r.asmRejectedFinal)).toEqual([true, false, false, false]);
+    expect(mockPrisma.recce.findMany).toHaveBeenCalledTimes(1); // row-level marker — no extra outlet query
+
+    routeFindFirst(hoRejectedDetail({ id: 'd', recceMode: 'MANUAL', siteId: 's1' }), true);
+    mockPrisma.imageHash.findMany.mockResolvedValue([]);
+    expect((await service.get(vendorField, 'd')).asmRejectedFinal).toBe(false);
+    routeFindFirst(hoRejectedDetail({ id: 'a', recceMode: 'APP', hoReviewStatus: 'NONE', siteId: 's1' }), true);
+    expect((await service.get(vendorField, 'a')).asmRejectedFinal).toBe(true);
+  });
+
+  const manualPrepMocksD6 = () => {
+    mockPrisma.posmType.findMany.mockResolvedValue([{ id: 'pt1', isActive: true }]);
+    mockPrisma.client.findUnique.mockResolvedValue({ settings: { geoFence: { enabled: false, radiusMeters: 100 } } });
+    mockIntegrity.fetchImageBytes.mockResolvedValue(null);
+    mockMedia.recordImageHashes.mockResolvedValue({ dupHashes: [] });
+  };
 
   // ── A4 clean 409 on a create race ──────────────────────────────────────────────
   it('A4: a P2002 unique-violation race on create surfaces a 409, not a raw 500', async () => {
@@ -672,6 +874,29 @@ describe('RecceService', () => {
     expect(where.site.beatName).toEqual({ equals: 'Beat 9', mode: 'insensitive' });
   });
 
+  it('list: each row carries the free-text rejectionReason + hoRejectionReason (the card can show the reviewer\'s note)', async () => {
+    mockPrisma.recce.findMany.mockResolvedValue([
+      {
+        id: 'rA', status: 'REJECTED', recceMode: 'APP', hoReviewStatus: 'NONE', version: 1,
+        geoFenceOk: null, distanceMeters: null, capturedAt: null, receivedAt: new Date(),
+        rejectionReasonCode: 'OTHER', rejectionReason: 'Shop shut permanently',
+        hoRejectionReasonCode: null, hoRejectionReason: null,
+        site: { id: 's1', code: 'S1', name: 'Store', town: null }, posms: [],
+      },
+      {
+        id: 'rH', status: 'REJECTED', recceMode: 'MANUAL', hoReviewStatus: 'REJECTED', version: 1,
+        geoFenceOk: null, distanceMeters: null, capturedAt: null, receivedAt: new Date(),
+        rejectionReasonCode: null, // legacy row without the free-text column populated
+        hoRejectionReasonCode: 'BLURRY', hoRejectionReason: 'Retake in daylight',
+        site: { id: 's2', code: 'S2', name: 'Other', town: null }, posms: [],
+      },
+    ]);
+    mockPrisma.recce.count.mockResolvedValue(2);
+    const res = await service.list(vendorField, {} as any);
+    expect(res.recces[0]).toMatchObject({ rejectionReason: 'Shop shut permanently', hoRejectionReason: null, asmRejectedFinal: true });
+    expect(res.recces[1]).toMatchObject({ rejectionReason: null, hoRejectionReason: 'Retake in daylight' });
+  });
+
   it('list: each row carries hoReviewStatus + hoRejectionReasonCode (so the re-capture card can show the HO reason)', async () => {
     mockPrisma.recce.findMany.mockResolvedValue([
       {
@@ -757,9 +982,13 @@ describe('RecceService', () => {
     manualPrepMocks();
     // Vendor-scoped attach lookup returns the owned outlet (its app recce is irrelevant to manual).
     mockPrisma.site.findFirst.mockResolvedValue({ id: 'sExisting', lat: 19.076, lng: 72.877, status: 'ACTIVE' });
+    mockPrisma.recce.findFirst.mockResolvedValue(null); // no ASM-rejected (D6-terminal) app recce here
     const tx = {
       site: { create: jest.fn() },
-      recce: { create: jest.fn().mockResolvedValue(manualRecceRow({ site: { id: 'sExisting', code: 'OUT1', name: 'Existing', town: null, lat: 19.076, lng: 72.877 } })) },
+      recce: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue(manualRecceRow({ site: { id: 'sExisting', code: 'OUT1', name: 'Existing', town: null, lat: 19.076, lng: 72.877 } })),
+      },
       auditLog: { create: jest.fn().mockResolvedValue({}) },
     };
     mockPrisma.$transaction.mockImplementation(async (cb: any) => cb(tx));
@@ -911,9 +1140,13 @@ describe('RecceService', () => {
     manualPrepMocks();
     mockPrisma.posmType.findMany.mockResolvedValue([{ id: 'gsb1', code: 'GSB', isGsb: true, isActive: true }]);
     mockPrisma.site.findFirst.mockResolvedValue({ id: 'sExisting', lat: 19.076, lng: 72.877, status: 'ACTIVE', gsbAllowed: true });
+    mockPrisma.recce.findFirst.mockResolvedValue(null); // no ASM-rejected (D6) app recce at the outlet
     const tx = {
       site: { create: jest.fn() },
-      recce: { create: jest.fn().mockResolvedValue(manualRecceRow({ site: { id: 'sExisting', code: 'OUT1', name: 'Existing', town: null, lat: 19.076, lng: 72.877 } })) },
+      recce: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue(manualRecceRow({ site: { id: 'sExisting', code: 'OUT1', name: 'Existing', town: null, lat: 19.076, lng: 72.877 } })),
+      },
       auditLog: { create: jest.fn().mockResolvedValue({}) },
     };
     mockPrisma.$transaction.mockImplementation(async (cb: any) => cb(tx));

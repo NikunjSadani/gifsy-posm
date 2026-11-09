@@ -36,21 +36,31 @@ export default function VendorsPage() {
   const [confirmError, setConfirmError] = useState<string | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
 
-  const load = useCallback(async () => {
+  // Fetch only — state is set in the `.then` callback (asynchronously). The initial load relies
+  // on `loading` starting true; event-driven reloads go through load() below.
+  const fetchVendors = useCallback(
+    () =>
+      vendorsApi.list().then((res) => {
+        if (res.success) {
+          setVendors(res.data);
+          setLoadError(null);
+        } else {
+          setLoadError(res.error || 'Could not load vendors.');
+        }
+        setLoading(false);
+      }),
+    [],
+  );
+
+  // Event-driven reload (Retry / after a save or toggle): spinner, then refetch.
+  const load = () => {
     setLoading(true);
-    const res = await vendorsApi.list();
-    if (res.success) {
-      setVendors(res.data);
-      setLoadError(null);
-    } else {
-      setLoadError(res.error || 'Could not load vendors.');
-    }
-    setLoading(false);
-  }, []);
+    return fetchVendors();
+  };
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void fetchVendors();
+  }, [fetchVendors]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();

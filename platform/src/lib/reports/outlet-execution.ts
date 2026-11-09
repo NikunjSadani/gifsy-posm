@@ -119,8 +119,8 @@ export function gpsMapsUrl(lat: number, lng: number): string {
   return `https://www.google.com/maps?q=${lat},${lng}`;
 }
 
-/** Hard cap on outlets per PowerPoint export (mirrors the backend 1–3 rule). */
-export const PPTX_MAX_OUTLETS = 3;
+/** Hard cap on outlets per PowerPoint export (mirrors the backend 1–20 rule; raised from 3 on 2026-11-07). */
+export const PPTX_MAX_OUTLETS = 20;
 
 /**
  * An IST (Asia/Kolkata) `YYYY-MM-DD` stamp for the download filename, so it matches the IST dates
@@ -177,8 +177,8 @@ export async function downloadOutletReportXlsx(f: OutletReportFilters = {}): Pro
 
 /**
  * Download the Recce Report as a PowerPoint (.pptx) for the SELECTED outlets — one slide per outlet,
- * 1–3 outlets. Fetches the auth-gated stream (cookie injected by the /api proxy) into a blob and
- * triggers a browser save. Returns an error string on failure, else null. The 1–3 bound is validated
+ * 1–PPTX_MAX_OUTLETS (20) outlets. Fetches the auth-gated stream (cookie injected by the /api proxy)
+ * into a blob and triggers a browser save. Returns an error string on failure, else null. The bound is validated
  * both here (fast feedback) and on the backend (authoritative 400).
  */
 export async function downloadOutletReportPptx(
@@ -187,7 +187,7 @@ export async function downloadOutletReportPptx(
 ): Promise<string | null> {
   const codes = Array.from(new Set(outletCodes.map((c) => c.trim()).filter(Boolean)));
   if (codes.length === 0) return 'Select at least one outlet for a PPT export.';
-  if (codes.length > PPTX_MAX_OUTLETS) return 'PPT export is limited to 3 outlets.';
+  if (codes.length > PPTX_MAX_OUTLETS) return `PPT export is limited to ${PPTX_MAX_OUTLETS} outlets.`;
   const p = new URLSearchParams();
   p.set('outletCodes', codes.join(','));
   if (mode === 'installed') p.set('mode', 'installed');
@@ -198,7 +198,7 @@ export async function downloadOutletReportPptx(
     });
     if (!res.ok) {
       if (res.status === 403) return 'You are not allowed to download this report.';
-      if (res.status === 400) return 'Select 1–3 outlets for a PPT export.';
+      if (res.status === 400) return `Select 1–${PPTX_MAX_OUTLETS} outlets for a PPT export.`;
       return `Download failed (${res.status}).`;
     }
     const blob = await res.blob();

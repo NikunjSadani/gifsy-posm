@@ -101,10 +101,11 @@ export const HELP_CONTENT: Record<HelpRole, RoleGuide> = {
       {
         title: 'Fix a rejected recce',
         steps: [
-          'Open “My Work” and look under “Needs re-capture”.',
-          'Read the reason the ASM sent it back — it tells you what to fix.',
-          'Tap “Re-capture”, return to the outlet, and take fresh photos that address the reason.',
-          'Submit again. This updates the same recce rather than creating a new one.',
+          'An app recce Head Office sent back shows in “Recce to do” marked “Sent back”; a manual recce sent back shows on the “Installation” tab under “Needs re-capture”.',
+          'Read the reason Head Office sent it back — it tells you what to fix.',
+          'Tap it (or “Re-capture”), return to the outlet, and take fresh photos that address the reason.',
+          'Submit again. This updates the same recce rather than creating a new one, and it goes straight back to Head Office.',
+          'If the ASM rejected an app recce, it shows on the “Installation” tab under “App recce rejected by ASM (final)” with the reason. It can’t be re-captured in the app — tap “Log a manual recce” if the outlet still needs one.',
         ],
       },
       {
@@ -134,7 +135,7 @@ export const HELP_CONTENT: Record<HelpRole, RoleGuide> = {
     home: '/review',
     showFieldNotes: true,
     intro:
-      'You review the recces captured by field vendors in your territory. Approving a recce unlocks the installation for that outlet; rejecting it sends the vendor back to re-capture.',
+      'You review the recces captured by field vendors in your territory. Approving a recce sends it on to Head Office; rejecting it is final — no further app recce at that outlet (manual recces are still possible).',
     topics: [
       {
         title: 'Work your pending recce approvals',
@@ -149,7 +150,7 @@ export const HELP_CONTENT: Record<HelpRole, RoleGuide> = {
         steps: [
           'Open the recce and check each Element photo against the outlet and the expected Element slots.',
           'Confirm the photos are clear, distinct, and taken at the outlet.',
-          'Tap “Approve”. This unlocks the installation step for the vendor at that outlet.',
+          'Tap “Approve”. The recce goes to Head Office; once HO approves it, the vendor can install at that outlet.',
         ],
       },
       {
@@ -157,7 +158,7 @@ export const HELP_CONTENT: Record<HelpRole, RoleGuide> = {
         steps: [
           'If a photo is unclear, reused, or clearly not at the outlet, tap “Reject”.',
           'Pick the reason code that best explains the problem — the vendor sees this.',
-          'The recce moves to the vendor’s “Needs re-capture” list so they can fix and resubmit.',
+          'Rejecting is final — no further app recce at this outlet (manual recces are still possible). The vendor sees the outlet as “App recce rejected by ASM (final)”.',
         ],
       },
     ],

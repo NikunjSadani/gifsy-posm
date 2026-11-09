@@ -35,29 +35,40 @@ export default function CaptureSettingsPage() {
   const [radius, setRadius] = useState<NumOrEmpty>('');
   const [accuracy, setAccuracy] = useState<NumOrEmpty>('');
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
-    const res = await fetchCaptureConfig();
-    if (!res.success) {
-      setLoadError(res.error || 'Could not load settings.');
-      setLoading(false);
-      return;
-    }
-    apply(res.data);
-    setLoading(false);
-  }, []);
-
-  const apply = (c: CaptureConfig) => {
+  // Declared before its first use (load/save) so nothing reads it before it exists.
+  const apply = useCallback((c: CaptureConfig) => {
     setEnabled(c.geoFence.enabled);
     setRadius(c.geoFence.radiusMeters);
     setAccuracy(c.geoFence.maxAccuracyMeters);
     setNearby(c.nearbyOutletsEnabled);
+  }, []);
+
+  // Fetch only — state is set in the `.then` callback (asynchronously). The initial load relies
+  // on `loading` starting true / `loadError` starting null; Retry goes through load() below.
+  const fetchConfig = useCallback(
+    () =>
+      fetchCaptureConfig().then((res) => {
+        if (!res.success) {
+          setLoadError(res.error || 'Could not load settings.');
+          setLoading(false);
+          return;
+        }
+        apply(res.data);
+        setLoading(false);
+      }),
+    [apply],
+  );
+
+  // Event-driven reload (Retry): clear the error, show the spinner, refetch.
+  const load = () => {
+    setLoading(true);
+    setLoadError(null);
+    return fetchConfig();
   };
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void fetchConfig();
+  }, [fetchConfig]);
 
   const errors = useMemo(
     () => validateGeoFence({ radiusMeters: radius, maxAccuracyMeters: accuracy }),

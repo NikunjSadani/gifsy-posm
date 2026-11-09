@@ -1,6 +1,10 @@
-import { ConflictException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 import { HoReviewService } from './ho-review.service';
+import { AuditReviewService } from '../audit-review/audit-review.service';
+import { HoReclassifyRejectDto } from './dto/ho-reclassify-reject.dto';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import type { PrismaService } from '../prisma/prisma.service';
 
@@ -237,6 +241,7 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
     status: 'SUBMITTED',
     clientId: 'c1',
     reclassifyStatus: 'PENDING',
+    hoReviewStatus: 'NONE',
     // FIX 2: the outlet's live GSB allow-flag, re-checked at commit.
     site: { gsbAllowed: true },
     posms: [
@@ -292,20 +297,94 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
     });
   });
 
-  it('rejectReclassify discards the proposal with NO type change + flips REJECTED', async () => {
+  // ── Owner decision 2026-11-07: HO REJECTING an element change is FINAL ─────────────────────────
+  // Remarks are required, and the whole installation becomes rejected + terminal — the SAME end
+  // state as HO upholding an audit rejection (status AUDIT_REJECTED + hoReviewStatus REJECTED).
+
+  it('rejectReclassify: remarks REQUIRED — blank/whitespace/missing → 400, NOTHING written', async () => {
+    for (const body of [{}, { reason: '' }, { reason: '   ' }] as { reason?: string }[]) {
+      const { prisma, fns } = makePrisma();
+      fns.installation.findFirst.mockResolvedValue(reclassifyLoad());
+      const svc = new HoReviewService(prisma);
+      await expect(
+        svc.rejectReclassify(user({ clientId: 'c1' }), 'i1', body as never),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect(fns.$transaction).not.toHaveBeenCalled();
+      expect(fns.installation.update).not.toHaveBeenCalled();
+      expect(fns.installPosm.update).not.toHaveBeenCalled();
+      expect(fns.auditLog.create).not.toHaveBeenCalled();
+    }
+  });
+
+  it('rejectReclassify: the installation becomes REJECTED + TERMINAL (exact fields), proposal discarded, no type change', async () => {
     const { prisma, fns } = makePrisma();
     fns.installation.findFirst.mockResolvedValue(reclassifyLoad());
-    fns.installation.update.mockResolvedValue({ id: 'i1', reclassifyStatus: 'REJECTED' });
+    fns.installation.update.mockResolvedValue({ id: 'i1' });
     const svc = new HoReviewService(prisma);
-    await svc.rejectReclassify(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'i1', { reason: 'not needed' });
+    await svc.rejectReclassify(user({ role: 'CLIENT_ADMIN', sub: 'ho-1', clientId: 'c1' }), 'i1', {
+      reason: '  Wrong element installed — not acceptable  ',
+    });
 
+    expect(fns.$transaction).toHaveBeenCalledTimes(1);
     const instCall = fns.installation.update.mock.calls[0][0];
+    // Status-guarded: only a still-pending reclassify on a still-live audit transitions.
     expect(instCall.where).toEqual({ id: 'i1', reclassifyStatus: 'PENDING', status: 'SUBMITTED' });
-    expect(instCall.data.reclassifyStatus).toBe('REJECTED');
-    // No element type is committed on a reject.
+    expect(instCall.data).toEqual({
+      reclassifyStatus: 'REJECTED',
+      status: 'AUDIT_REJECTED',
+      hoReviewStatus: 'REJECTED',
+      hoReviewedById: 'ho-1',
+      hoReviewedAt: expect.any(Date),
+      hoRejectionReason: 'Wrong element installed — not acceptable', // trimmed
+    });
+    // The auditor never settled this audit → no audit sign-off or auditor reason is fabricated.
+    expect(instCall.data.auditedById).toBeUndefined();
+    expect(instCall.data.auditedAt).toBeUndefined();
+    expect(instCall.data.rejectionReasonCode).toBeUndefined();
+    expect(instCall.data.rejectionReason).toBeUndefined();
+
+    // No element type is committed on a reject; the staged proposal is cleared.
     expect(fns.reccePosm.update).not.toHaveBeenCalled();
+    expect(fns.installPosm.update).toHaveBeenCalledTimes(1);
     expect(fns.installPosm.update).toHaveBeenCalledWith({ where: { id: 'ip1' }, data: { proposedPosmTypeId: null } });
-    expect(fns.auditLog.create.mock.calls[0][0].data).toMatchObject({ action: 'REJECT', entityType: 'INSTALLATION_RECLASSIFY' });
+
+    const audit = fns.auditLog.create.mock.calls[0][0].data;
+    expect(audit).toMatchObject({ action: 'REJECT', entityType: 'INSTALLATION_RECLASSIFY', entityId: 'i1', actorId: 'ho-1' });
+    expect(audit.oldValues).toEqual({
+      status: 'SUBMITTED',
+      reclassifyStatus: 'PENDING',
+      hoReviewStatus: 'NONE',
+      elements: [{ reccePosmId: 'rp1', posmTypeId: 'old1', proposedPosmTypeId: 'new1' }],
+    });
+    expect(audit.newValues).toEqual({
+      status: 'AUDIT_REJECTED',
+      reclassifyStatus: 'REJECTED',
+      hoReviewStatus: 'REJECTED',
+      reason: 'Wrong element installed — not acceptable',
+      rejectedProposals: [{ reccePosmId: 'rp1', posmTypeId: 'old1', proposedPosmTypeId: 'new1' }],
+    });
+  });
+
+  it('rejectReclassify lost race: guarded write matches 0 rows (P2025) → 409, nothing cleared, no audit row', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue(reclassifyLoad());
+    fns.installation.update.mockRejectedValue(notFoundError());
+    const svc = new HoReviewService(prisma);
+    await expect(
+      svc.rejectReclassify(user({ clientId: 'c1' }), 'i1', { reason: 'no' }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(fns.installPosm.update).not.toHaveBeenCalled();
+    expect(fns.auditLog.create).not.toHaveBeenCalled();
+  });
+
+  it('rejectReclassify on a non-PENDING reclassify → 409, never writes', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue(reclassifyLoad({ reclassifyStatus: 'APPROVED' }));
+    const svc = new HoReviewService(prisma);
+    await expect(
+      svc.rejectReclassify(user({ clientId: 'c1' }), 'i1', { reason: 'no' }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(fns.installation.update).not.toHaveBeenCalled();
   });
 
   it('reclassify decision on a non-PENDING row → 409, never writes', async () => {
@@ -442,5 +521,155 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
     await svcB.approveReclassify(user({ clientId: 'c1' }), 'i1');
     expect(b.fns.installation.update.mock.calls[0][0].where).toEqual({ id: 'i1', reclassifyStatus: 'PENDING', status: 'SUBMITTED' });
     expect(b.fns.installation.update.mock.calls[0][0].data.hoReviewStatus).toBeUndefined();
+  });
+});
+
+/**
+ * After HO rejects an element change the installation is TERMINAL — it must not re-enter ANY queue
+ * (audit, install-HO escalation, reclassify) and must not be re-auditable, re-proposable or
+ * re-decidable. The queues are asserted by evaluating each queue's REAL `where` against the terminal
+ * row (a tiny matcher for the flat equality / `not` / `OR` shapes these queues use).
+ */
+describe('HO-rejected element change — terminal afterwards', () => {
+  const TERMINAL = {
+    id: 'i1',
+    clientId: 'c1',
+    status: 'AUDIT_REJECTED',
+    hoReviewStatus: 'REJECTED',
+    reclassifyStatus: 'REJECTED',
+    hoRejectionReason: 'Wrong element installed',
+    rejectionReasonCode: null,
+    auditedById: null,
+  };
+
+  type Where = Record<string, unknown>;
+  const matches = (where: Where, row: Record<string, unknown>): boolean =>
+    Object.entries(where).every(([k, v]) => {
+      if (k === 'OR') return (v as Where[]).some((w) => matches(w, row));
+      if (k === 'site') return true; // site filters not exercised here
+      if (v && typeof v === 'object' && 'not' in (v as Where)) return row[k] !== (v as Where).not;
+      return row[k] === v;
+    });
+
+  it('is NOT in the install-HO queue (neither the escalation nor the reclassify kind)', async () => {
+    const { prisma, fns } = makePrisma();
+    await new HoReviewService(prisma).listQueue(user({ clientId: 'c1' }), {});
+    expect(matches(fns.installation.findMany.mock.calls[0][0].where, TERMINAL)).toBe(false);
+  });
+
+  it('is NOT in the auditor queue', async () => {
+    const { prisma, fns } = makePrisma();
+    await new AuditReviewService(prisma).listQueue(user({ role: 'AUDITOR', clientId: 'c1' }), {});
+    expect(matches(fns.installation.findMany.mock.calls[0][0].where, TERMINAL)).toBe(false);
+  });
+
+  it('auditor approve / reject afterwards → 409, no write', async () => {
+    for (const act of ['approve', 'reject'] as const) {
+      const { prisma, fns } = makePrisma();
+      fns.installation.findFirst.mockResolvedValue(TERMINAL);
+      const svc = new AuditReviewService(prisma);
+      const p =
+        act === 'approve'
+          ? svc.approve(user({ role: 'AUDITOR', clientId: 'c1' }), 'i1')
+          : svc.reject(user({ role: 'AUDITOR', clientId: 'c1' }), 'i1', { reasonCode: 'OTHER' } as never);
+      await expect(p).rejects.toBeInstanceOf(ConflictException);
+      expect(fns.installation.update).not.toHaveBeenCalled();
+    }
+  });
+
+  it('auditor proposing another element change afterwards → 409, no write', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue({ ...TERMINAL, site: { gsbAllowed: true }, posms: [] });
+    const svc = new AuditReviewService(prisma);
+    await expect(
+      svc.proposeReclassify(user({ role: 'AUDITOR', clientId: 'c1' }), 'i1', { changes: [{ slotNo: 1, posmTypeId: 'x' }] }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(fns.installation.update).not.toHaveBeenCalled();
+  });
+
+  it('HO escalation approve / reject afterwards → 409 (it is not awaiting HO), no write', async () => {
+    for (const act of ['approve', 'reject'] as const) {
+      const { prisma, fns } = makePrisma();
+      fns.installation.findFirst.mockResolvedValue(TERMINAL);
+      const svc = new HoReviewService(prisma);
+      const p =
+        act === 'approve'
+          ? svc.approve(user({ clientId: 'c1' }), 'i1')
+          : svc.reject(user({ clientId: 'c1' }), 'i1', {});
+      await expect(p).rejects.toBeInstanceOf(ConflictException);
+      expect(fns.installation.update).not.toHaveBeenCalled();
+    }
+  });
+
+  it('the HO detail read flags the terminal element-change rejection (kind stays non-actionable)', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue({
+      ...TERMINAL,
+      version: 1, capturedAt: null, receivedAt: new Date(), auditedAt: null, hoReviewedAt: new Date(),
+      rejectionReason: null,
+      site: { id: 's1', code: 'S1', name: 'Site', town: null, lat: null, lng: null },
+      submittedBy: { id: 'v1', name: 'Rep' }, auditedBy: null, hoReviewedBy: { id: 'ho-1', name: 'HO' },
+      reclassifyProposedBy: { id: 'a1', name: 'Auditor' },
+      recce: { id: 'r1', captureLat: null, captureLng: null, captureAccuracy: null, geoFenceOk: null },
+      posms: [],
+    });
+    const item = await new HoReviewService(prisma).getInstallation(user({ clientId: 'c1' }), 'i1');
+    expect(item.reclassifyRejectedFinal).toBe(true);
+    expect(item.hoRejectionReason).toBe('Wrong element installed');
+    expect(item.reclassifyStatus).toBe('REJECTED');
+    expect(item.hoReviewStatus).toBe('REJECTED');
+  });
+
+  it("the HO detail read exposes the tenant's geofence radius as fenceRadiusMeters", async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue({
+      ...TERMINAL,
+      version: 1, capturedAt: null, receivedAt: new Date(), auditedAt: null, hoReviewedAt: null,
+      rejectionReason: null,
+      site: { id: 's1', code: 'S1', name: 'Site', town: null, lat: null, lng: null },
+      submittedBy: { id: 'v1', name: 'Rep' }, auditedBy: null, hoReviewedBy: null, reclassifyProposedBy: null,
+      recce: { id: 'r1', captureLat: null, captureLng: null, captureAccuracy: null, geoFenceOk: null },
+      posms: [],
+      client: { settings: { posmCapture: { geoFence: { enabled: true, radiusMeters: 40 } } } },
+    });
+    const item = await new HoReviewService(prisma).getInstallation(user({ clientId: 'c1' }), 'i1');
+    expect(fns.installation.findFirst.mock.calls[0][0].include.client).toEqual({ select: { settings: true } });
+    expect(item.fenceRadiusMeters).toBe(40);
+  });
+
+  it('an HO-upheld AUDIT rejection is NOT flagged as an element-change rejection', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue({
+      ...TERMINAL,
+      reclassifyStatus: 'NONE',
+      rejectionReasonCode: 'BLURRY',
+      version: 1, capturedAt: null, receivedAt: new Date(), auditedAt: new Date(), hoReviewedAt: new Date(),
+      rejectionReason: null,
+      site: { id: 's1', code: 'S1', name: 'Site', town: null, lat: null, lng: null },
+      submittedBy: { id: 'v1', name: 'Rep' }, auditedBy: { id: 'a1', name: 'Auditor' }, hoReviewedBy: null,
+      reclassifyProposedBy: null,
+      recce: { id: 'r1', captureLat: null, captureLng: null, captureAccuracy: null, geoFenceOk: null },
+      posms: [],
+    });
+    const item = await new HoReviewService(prisma).getInstallation(user({ clientId: 'c1' }), 'i1');
+    expect(item.reclassifyRejectedFinal).toBe(false);
+  });
+});
+
+describe('HoReclassifyRejectDto — remarks are REQUIRED (the request 400s at the pipe)', () => {
+  const errs = async (body: unknown) =>
+    validate(plainToInstance(HoReclassifyRejectDto, body as object));
+
+  it('missing / empty / whitespace-only / non-string → invalid', async () => {
+    for (const body of [{}, { reason: '' }, { reason: '    ' }, { reason: 42 }]) {
+      expect((await errs(body)).length).toBeGreaterThan(0);
+    }
+  });
+
+  it('over 500 chars → invalid; a normal remark is valid and trimmed', async () => {
+    expect((await errs({ reason: 'x'.repeat(501) })).length).toBeGreaterThan(0);
+    const dto: HoReclassifyRejectDto = plainToInstance(HoReclassifyRejectDto, { reason: '  wrong element  ' });
+    expect(await validate(dto)).toHaveLength(0);
+    expect(dto.reason).toBe('wrong element');
   });
 });

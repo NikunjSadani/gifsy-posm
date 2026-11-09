@@ -12,7 +12,7 @@
  * wrapped by their layouts — the page is therefore self-contained (own container + back link).
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import {
   ArrowLeft,
@@ -40,18 +40,24 @@ import {
 
 const ADMIN_ROLES: HelpRole[] = ['CLIENT_ADMIN', 'GIFSY_ADMIN'];
 
+// The stored user is localStorage-backed (not reactive), so there is nothing to subscribe to.
+const noopSubscribe = () => () => {};
+const readStoredRole = (): string | null => getStoredUser()?.role ?? null;
+const serverStoredRole = (): string | null | undefined => undefined;
+
 export default function HelpPage() {
   // role: undefined = still resolving; null = resolved but unknown/no session; string = known.
-  const [role, setRole] = useState<string | null | undefined>(undefined);
-  // The role whose guide is currently displayed (admins can switch this).
-  const [viewRole, setViewRole] = useState<HelpRole | null>(null);
-
-  useEffect(() => {
-    const user = getStoredUser();
-    const r = user?.role ?? null;
-    setRole(r);
-    if (isHelpRole(r)) setViewRole(r);
-  }, []);
+  // Read from localStorage via useSyncExternalStore: the server/hydration snapshot is undefined
+  // (→ the loading state), then the client snapshot resolves it — no setState in an effect.
+  const role = useSyncExternalStore<string | null | undefined>(
+    noopSubscribe,
+    readStoredRole,
+    serverStoredRole,
+  );
+  // The role whose guide is currently displayed: the admin's explicit switch, else the caller's
+  // own role (derived during render instead of mirrored into state).
+  const [pickedRole, setViewRole] = useState<HelpRole | null>(null);
+  const viewRole: HelpRole | null = pickedRole ?? (isHelpRole(role) ? role : null);
 
   const isAdmin = isHelpRole(role) && ADMIN_ROLES.includes(role);
   // The caller's OWN role (null if unknown) — used to gate the "go to my home" CTA so an admin

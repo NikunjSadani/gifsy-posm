@@ -19,7 +19,8 @@ export type HoReviewStatus = 'NONE' | 'PENDING' | 'APPROVED' | 'REJECTED';
  * separate fields + mutually-exclusive installation statuses):
  *   - 'AUDIT_REJECT' — the auditor rejected; HO overrides or upholds.
  *   - 'RECLASSIFY'   — the auditor proposed a new element type; HO applies it (returning the install
- *                      to the auditor) or rejects the change. Workstream C.
+ *                      to the auditor) or rejects the change — which is FINAL: the installation is
+ *                      rejected (owner decision 2026-11-07). Workstream C.
  */
 export type HoReviewKind = 'AUDIT_REJECT' | 'RECLASSIFY';
 
@@ -53,6 +54,13 @@ export interface HoQueueItem {
   /** WHY it escalated — the auditor's controlled reason + optional note. */
   auditRejection: { reasonCode: RejectReasonCode | null; reason: string | null };
   hoRejectionReason: string | null;
+  /**
+   * Owner decision 2026-11-07: true when HO REJECTED the auditor's element change — the installation
+   * is then rejected and terminal (status AUDIT_REJECTED + HO REJECTED, HO remarks in hoRejectionReason).
+   */
+  reclassifyRejectedFinal?: boolean;
+  /** Tenant geofence radius R (metres) for the distance pills; absent on an older API → 100 m default. */
+  fenceRadiusMeters?: number;
   recceGeo: {
     lat: number | null;
     lng: number | null;
@@ -115,12 +123,53 @@ export function approveReclassify(id: string): Promise<ApiResponse<unknown>> {
   return api.post<unknown>(`/api/ho-review/installations/${encodeURIComponent(id)}/reclassify/approve`, {});
 }
 
+/** Body for rejecting an element change — HO's remarks are REQUIRED (owner decision 2026-11-07). */
+export interface HoReclassifyRejectBody {
+  reason: string;
+}
+
 /**
- * Workstream C — HO REJECTS an auditor's element reclassification: discard the proposal, no type
- * change (reclassifyStatus PENDING → REJECTED). An optional note is recorded in the audit trail.
+ * HO REJECTS an auditor's element reclassification — FINAL (owner decision 2026-11-07): the proposal
+ * is discarded (no type change) AND the installation is rejected, terminal. Remarks are required
+ * (the API 400s on blank); sent trimmed.
  */
-export function rejectReclassify(id: string, body: HoRejectBody = {}): Promise<ApiResponse<unknown>> {
-  return api.post<unknown>(`/api/ho-review/installations/${encodeURIComponent(id)}/reclassify/reject`, body);
+export function rejectReclassify(id: string, body: HoReclassifyRejectBody): Promise<ApiResponse<unknown>> {
+  return api.post<unknown>(`/api/ho-review/installations/${encodeURIComponent(id)}/reclassify/reject`, {
+    reason: body.reason.trim(),
+  });
+}
+
+/**
+ * The honest terminal / decided outcome of an installation for the "no longer awaiting review"
+ * state of the HO + auditor consoles. null while it is still live (nothing final to say).
+ */
+export function installOutcome(inst: {
+  status: string;
+  hoReviewStatus?: string | null;
+  reclassifyRejectedFinal?: boolean;
+}): string | null {
+  if (inst.reclassifyRejectedFinal) return 'Installation rejected — element change declined by HO (final)';
+  if (inst.status === 'AUDIT_REJECTED' && inst.hoReviewStatus === 'REJECTED') {
+    return 'Installation rejected — audit rejection upheld by HO (final)';
+  }
+  if (inst.status === 'AUDIT_REJECTED' && inst.hoReviewStatus === 'APPROVED') {
+    return 'Approved by HO (audit rejection overridden)';
+  }
+  if (inst.status === 'AUDIT_REJECTED') return 'Audit rejected — awaiting HO review';
+  if (inst.status === 'AUDIT_APPROVED') return 'Audit approved';
+  return null;
+}
+
+/**
+ * True when a decided installation ended in a FINAL rejection (HO declined an element change, or
+ * upheld the audit rejection) — the terminal screen then shows a red reject icon, not a grey check.
+ */
+export function isFinalInstallRejection(inst: {
+  status: string;
+  hoReviewStatus?: string | null;
+  reclassifyRejectedFinal?: boolean;
+}): boolean {
+  return !!inst.reclassifyRejectedFinal || (inst.status === 'AUDIT_REJECTED' && inst.hoReviewStatus === 'REJECTED');
 }
 
 /** Short badge label distinguishing the two HO review kinds. */

@@ -11,6 +11,7 @@
 
 import { api, type ApiResponse } from '@/lib/api-client';
 import type { ApprovalRecord, ElementTypeBreakdown } from '@/lib/review/api';
+import { appendRecceMode, type RecceModeFilter } from './recce-mode';
 
 // Re-export the drill-down record shapes so analytics call sites (and the shared
 // MetricDrilldownSheet) can import them from one place. The backend's
@@ -19,12 +20,19 @@ export type { ApprovalRecord, ElementTypeBreakdown };
 
 // ─── Domain types (mirror the AnalyticsService response shapes) ────────────────
 
+// The Execution-funnel All / App / Manual vocabulary lives in its own import-free module (shared
+// with the ASM review client); re-exported here so analytics call sites import from one place.
+export * from './recce-mode';
+
 /** GET /api/analytics/summary */
 export interface SummaryWaterfall {
   totalSites: number;
   recced: number;
-  /** ASM-approved: status APPROVED, regardless of the HO review stage. */
-  approved: number;
+  /**
+   * ASM-approved: status APPROVED, regardless of the HO review stage. `null` under
+   * `recceMode=MANUAL` (manual recces skip the ASM — the funnel renders it as N/A).
+   */
+  approved: number | null;
   /** HO-approved / installable: status APPROVED && hoReviewStatus APPROVED (subset of `approved`). */
   hoApproved: number;
   installed: number;
@@ -78,6 +86,8 @@ export interface AnalyticsSummary {
   /** The funnel broken down per element type (PosmType), element-grain. Ordered recced desc, name. */
   elementFunnels: ElementFunnelRow[];
   manual: SummaryManual;
+  /** Echo of the `recceMode` the waterfall was computed for (absent on an older backend → ALL). */
+  recceMode?: RecceModeFilter;
 }
 
 /** GET /api/analytics/vendor-scorecards */
@@ -239,14 +249,22 @@ export function formatPct(pct: number | null | undefined): string {
 /**
  * Compute a conversion percentage numerator/denominator. Returns null (→ "—") when the
  * denominator is 0 or missing, so a "0 of 0" ratio is honestly blank rather than "0%".
+ *
+ * NOT clamped (owner decision D4, FUNNEL-RECCE-MODE-TOGGLE-PLAN.md): the old 100% cap hid real
+ * data (e.g. HO > ASM approved because manual recces skip the ASM). The funnel now picks an honest
+ * denominator per recce mode instead (see `buildFunnel`), and a value above 100% — e.g. Recce vs
+ * Total outlets, since rows count RECCES and an outlet can carry several — is shown as-is.
+ * Anything that needs a bounded value (a bar width) must clamp itself — see `barPct`.
  */
 export function conversionPct(numerator: number, denominator: number): number | null {
   if (!denominator || denominator <= 0) return null;
-  // Clamp at 100%: a funnel bar can't exceed full width, and a step conversion can't honestly
-  // exceed the prior stage. The POSM recce funnel has two paths (APP: recce→ASM→HO; MANUAL:
-  // recce→HO, skipping ASM), so e.g. HO-approved (all modes) can exceed ASM-approved (APP-only) —
-  // showing ">100% of prev" would read as broken, so we cap the displayed conversion at 100%.
-  return Math.min(100, (numerator / denominator) * 100);
+  return (numerator / denominator) * 100;
+}
+
+/** A bar width (% of full width): `conversionPct` clamped to [0, 100]; null when there is no base. */
+export function barPct(numerator: number, denominator: number): number | null {
+  const pct = conversionPct(numerator, denominator);
+  return pct == null ? null : Math.max(0, Math.min(100, pct));
 }
 
 /** Format an average-turnaround value in days. Null / NaN → "—"; otherwise "N.N d". */
@@ -268,27 +286,45 @@ export type FunnelStageKey =
 export interface FunnelStage {
   key: FunnelStageKey;
   label: string;
-  count: number;
-  /** Bar width as a % of the funnel's top (totalSites); null when totalSites is 0. */
+  /** The stage count; null when the stage doesn't apply (ASM approved under MANUAL) or is absent. */
+  count: number | null;
+  /** Bar width as a % of the funnel's top (totalSites), clamped to 100; null when totalSites is 0. */
   pctOfTotal: number | null;
-  /** Conversion % from the immediately-previous stage; null for the first stage / 0 prev. */
+  /** Conversion % from the stage's reference stage (UNCLAMPED); null for the first stage / 0 base. */
   conversionFromPrev: number | null;
-  /** The drill-down metric this stage opens — every funnel stage is now drillable via the sheet. */
+  /** The drill-down metric this stage opens — every applicable funnel stage is drillable. */
   metric: AnalyticsMetric;
+  /**
+   * True when the stage doesn't exist for the selected recce mode (ASM approved under MANUAL —
+   * manual recces skip the ASM, D3). The row stays in place, greyed, and is NOT clickable.
+   */
+  notApplicable?: boolean;
+  /**
+   * Whether the stage's drill-down + Excel narrow by the funnel's recce mode. False only for
+   * Total outlets (the outlet universe is the same in every mode, D2).
+   */
+  modeScoped: boolean;
 }
 
 /**
  * Turn the summary waterfall counts into an ordered 6-stage funnel with bar widths (share of
- * total sites) and step-to-step conversion percentages. The funnel order is
- * Total sites → Recced → ASM approved → HO approved → Installed → Audited, so an ASM-approved
+ * total sites, clamped) and step conversion percentages (unclamped). The order is
+ * Total outlets → Recce → ASM approved → HO approved → Installed → Audited, so an ASM-approved
  * recce is never conflated with an installable (HO-approved) one. Pure + deterministic so the
- * admin and vendor funnels render identically. Every stage carries the drill-down `metric` the
- * unified sheet opens — including HO approved, which the dedicated `/drilldown` endpoint now
- * resolves correctly (the old records endpoint had no hoReviewStatus lens, so it was dead before).
+ * admin and vendor funnels render identically.
+ *
+ * `mode` is the recce mode the counts were computed for (FUNNEL-RECCE-MODE-TOGGLE-PLAN.md):
+ *   - MANUAL: manual recces skip the ASM, so the ASM-approved stage is `notApplicable` (D3).
+ *   - HO "% of prev" (D4): vs ASM approved under APP (HO ⊆ ASM there); vs Recce under ALL and
+ *     MANUAL (the ASM stage is partial / absent, so it isn't an honest base).
+ * Total outlets is mode-independent (D2) and its drill-down never carries the mode.
  */
-export function buildFunnel(w: SummaryWaterfall): FunnelStage[] {
+export function buildFunnel(w: SummaryWaterfall, mode: RecceModeFilter = 'ALL'): FunnelStage[] {
   const total = w.totalSites;
-  const pctOfTotal = (n: number) => conversionPct(n, total);
+  const pctOfTotal = (n: number) => barPct(n, total);
+  const asmNa = mode === 'MANUAL';
+  const asmApproved = asmNa ? null : w.approved ?? null;
+  const hoBase = mode === 'APP' ? asmApproved ?? 0 : w.recced;
   return [
     {
       key: 'totalSites',
@@ -297,6 +333,7 @@ export function buildFunnel(w: SummaryWaterfall): FunnelStage[] {
       pctOfTotal: total > 0 ? 100 : null,
       conversionFromPrev: null,
       metric: 'total-outlets',
+      modeScoped: false,
     },
     {
       key: 'recced',
@@ -305,22 +342,26 @@ export function buildFunnel(w: SummaryWaterfall): FunnelStage[] {
       pctOfTotal: pctOfTotal(w.recced),
       conversionFromPrev: conversionPct(w.recced, w.totalSites),
       metric: 'recce',
+      modeScoped: true,
     },
     {
       key: 'approved',
       label: 'ASM approved',
-      count: w.approved,
-      pctOfTotal: pctOfTotal(w.approved),
-      conversionFromPrev: conversionPct(w.approved, w.recced),
+      count: asmApproved,
+      pctOfTotal: asmApproved == null ? null : pctOfTotal(asmApproved),
+      conversionFromPrev: asmApproved == null ? null : conversionPct(asmApproved, w.recced),
       metric: 'asm-approved',
+      modeScoped: true,
+      ...(asmNa ? { notApplicable: true } : {}),
     },
     {
       key: 'hoApproved',
       label: 'HO approved',
       count: w.hoApproved,
       pctOfTotal: pctOfTotal(w.hoApproved),
-      conversionFromPrev: conversionPct(w.hoApproved, w.approved),
+      conversionFromPrev: conversionPct(w.hoApproved, hoBase),
       metric: 'ho-approved',
+      modeScoped: true,
     },
     {
       key: 'installed',
@@ -330,6 +371,7 @@ export function buildFunnel(w: SummaryWaterfall): FunnelStage[] {
       // Conversion is measured from HO approved (the installable set), not ASM approved.
       conversionFromPrev: conversionPct(w.installed, w.hoApproved),
       metric: 'installed',
+      modeScoped: true,
     },
     {
       key: 'audited',
@@ -338,6 +380,7 @@ export function buildFunnel(w: SummaryWaterfall): FunnelStage[] {
       pctOfTotal: pctOfTotal(w.audited),
       conversionFromPrev: conversionPct(w.audited, w.installed),
       metric: 'audited',
+      modeScoped: true,
     },
   ];
 }
@@ -381,11 +424,16 @@ export function exportUrl(): string {
  * `<a href download>` so the edge proxy injects auth and the browser streams the attachment; a
  * VENDOR_HO / ASM download is fleet- / territory-scoped SERVER-SIDE (an injected vendorId is ignored).
  */
-export function drilldownExportUrl(metric: string, opts: { vendorId?: string } = {}): string {
+export function drilldownExportUrl(
+  metric: string,
+  opts: { vendorId?: string; recceMode?: RecceModeFilter } = {},
+): string {
   const params = new URLSearchParams();
   params.set('metric', metric);
   const vendorId = opts.vendorId?.trim();
   if (vendorId) params.set('vendorId', vendorId);
+  // An Execution-funnel row's export narrows by the funnel's recce mode (ALL is omitted).
+  appendRecceMode(params, opts.recceMode);
   // Pass this app's origin so the full-column report's photo hyperlinks resolve as ABSOLUTE links
   // (the backend sits behind the proxy and can't know it); the server validates/sanitises it.
   if (typeof window !== 'undefined' && window.location?.origin) {
@@ -430,9 +478,32 @@ export function toAnalyticsMediaUrl(viewPath: string): string {
 
 // ─── Network calls ─────────────────────────────────────────────────────────────
 
-/** GET the headline funnel + KPI + manual summary (role-scoped server-side). */
-export function fetchSummary(): Promise<ApiResponse<AnalyticsSummary>> {
-  return api.get<AnalyticsSummary>('/api/analytics/summary');
+/**
+ * GET the headline funnel + KPI + manual summary (role-scoped server-side). `recceMode` (APP /
+ * MANUAL) narrows the WATERFALL only — callers use a mode-scoped summary for the Execution funnel
+ * and the plain (ALL) summary for the KPI tiles / element funnel (D7). ALL is omitted from the URL.
+ */
+export function fetchSummary(opts: { recceMode?: RecceModeFilter } = {}): Promise<ApiResponse<AnalyticsSummary>> {
+  const params = new URLSearchParams();
+  appendRecceMode(params, opts.recceMode);
+  const qs = params.toString();
+  return api.get<AnalyticsSummary>(`/api/analytics/summary${qs ? `?${qs}` : ''}`);
+}
+
+/**
+ * GET the Execution-funnel waterfall for one recce mode (the `summary` endpoint, mode-scoped). Used
+ * ONLY by the funnel card — KPI tiles / element funnel keep the plain summary (D7). If the backend
+ * echoes a different `recceMode` than requested (an API that ignored the filter), this fails loudly
+ * rather than showing ALL numbers under an App / Manual label. A missing echo is tolerated.
+ */
+export async function fetchFunnelWaterfall(mode: RecceModeFilter): Promise<ApiResponse<SummaryWaterfall>> {
+  const res = await fetchSummary({ recceMode: mode });
+  if (!res.success) return res;
+  const echoed = res.data.recceMode;
+  if (echoed && echoed !== mode) {
+    return { success: false, error: 'The funnel filter is not available right now. Please try again later.' };
+  }
+  return { success: true, data: res.data.waterfall };
 }
 
 /** GET vendor scorecards (admin = all vendors; VENDOR_HO = only their own row). */
@@ -453,7 +524,7 @@ export function fetchGeo(stage: AnalyticsStage): Promise<ApiResponse<GeoResult>>
  */
 export function drilldownQueryString(
   metric: string,
-  opts: { vendorId?: string; afterId?: string; limit?: number } = {},
+  opts: { vendorId?: string; afterId?: string; limit?: number; recceMode?: RecceModeFilter } = {},
 ): string {
   const params = new URLSearchParams();
   params.set('metric', metric);
@@ -462,6 +533,7 @@ export function drilldownQueryString(
   const afterId = opts.afterId?.trim();
   if (afterId) params.set('afterId', afterId);
   if (opts.limit != null) params.set('limit', String(opts.limit));
+  appendRecceMode(params, opts.recceMode);
   return `?${params.toString()}`;
 }
 
@@ -473,7 +545,7 @@ export function drilldownQueryString(
  */
 export function fetchAnalyticsDrilldown(
   metric: string,
-  opts: { vendorId?: string; afterId?: string; limit?: number } = {},
+  opts: { vendorId?: string; afterId?: string; limit?: number; recceMode?: RecceModeFilter } = {},
 ): Promise<ApiResponse<AnalyticsDrilldownResult>> {
   return api.get<AnalyticsDrilldownResult>(`/api/analytics/drilldown${drilldownQueryString(metric, opts)}`);
 }

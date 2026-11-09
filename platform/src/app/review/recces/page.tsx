@@ -39,36 +39,54 @@ export default function ReviewQueuePage() {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [bulkLoading, setBulkLoading] = useState(false);
 
-  const load = useCallback(async () => {
+  // Fetch only — state is set in the `.then` callback (asynchronously).
+  const fetchQueueInto = useCallback(
+    () =>
+      fetchQueue({
+        siteCode: applied.siteCode || undefined,
+        town: applied.town || undefined,
+        page,
+        limit: PAGE_SIZE,
+      }).then((res) => {
+        if (res.success) {
+          setItems(res.data.items);
+          setTotal(res.data.total);
+          // Drop any selections no longer present on the page.
+          setSelected((prev) => {
+            const present = new Set(res.data.items.map((i) => i.id));
+            const next = new Set<string>();
+            prev.forEach((id) => present.has(id) && next.add(id));
+            return next;
+          });
+        } else {
+          setError(res.error || 'Could not load the review queue.');
+          setItems([]);
+          setTotal(0);
+        }
+        setLoading(false);
+      }),
+    [applied, page],
+  );
+
+  // Event-driven reload (Refresh / Retry / after a bulk action): spinner + clear error, refetch.
+  const load = () => {
     setLoading(true);
     setError(null);
-    const res = await fetchQueue({
-      siteCode: applied.siteCode || undefined,
-      town: applied.town || undefined,
-      page,
-      limit: PAGE_SIZE,
-    });
-    if (res.success) {
-      setItems(res.data.items);
-      setTotal(res.data.total);
-      // Drop any selections no longer present on the page.
-      setSelected((prev) => {
-        const present = new Set(res.data.items.map((i) => i.id));
-        const next = new Set<string>();
-        prev.forEach((id) => present.has(id) && next.add(id));
-        return next;
-      });
-    } else {
-      setError(res.error || 'Could not load the review queue.');
-      setItems([]);
-      setTotal(0);
-    }
-    setLoading(false);
-  }, [applied, page]);
+    return fetchQueueInto();
+  };
+
+  // Applying filters / changing page also shows the spinner + clears the error before the refetch
+  // (adjusted during render rather than synchronously inside the fetch effect).
+  const [prevQuery, setPrevQuery] = useState({ applied, page });
+  if (prevQuery.applied !== applied || prevQuery.page !== page) {
+    setPrevQuery({ applied, page });
+    setLoading(true);
+    setError(null);
+  }
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void fetchQueueInto();
+  }, [fetchQueueInto]);
 
   const summary = useMemo(() => summarizeQueue(items), [items]);
   const allSelected = items.length > 0 && selected.size === items.length;

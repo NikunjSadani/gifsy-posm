@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, cleanup, act } from '@testing-library/react';
+import { render, screen, cleanup, act, fireEvent } from '@testing-library/react';
 
 // ── Mocks ─────────────────────────────────────────────────────────────────────
 const push = vi.fn();
@@ -147,5 +147,168 @@ describe('ReccePage — for-site resolver (no ?recceId)', () => {
     expect(await screen.findByText('Re-capture recce')).toBeInTheDocument();
     expect((await screen.findByRole('combobox') as HTMLSelectElement).value).toBe('gsb'); // pre-filled, editable
     expect(screen.queryByText(/already has a/i)).toBeNull(); // not the blocked state
+  });
+});
+
+describe('ReccePage — D6: an ASM rejection is final for the APP flow', () => {
+  const posmTypes = { success: true, data: [{ id: 'gsb', code: 'GSB', name: 'Glow Sign Board', isActive: true }] };
+
+  it('for-site asmRejectedFinal → "App recce rejected by ASM (final)", NO app capture/submit, manual path kept', async () => {
+    recceIdValue = null;
+    apiGet.mockImplementation((url: string) => {
+      if (url.startsWith('/api/posm-types')) return Promise.resolve(posmTypes);
+      if (url.startsWith('/api/sites/')) return Promise.resolve({ success: true, data: { gsbAllowed: true, name: 'Outlet 9', code: 'S9' } });
+      if (url.startsWith('/api/recce/for-site/')) return Promise.resolve({ success: true, data: { recce: null, asmRejectedFinal: true } });
+      return Promise.resolve({ success: true, data: { recces: [], total: 0, page: 1, limit: 200 } });
+    });
+
+    await act(async () => {
+      render(<ReccePage params={Promise.resolve({ siteId: SITE_ID })} />);
+    });
+
+    expect(await screen.findByTestId('asm-rejected-final')).toHaveTextContent('App recce rejected by ASM (final)');
+    // D6 is APP-only: the manual-recce path stays available.
+    expect(screen.getByTestId('final-manual-recce')).toHaveTextContent('Log a manual recce instead');
+    // …and carries the outlet code so the manual form prefills + attaches without retyping.
+    fireEvent.click(screen.getByTestId('final-manual-recce'));
+    expect(push).toHaveBeenLastCalledWith('/field/manual?outletId=S9');
+    expect(screen.queryByRole('combobox')).toBeNull(); // no element capture
+    expect(screen.queryByRole('button', { name: /submit recce/i })).toBeNull();
+    expect(screen.queryByText('Re-capture recce')).toBeNull();
+    expect(screen.queryByText('Add second Element')).toBeNull();
+  });
+
+  it('?recceId of an ASM-rejected recce (asmRejectedFinal) → final, with the ASM reason, no re-capture', async () => {
+    apiGet.mockImplementation((url: string) => {
+      if (url.startsWith('/api/posm-types')) return Promise.resolve(posmTypes);
+      if (url.startsWith('/api/sites/')) return Promise.resolve({ success: true, data: { gsbAllowed: true } });
+      if (url.startsWith('/api/recce/')) return Promise.resolve({ success: true, data: { ...RECCE_DETAIL, asmRejectedFinal: true } });
+      return Promise.resolve({ success: true, data: { recces: [], total: 0, page: 1, limit: 200 } });
+    });
+
+    await act(async () => {
+      render(<ReccePage params={Promise.resolve({ siteId: SITE_ID })} />);
+    });
+
+    const banner = await screen.findByTestId('asm-rejected-final');
+    expect(banner).toHaveTextContent('App recce rejected by ASM (final)');
+    expect(banner).toHaveTextContent('Photo was blurry');
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(screen.queryByText('Re-capture recce')).toBeNull();
+  });
+
+  it('an HO-rejected recce (asmRejectedFinal false) keeps the normal re-capture flow', async () => {
+    apiGet.mockImplementation((url: string) => {
+      if (url.startsWith('/api/posm-types')) return Promise.resolve(posmTypes);
+      if (url.startsWith('/api/sites/')) return Promise.resolve({ success: true, data: { gsbAllowed: true } });
+      if (url.startsWith('/api/recce/')) {
+        return Promise.resolve({
+          success: true,
+          data: { ...RECCE_DETAIL, hoReviewStatus: 'REJECTED', hoRejectionReasonCode: 'WRONG_POSM', asmRejectedFinal: false },
+        });
+      }
+      return Promise.resolve({ success: true, data: { recces: [], total: 0, page: 1, limit: 200 } });
+    });
+
+    await act(async () => {
+      render(<ReccePage params={Promise.resolve({ siteId: SITE_ID })} />);
+    });
+
+    expect(await screen.findByText('Re-capture recce')).toBeInTheDocument();
+    expect(screen.queryByTestId('asm-rejected-final')).toBeNull();
+    expect(await screen.findByRole('combobox')).toBeInTheDocument();
+  });
+});
+
+describe('ReccePage — for-site: decide by the RECCE, not the site flag', () => {
+  const posmTypes = { success: true, data: [{ id: 'gsb', code: 'GSB', name: 'Glow Sign Board', isActive: true }] };
+  const mockForSite = (data: unknown) => {
+    recceIdValue = null;
+    apiGet.mockImplementation((url: string) => {
+      if (url.startsWith('/api/posm-types')) return Promise.resolve(posmTypes);
+      if (url.startsWith('/api/sites/')) return Promise.resolve({ success: true, data: { gsbAllowed: true, name: 'Outlet 9', code: 'S9' } });
+      if (url.startsWith('/api/recce/for-site/')) return Promise.resolve({ success: true, data });
+      return Promise.resolve({ success: true, data: { recces: [], total: 0, page: 1, limit: 200 } });
+    });
+  };
+
+  it('a re-capturable HO-rejected MANUAL recce + app flow closed → normal resubmit, badge as context only', async () => {
+    mockForSite({
+      recce: { ...RECCE_DETAIL, hoReviewStatus: 'REJECTED', hoRejectionReasonCode: 'WRONG_POSM', asmRejectedFinal: false },
+      asmRejectedFinal: true,
+    });
+    await act(async () => {
+      render(<ReccePage params={Promise.resolve({ siteId: SITE_ID })} />);
+    });
+
+    expect(await screen.findByText('Re-capture recce')).toBeInTheDocument();
+    expect(await screen.findByRole('combobox')).toBeInTheDocument(); // capture form is live
+    expect(screen.getByTestId('app-flow-closed-badge')).toHaveTextContent('App recce rejected by ASM (final)');
+    expect(screen.queryByTestId('asm-rejected-final')).toBeNull(); // NOT the terminal state
+    expect(screen.queryByTestId('final-manual-recce')).toBeNull();
+  });
+
+  it('the returned recce is itself ASM-final + site flag → final state with the manual path', async () => {
+    mockForSite({ recce: { ...RECCE_DETAIL, asmRejectedFinal: true }, asmRejectedFinal: true });
+    await act(async () => {
+      render(<ReccePage params={Promise.resolve({ siteId: SITE_ID })} />);
+    });
+
+    expect(await screen.findByTestId('asm-rejected-final')).toHaveTextContent('App recce rejected by ASM (final)');
+    expect(screen.getByTestId('final-manual-recce')).toBeInTheDocument();
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(screen.queryByTestId('app-flow-closed-badge')).toBeNull();
+  });
+});
+
+describe('ReccePage — final screen details', () => {
+  const posmTypes = { success: true, data: [{ id: 'gsb', code: 'GSB', name: 'Glow Sign Board', isActive: true }] };
+  const mockForSite = (data: unknown) => {
+    recceIdValue = null;
+    apiGet.mockImplementation((url: string) => {
+      if (url.startsWith('/api/posm-types')) return Promise.resolve(posmTypes);
+      if (url.startsWith('/api/sites/')) return Promise.resolve({ success: true, data: { gsbAllowed: true, name: 'Outlet 9', code: 'S9' } });
+      if (url.startsWith('/api/recce/for-site/')) return Promise.resolve({ success: true, data });
+      return Promise.resolve({ success: true, data: { recces: [], total: 0, page: 1, limit: 200 } });
+    });
+  };
+
+  it('heading "App recce closed" + the asmRejection reason (code label)', async () => {
+    mockForSite({ recce: null, asmRejectedFinal: true, asmRejection: { reasonCode: 'WRONG_SITE', reason: null, rejectedAt: null } });
+    await act(async () => {
+      render(<ReccePage params={Promise.resolve({ siteId: SITE_ID })} />);
+    });
+    expect(await screen.findByText('App recce closed')).toBeInTheDocument();
+    expect(await screen.findByTestId('asm-final-reason')).toHaveTextContent('Wrong outlet');
+    const back = screen.getByRole('button', { name: 'Back to Recce to do' });
+    expect(back).toHaveAttribute('type', 'button');
+    expect(back.className).toContain('min-h-[44px]');
+  });
+
+  it('shows free-text-only reasons too (no code)', async () => {
+    mockForSite({ recce: null, asmRejectedFinal: true, asmRejection: { reasonCode: null, reason: 'Shop shut permanently' } });
+    await act(async () => {
+      render(<ReccePage params={Promise.resolve({ siteId: SITE_ID })} />);
+    });
+    expect(await screen.findByTestId('asm-final-reason')).toHaveTextContent('Shop shut permanently');
+  });
+
+  it('shows BOTH the code label and the free-text note', async () => {
+    mockForSite({ recce: null, asmRejectedFinal: true, asmRejection: { reasonCode: 'WRONG_SITE', reason: 'Board is on the neighbouring shop' } });
+    await act(async () => {
+      render(<ReccePage params={Promise.resolve({ siteId: SITE_ID })} />);
+    });
+    expect(await screen.findByTestId('asm-final-reason')).toHaveTextContent(
+      'Reason: Wrong outlet — Board is on the neighbouring shop',
+    );
+  });
+
+  it('no asmRejection (older payload) → no reason line, still final', async () => {
+    mockForSite({ recce: null, asmRejectedFinal: true });
+    await act(async () => {
+      render(<ReccePage params={Promise.resolve({ siteId: SITE_ID })} />);
+    });
+    expect(await screen.findByTestId('asm-rejected-final')).toBeInTheDocument();
+    expect(screen.queryByTestId('asm-final-reason')).toBeNull();
   });
 });

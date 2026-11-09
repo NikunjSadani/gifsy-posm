@@ -6,7 +6,7 @@
  * is loaded client-side only (`ssr:false`) since Leaflet needs `window`.
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import dynamic from 'next/dynamic';
 import { LocateFixed, Loader2, AlertCircle, RefreshCw } from 'lucide-react';
 import { SiteSheet } from '@/components/field/site-sheet';
@@ -29,7 +29,13 @@ const NearbyMap = dynamic(() => import('@/components/field/nearby-map'), {
   ),
 });
 
-type GeoState = 'idle' | 'locating' | 'ok' | 'denied' | 'unsupported';
+type GeoState = 'locating' | 'ok' | 'denied' | 'unsupported';
+
+// Geolocation support is a static device capability — nothing to subscribe to. The server snapshot
+// assumes support so SSR and hydration agree; the client snapshot then settles the real answer.
+const noopSubscribe = () => () => {};
+const hasGeolocation = () => typeof navigator !== 'undefined' && !!navigator.geolocation;
+const serverHasGeolocation = () => true;
 
 /** The three map filters, with their segmented-control labels. */
 const FILTER_OPTIONS: { key: NearbyFilter; label: string }[] = [
@@ -45,7 +51,11 @@ export default function NearbyPage() {
   const [sites, setSites] = useState<Site[]>([]);
   const [selected, setSelected] = useState<Site | null>(null);
   const [userLocation, setUserLocation] = useState<{ lat: number; lng: number } | null>(null);
-  const [geoState, setGeoState] = useState<GeoState>('idle');
+  // Starts 'locating': the mount effect immediately requests a device fix (previously it flipped
+  // 'idle'→'locating' from inside that effect). An unsupported device always reads 'unsupported'.
+  const geoSupported = useSyncExternalStore(noopSubscribe, hasGeolocation, serverHasGeolocation);
+  const [rawGeoState, setGeoState] = useState<GeoState>('locating');
+  const geoState: GeoState = geoSupported ? rawGeoState : 'unsupported';
   // Bumped on each successful fix so the map recentres on a fresh locate, but not on a plain
   // re-render (e.g. selecting a pin), which would otherwise yank the map back.
   const [fixNonce, setFixNonce] = useState(0);
@@ -62,31 +72,37 @@ export default function NearbyPage() {
   // across the whole fleet (membership/counts will therefore differ from those beat-scoped screens).
   // All pages are drained (not a single 200 window) so no outlet is silently cut and the work-status
   // sets can't be bounded by the base page size.
-  const load = useCallback(async () => {
+  // Fetch only — state is set in the `.then` callback (asynchronously). The first load relies on
+  // `loading` starting true; Retry goes through load() below.
+  const fetchAll = useCallback(
+    () =>
+      Promise.all([
+        fetchAllSites({}),
+        fetchAllSites({ pendingRecce: true }),
+        fetchAllMyRecces(),
+      ]).then(([baseRes, recceRes, installRes]) => {
+        if (baseRes.success) setSites(baseRes.data.sites);
+        else setBaseError(baseRes.error || 'Could not load your outlets.');
+        setRecceToDoIds(recceRes.success ? new Set(recceRes.data.sites.map((s) => s.id)) : null);
+        setInstallIds(installRes.success ? readyToInstallSiteIds(installRes.data.recces) : null);
+        setLoading(false);
+      }),
+    [],
+  );
+
+  // Event-driven reload (Retry): spinner + clear the error, then refetch.
+  const load = () => {
     setLoading(true);
     setBaseError(null);
-    const [baseRes, recceRes, installRes] = await Promise.all([
-      fetchAllSites({}),
-      fetchAllSites({ pendingRecce: true }),
-      fetchAllMyRecces(),
-    ]);
-    if (baseRes.success) setSites(baseRes.data.sites);
-    else setBaseError(baseRes.error || 'Could not load your outlets.');
-    setRecceToDoIds(recceRes.success ? new Set(recceRes.data.sites.map((s) => s.id)) : null);
-    setInstallIds(installRes.success ? readyToInstallSiteIds(installRes.data.recces) : null);
-    setLoading(false);
-  }, []);
+    return fetchAll();
+  };
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void fetchAll();
+  }, [fetchAll]);
 
-  const locate = () => {
-    if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      setGeoState('unsupported');
-      return;
-    }
-    setGeoState('locating');
+  // Ask the device for a fix. State is only set in the geolocation callbacks (asynchronously).
+  const requestFix = () => {
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         setUserLocation({ lat: pos.coords.latitude, lng: pos.coords.longitude });
@@ -98,10 +114,20 @@ export default function NearbyPage() {
     );
   };
 
-  // Attempt a device fix on first mount.
+  // Locate button: show the spinner, then request a fresh fix.
+  const locate = () => {
+    if (!geoSupported) {
+      setGeoState('unsupported');
+      return;
+    }
+    setGeoState('locating');
+    requestFix();
+  };
+
+  // Attempt a device fix on first mount (`geoState` starts as 'locating' for exactly this request;
+  // an unsupported device is derived into 'unsupported' below).
   useEffect(() => {
-    locate();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (hasGeolocation()) requestFix();
   }, []);
 
   // The active filter's set failed to load (null) → flag it honestly instead of pretending it's empty.
@@ -125,10 +151,8 @@ export default function NearbyPage() {
         : `${geoTaggedCount} outlets on map`;
 
   // Clear a selection the active filter has hidden, so the bottom sheet never lingers over an outlet
-  // that is no longer on the (filtered) map.
-  useEffect(() => {
-    if (selected && !visibleSites.some((s) => s.id === selected.id)) setSelected(null);
-  }, [visibleSites, selected]);
+  // that is no longer on the (filtered) map. Adjusted during render (guarded, so it converges).
+  if (selected && !visibleSites.some((s) => s.id === selected.id)) setSelected(null);
 
   return (
     // Fill the viewport between the sticky header and the fixed bottom nav. Uses dvh (the DYNAMIC

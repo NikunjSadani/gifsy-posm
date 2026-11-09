@@ -2,16 +2,17 @@
 
 /**
  * Side-by-side recce("before") vs install("after") comparison for one POSM — the auditor's
- * core review unit. Renders both photos with their honest geo status, the distance between the
- * two captures, and any soft integrity flags the backend raised at capture time.
+ * core review unit. Renders both photos with their honest geo status, a prominent header pill with
+ * the distance between the two captures (coloured by the tenant geofence radius — see
+ * distance-pill.tsx), and any soft integrity flags the backend raised at capture time.
  */
 
 import { Ruler, AlertTriangle } from 'lucide-react';
 import { MediaImage } from './media-image';
 import { GeoBadge } from './geo-badge';
+import { DistancePill } from './distance-pill';
 import {
   activeQualityFlags,
-  distanceLabel,
   formatLatLng,
   type CompareRow,
 } from '@/lib/audit/api';
@@ -36,10 +37,13 @@ export function BeforeAfter({
   row,
   index,
   onEnlarge,
+  fenceRadiusMeters,
 }: {
   row: CompareRow;
   index: number;
   onEnlarge?: (src: string, alt: string, markup?: unknown) => void;
+  /** Tenant geofence radius R for the distance pill colour; absent → the 100 m default. */
+  fenceRadiusMeters?: number | null;
 }) {
   const dims = dimensionsLabel(row.dimensions);
   const flags = activeQualityFlags(row.qualityFlags);
@@ -54,20 +58,25 @@ export function BeforeAfter({
   return (
     <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden">
       {/* POSM header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-gray-100">
+      <div
+        data-testid="element-header"
+        className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-gray-100"
+      >
         <div className="min-w-0">
           <p className="text-sm font-bold text-gray-900 truncate">
             {index}. {row.posmType.name}
           </p>
           <p className="text-[11px] text-gray-500 font-mono">{row.posmType.code}</p>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
           {dims && (
             <span className="inline-flex items-center gap-1 text-xs text-gray-600">
               <Ruler className="h-3.5 w-3.5 text-gray-400" />
               {dims}
             </span>
           )}
+          {/* The recce↔install distance, prominent in the header (owner 2026-11-07). */}
+          <DistancePill meters={row.distanceFromRecce} fenceRadiusMeters={fenceRadiusMeters} />
           <GeoBadge geoFenceOk={row.geoFenceOk} />
         </div>
       </div>
@@ -115,28 +124,27 @@ export function BeforeAfter({
         </figure>
       </div>
 
-      {/* Integrity signals */}
-      <div className="flex flex-wrap items-center gap-2 px-4 py-3 border-t border-gray-100">
-        <span className="text-[11px] text-gray-500">
-          Recce → install distance:{' '}
-          <span className="font-semibold text-gray-700">{distanceLabel(row.distanceFromRecce)}</span>
-        </span>
-        {noDiff && (
-          <span className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-700">
-            <AlertTriangle className="h-3 w-3" />
-            {row.beforeAfterDiffOk === false ? 'Identical to recce' : 'Before/after not verified'}
-          </span>
-        )}
-        {flags.map((f) => (
-          <span
-            key={f}
-            className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-700"
-          >
-            <AlertTriangle className="h-3 w-3" />
-            {f}
-          </span>
-        ))}
-      </div>
+      {/* Integrity signals (the distance now lives in the header pill). Rendered only when there is
+          something to flag, so a clean element has no empty strip. */}
+      {(noDiff || flags.length > 0) && (
+        <div className="flex flex-wrap items-center gap-2 px-4 py-3 border-t border-gray-100">
+          {noDiff && (
+            <span className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-700">
+              <AlertTriangle className="h-3 w-3" />
+              {row.beforeAfterDiffOk === false ? 'Identical to recce' : 'Before/after not verified'}
+            </span>
+          )}
+          {flags.map((f) => (
+            <span
+              key={f}
+              className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-700"
+            >
+              <AlertTriangle className="h-3 w-3" />
+              {f}
+            </span>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

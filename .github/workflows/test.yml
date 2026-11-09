@@ -42,6 +42,7 @@ jobs:
       - run: npx nest build
 
   platform:
+    # Display name kept unchanged (it may be a required status check) even though lint now runs too.
     name: FE gates (tsc, vitest)
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -56,5 +57,8 @@ jobs:
           cache: npm
           cache-dependency-path: platform/package-lock.json
       - run: npm ci
+      # Lint gate: errors fail the job (warnings don't). Added 2026-11-07 after 67 react-hooks errors
+      # accumulated unnoticed because CI never ran lint.
+      - run: npm run lint
       - run: npx tsc --noEmit
       - run: npx vitest run

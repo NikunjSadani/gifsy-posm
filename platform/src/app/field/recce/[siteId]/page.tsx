@@ -11,6 +11,10 @@
  *                fix; the element TYPE + DIMENSIONS are PRE-FILLED from the original but EDITABLE
  *                (one card per original posm — the COUNT is fixed), re-validated server-side.
  *   - BLOCKED  → the site already has a SUBMITTED/APPROVED (immutable) recce: no re-capture.
+ *   - FINAL    → the ASM rejected this outlet's APP recce (`asmRejectedFinal`, D6 of
+ *                FUNNEL-RECCE-MODE-TOGGLE-PLAN.md): the APP flow is TERMINAL — "App recce rejected by
+ *                ASM (final)", no capture form, no submit — but a MANUAL recce is still offered. An HO rejection keeps the normal RESUBMIT flow. If the API still
+ *                refuses a submit with the D6 409, the page drops into FINAL with the API's message.
  *
  * Each line (PosmCaptureCard): pick POSM type + dimensions, take a photo, auto-attach a GPS
  * fix, and upload to get a media key. Submit is disabled until at least one line is fully ready
@@ -24,7 +28,7 @@
 import { Suspense, use, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import toast from 'react-hot-toast';
-import { ArrowLeft, Plus, Loader2, AlertCircle } from 'lucide-react';
+import { ArrowLeft, Plus, Loader2, AlertCircle, Ban, ClipboardPlus } from 'lucide-react';
 import { api } from '@/lib/api-client';
 import {
   PosmCaptureCard,
@@ -39,6 +43,10 @@ import {
   resubmitRecce,
   findSiteRecce,
   rejectionLabel,
+  isAsmRejectedFinalError,
+  asmRejectionReasonText,
+  ASM_REJECTED_FINAL_LABEL,
+  type AsmRejectionInfo,
   type RecceDetail,
 } from '@/lib/field/recce-api';
 import { fetchSite } from '@/lib/field/sites';
@@ -59,7 +67,7 @@ interface PosmTypeApi {
 
 const EMPTY_STATE: PosmCaptureState = { started: false, line: null };
 
-type Mode = 'create' | 'resubmit' | 'blocked';
+type Mode = 'create' | 'resubmit' | 'blocked' | 'final';
 
 export default function ReccePage({ params }: { params: Promise<{ siteId: string }> }) {
   // useSearchParams requires a Suspense boundary in the App Router.
@@ -106,10 +114,17 @@ function ReccePageInner({ params }: { params: Promise<{ siteId: string }> }) {
   const [mode, setMode] = useState<Mode>('create');
   const [existing, setExisting] = useState<RecceDetail | null>(null);
 
-  // Editable "as observed" outlet name, pre-filled from the master (or a prior correction on
-  // resubmit). Seeded once when the outlet/recce resolves; the rep may edit it before submitting.
-  const [outletNameInput, setOutletNameInput] = useState('');
-  const seededName = useRef(false);
+  // The API's D6 refusal message when an APP submit was turned away (APP flow closed by the ASM).
+  const [finalMessage, setFinalMessage] = useState<string | null>(null);
+  // The for-site flag: the APP flow at this outlet is closed (shown as context while a manual
+  // recce here is being re-captured).
+  const [appFlowClosed, setAppFlowClosed] = useState(false);
+  // The ASM's rejection (reason) from `for-site`, for the final screen (optional in the payload).
+  const [asmRejection, setAsmRejection] = useState<AsmRejectionInfo | null>(null);
+
+  // Editable "as observed" outlet name. `null` = untouched → the field shows the derived seed (a
+  // prior correction on resubmit, else the master name); once the rep types, their value wins.
+  const [outletNameEdit, setOutletNameEdit] = useState<string | null>(null);
 
   const [count, setCount] = useState(1); // number of Element cards (1 or 2)
   const [expandedIndex, setExpandedIndex] = useState(0); // accordion: only one card expanded at a time
@@ -185,11 +200,19 @@ function ReccePageInner({ params }: { params: Promise<{ siteId: string }> }) {
   //   3. else fall back to the newest recce for the site (`findSiteRecce`) → SUBMITTED/APPROVED
   //      blocks, none → create. The resolver already owns the rejected case, so this only ever
   //      lands on a non-rejected (blocking) recce or nothing.
+  // D6: an ASM rejection is TERMINAL for the APP flow. Decide by the RECCE, not the site flag:
+  //   - a re-capturable recce (present and its own `asmRejectedFinal !== true`, e.g. an HO-rejected
+  //     MANUAL recce) → normal RESUBMIT, even when the for-site `asmRejectedFinal` (app flow closed)
+  //     is also true — that flag is then shown only as context;
+  //   - no re-capturable recce + the site flag, or a loaded recce that is itself ASM-final → FINAL.
   useEffect(() => {
     let alive = true;
     (async () => {
       setCtxLoading(true);
       let detail: RecceDetail | null = null;
+      let siteFinal = false;
+      let closed = false;
+      let rejection: AsmRejectionInfo | null = null;
 
       if (recceIdParam) {
         const res = await fetchRecce(recceIdParam);
@@ -197,8 +220,16 @@ function ReccePageInner({ params }: { params: Promise<{ siteId: string }> }) {
       } else {
         // Path 2: the rejected recce the user may resubmit for this site (if any).
         const resolved = await fetchRejectedRecceForSite(siteId);
-        if (alive && resolved.success && resolved.data.recce) {
-          detail = resolved.data.recce;
+        const recce = resolved.success ? resolved.data.recce : null;
+        closed = resolved.success && resolved.data.asmRejectedFinal === true;
+        rejection = resolved.success ? (resolved.data.asmRejection ?? null) : null;
+        if (alive && recce && recce.asmRejectedFinal !== true) {
+          detail = recce; // re-capturable — resubmit wins over the site flag
+        } else if (alive && closed) {
+          siteFinal = true;
+          detail = recce ?? null;
+        } else if (alive && recce) {
+          detail = recce;
         } else if (alive) {
           // Path 3: no rejected recce — fall back to the newest recce for the site to detect a
           // blocking (SUBMITTED/APPROVED) one. A failure here is non-fatal: fall through as CREATE —
@@ -215,9 +246,23 @@ function ReccePageInner({ params }: { params: Promise<{ siteId: string }> }) {
       }
 
       if (!alive) return;
-      if (detail && detail.site.id === siteId) {
+      setAppFlowClosed(closed);
+      setAsmRejection(rejection);
+      const sameSite = !!detail && detail.site.id === siteId;
+      if (siteFinal || (sameSite && detail?.asmRejectedFinal === true)) {
+        // Terminal: show the ASM's reason when the recce came back with the flag; no capture.
+        setExisting(sameSite ? detail : null);
+        setMode('final');
+      } else if (detail && sameSite) {
         setExisting(detail);
-        setMode(detail.status === 'REJECTED' ? 'resubmit' : 'blocked');
+        const resubmit = detail.status === 'REJECTED';
+        setMode(resubmit ? 'resubmit' : 'blocked');
+        if (resubmit) {
+          // Size the per-card state array to the original posm count (one slot per original posm)
+          // so each card reports into its own slot.
+          setStates(detail.posms.map(() => EMPTY_STATE));
+          setExpandedIndex(0);
+        }
       } else {
         setExisting(null);
         setMode('create');
@@ -235,26 +280,10 @@ function ReccePageInner({ params }: { params: Promise<{ siteId: string }> }) {
   const resubmitPosms = mode === 'resubmit' && existing ? existing.posms : null;
   const cardCount = resubmitPosms ? resubmitPosms.length : count;
 
-  // When the resubmit context resolves, size the per-card state array to the original posm count
-  // (one slot per original posm) so each card reports into its own slot.
-  useEffect(() => {
-    if (resubmitPosms) {
-      setStates(resubmitPosms.map(() => EMPTY_STATE));
-      setExpandedIndex(0);
-    }
-    // Keyed on the resolved recce id — runs once per loaded resubmit recce.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, existing?.id]);
-
-  // Seed the editable outlet-name field once: a prior correction on resubmit, else the master name.
-  useEffect(() => {
-    if (seededName.current) return;
-    const seed = existing?.observedOutletName ?? site?.name ?? existing?.site.name;
-    if (seed) {
-      setOutletNameInput(seed);
-      seededName.current = true;
-    }
-  }, [existing, site]);
+  // The outlet-name field: the rep's edit once they type, else the seed — a prior correction on
+  // resubmit, else the master name (derived, so it fills in as the outlet / recce resolve).
+  const outletNameSeed = existing?.observedOutletName ?? site?.name ?? existing?.site.name ?? '';
+  const outletNameInput = outletNameEdit ?? outletNameSeed;
 
   const setStateAt = useCallback((i: number, s: PosmCaptureState) => {
     setStates((prev) => {
@@ -270,7 +299,8 @@ function ReccePageInner({ params }: { params: Promise<{ siteId: string }> }) {
     [active],
   );
   const hasIncompleteStarted = active.some((s) => s.started && s.line === null);
-  const canSubmit = readyLines.length >= 1 && !submitting && !typesError && mode !== 'blocked';
+  const closed = mode === 'blocked' || mode === 'final';
+  const canSubmit = readyLines.length >= 1 && !submitting && !typesError && !closed;
 
   // GSB gate: hide the GSB element type from the picker when this outlet disallows it. Until the
   // permission resolves we treat it as allowed, but the render gate waits on `gsbLoading` so the
@@ -284,7 +314,7 @@ function ReccePageInner({ params }: { params: Promise<{ siteId: string }> }) {
 
   const submit = async () => {
     if (inFlight.current || submitting) return; // synchronous double-tap guard
-    if (mode === 'blocked') return;
+    if (closed) return;
     if (readyLines.length < 1) {
       toast.error('Capture at least one Element (type, dimensions, and a photo with location).');
       return;
@@ -302,6 +332,14 @@ function ReccePageInner({ params }: { params: Promise<{ siteId: string }> }) {
         ? await resubmitRecce(existing.id, readyLines, outletName)
         : await submitRecce(siteId, readyLines, outletName);
       if (!res.success) {
+        if (isAsmRejectedFinalError(res)) {
+          // D6: the APP flow is closed (ASM rejection is final) — switch to the terminal state with
+          // the API's own message instead of leaving an un-submittable form on screen.
+          setFinalMessage(res.error);
+          setMode('final');
+          toast.error(res.error);
+          return;
+        }
         toast.error(res.error || 'Could not submit the recce. Please try again.');
         return;
       }
@@ -339,6 +377,12 @@ function ReccePageInner({ params }: { params: Promise<{ siteId: string }> }) {
   // recce's site (resubmit/blocked) so the name + code show even if the site fetch briefly failed.
   const outlet = site ?? (existing ? { name: existing.site.name, code: existing.site.code } : null);
 
+  // Final screen reason: the for-site `asmRejection`, else the loaded recce's own ASM reason — shown
+  // when there is a code OR free text (either alone is enough).
+  const finalReason =
+    asmRejectionReasonText(asmRejection) ??
+    (existing ? asmRejectionReasonText({ reasonCode: existing.rejectionReasonCode, reason: existing.rejectionReason }) : null);
+
   return (
     <div className="px-4 pt-4">
       <button
@@ -349,17 +393,77 @@ function ReccePageInner({ params }: { params: Promise<{ siteId: string }> }) {
         Back
       </button>
 
-      <h1 className="text-lg font-bold text-gray-900">{mode === 'resubmit' ? 'Re-capture recce' : 'New recce'}</h1>
+      <h1 className="text-lg font-bold text-gray-900">
+        {mode === 'resubmit' ? 'Re-capture recce' : mode === 'final' ? 'App recce closed' : 'New recce'}
+      </h1>
       {outlet && (
         <p className="mt-1 text-sm text-gray-500">
           {outlet.name} <span className="font-mono text-gray-400">· {outlet.code}</span>
         </p>
       )}
-      <p className="mt-1 text-sm text-gray-500">
-        {mode === 'resubmit'
-          ? 'Fix what the reviewer flagged, then re-submit this outlet’s recce.'
-          : 'Capture 1–2 Element lines for this outlet.'}
-      </p>
+      {mode !== 'final' && (
+        <p className="mt-1 text-sm text-gray-500">
+          {mode === 'resubmit'
+            ? 'Fix what the reviewer flagged, then re-submit this outlet’s recce.'
+            : 'Capture 1–2 Element lines for this outlet.'}
+        </p>
+      )}
+
+      {/* Context only: the outlet's APP flow is closed, but this (manual) recce is re-capturable. */}
+      {mode === 'resubmit' && appFlowClosed && !ctxLoading && (
+        <span
+          data-testid="app-flow-closed-badge"
+          className="mt-2 inline-flex items-center gap-1 rounded-full bg-red-100 px-2.5 py-0.5 text-[11px] font-semibold text-red-700"
+        >
+          <Ban className="h-3 w-3" aria-hidden />
+          {ASM_REJECTED_FINAL_LABEL}
+        </span>
+      )}
+
+      {/* D6 — ASM rejection is TERMINAL: no re-capture, no new recce at this outlet. */}
+      {mode === 'final' && !ctxLoading && (
+        <div
+          className="mt-4 flex items-start gap-2 rounded-2xl border border-red-200 bg-red-50 p-4 text-sm text-red-800"
+          role="status"
+          data-testid="asm-rejected-final"
+        >
+          <Ban className="mt-0.5 h-4 w-4 shrink-0" />
+          <span>
+            <span className="font-semibold">{ASM_REJECTED_FINAL_LABEL}</span>
+            {finalReason && (
+              <span className="block mt-0.5" data-testid="asm-final-reason">
+                Reason: {finalReason}
+              </span>
+            )}
+            <span className="mt-1 block text-xs text-red-700/80">
+              {finalMessage || 'The ASM’s rejection is final — no further app recce at this outlet.'}
+            </span>
+            <button
+              type="button"
+              onClick={() => router.push('/field/sites')}
+              className="mt-1 inline-flex min-h-[44px] items-center font-semibold underline"
+            >
+              Back to Recce to do
+            </button>
+          </span>
+        </div>
+      )}
+
+      {/* D6 is APP-only: a manual recce at this outlet is still allowed — keep that path open. */}
+      {mode === 'final' && !ctxLoading && (
+        <button
+          type="button"
+          // Pass the outlet's code so the manual form prefills + attaches without retyping.
+          onClick={() =>
+            router.push(outlet?.code ? `/field/manual?outletId=${encodeURIComponent(outlet.code)}` : '/field/manual')
+          }
+          data-testid="final-manual-recce"
+          className="mt-4 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-2xl border-2 border-[var(--brand-primary)] py-3 text-sm font-bold text-[var(--brand-primary)] active:scale-95 transition-transform"
+        >
+          <ClipboardPlus className="h-4 w-4" />
+          Log a manual recce instead
+        </button>
+      )}
 
       {typesError && (
         <div className="mt-4 flex items-start gap-2 rounded-2xl border border-[var(--brand-primary)]/30 bg-[var(--brand-primary-light)] p-4 text-sm text-gray-800">
@@ -395,7 +499,7 @@ function ReccePageInner({ params }: { params: Promise<{ siteId: string }> }) {
 
       {typesLoading || ctxLoading || gsbLoading ? (
         <LoadingScreen />
-      ) : typesError || mode === 'blocked' ? null : (
+      ) : typesError || closed ? null : (
         <div className="mt-4 space-y-4">
           {gsbHidden && (
             <p className="rounded-xl bg-gray-50 px-3 py-2 text-xs text-gray-500">
@@ -454,7 +558,7 @@ function ReccePageInner({ params }: { params: Promise<{ siteId: string }> }) {
               id="outlet-name"
               type="text"
               value={outletNameInput}
-              onChange={(e) => setOutletNameInput(e.target.value)}
+              onChange={(e) => setOutletNameEdit(e.target.value)}
               placeholder="Enter outlet name"
               maxLength={200}
               className="w-full rounded-xl border-2 border-gray-200 px-3 py-3 text-sm text-gray-900 focus:border-[var(--brand-primary)] focus:outline-none"
@@ -464,7 +568,7 @@ function ReccePageInner({ params }: { params: Promise<{ siteId: string }> }) {
         </div>
       )}
 
-      {mode !== 'blocked' && !typesError && (
+      {!closed && !typesError && (
         <div className="sticky bottom-0 -mx-4 mt-6 border-t border-gray-100 bg-gray-50/95 px-4 py-3 backdrop-blur">
           <button
             onClick={submit}

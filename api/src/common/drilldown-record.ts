@@ -117,7 +117,8 @@ export function siteStatusLabel(status: string | null | undefined): string {
 
 /**
  * The execution-funnel ladder, as the owner-facing report's Activity Status: the positive rungs
- * NOT_STARTED → RECCE_SUBMITTED → ASM_APPROVED → HO_APPROVED → INSTALLED → AUDITED, plus the two
+ * NOT_STARTED → RECCE_SUBMITTED → (HO_REVIEW_PENDING: a SUBMITTED recce already at HO — manual or an
+ * HO-rejected re-capture) → ASM_APPROVED → HO_APPROVED → INSTALLED → AUDITED, plus the two
  * terminal failure rungs RECCE_REJECTED (a rejected recce that went no further) and INSTALL_REJECTED
  * (an installation the auditor rejected AND HO upheld). This is the internal enum; {@link funnelBadge}
  * maps it to the clean label + tone the UI shows.
@@ -125,6 +126,8 @@ export function siteStatusLabel(status: string | null | undefined): string {
 export type FunnelStage =
   | 'NOT_STARTED'
   | 'RECCE_SUBMITTED'
+  /** SUBMITTED but already at HO (hoReviewStatus PENDING): a MANUAL recce or an HO-rejected re-capture. */
+  | 'HO_REVIEW_PENDING'
   | 'ASM_APPROVED'
   | 'HO_APPROVED'
   | 'INSTALLED'
@@ -145,6 +148,7 @@ export type FunnelTone = 'neutral' | 'pending' | 'approved' | 'rejected';
 const FUNNEL_BADGE: Record<FunnelStage, { funnelStage: string; funnelTone: FunnelTone }> = {
   NOT_STARTED: { funnelStage: 'Recce pending', funnelTone: 'neutral' },
   RECCE_SUBMITTED: { funnelStage: 'ASM approval pending', funnelTone: 'pending' },
+  HO_REVIEW_PENDING: { funnelStage: 'HO approval pending', funnelTone: 'pending' },
   ASM_APPROVED: { funnelStage: 'HO approval pending', funnelTone: 'pending' },
   HO_APPROVED: { funnelStage: 'Installation pending', funnelTone: 'pending' },
   INSTALLED: { funnelStage: 'Audit pending', funnelTone: 'pending' },
@@ -182,7 +186,10 @@ export function recceFunnelStage(
   if (status === 'REJECTED') return 'RECCE_REJECTED';
   if (hoReviewStatus === 'APPROVED') return 'HO_APPROVED';
   if (status === 'APPROVED') return 'ASM_APPROVED';
-  return 'RECCE_SUBMITTED'; // SUBMITTED, HO not yet approved
+  // SUBMITTED but already handed to HO (a MANUAL recce skips ASM; an HO-rejected re-capture goes
+  // straight back to HO) — the next action is HO's, never the ASM's.
+  if (hoReviewStatus === 'PENDING') return 'HO_REVIEW_PENDING';
+  return 'RECCE_SUBMITTED'; // SUBMITTED, still in the ASM stage (hoReviewStatus NONE)
 }
 
 /**
@@ -202,6 +209,9 @@ export function installFunnelStage(
 /** Rank the positive recce rungs so a site's MANY recces fold to the single furthest one reached. */
 const POSITIVE_RECCE_RANK: Partial<Record<FunnelStage, number>> = {
   RECCE_SUBMITTED: 1,
+  // Past the ASM gate (awaiting HO) but NOT ASM-approved — below ASM_APPROVED so the map's furthest
+  // stage is deterministic when an outlet has both.
+  HO_REVIEW_PENDING: 1.5,
   ASM_APPROVED: 2,
   HO_APPROVED: 3,
 };
@@ -306,6 +316,9 @@ export type SiteFurthestStage =
 const FUNNEL_TO_GEO: Record<FunnelStage, SiteFurthestStage> = {
   NOT_STARTED: 'NONE',
   RECCE_SUBMITTED: 'RECCED',
+  // Awaiting HO without (current) ASM sign-off: a MANUAL recce never had one, so the map must not
+  // paint it "ASM approved" — it stays RECCED, exactly where the map put it before this rung existed.
+  HO_REVIEW_PENDING: 'RECCED',
   RECCE_REJECTED: 'RECCED',
   ASM_APPROVED: 'ASM_APPROVED',
   HO_APPROVED: 'HO_APPROVED',

@@ -54,6 +54,34 @@ describe('drilldown-record — execution-funnel ladder', () => {
     expect(funnelBadge('AUDITED')).toEqual({ funnelStage: 'Audited', funnelTone: 'approved' });
     expect(funnelBadge('RECCE_REJECTED')).toEqual({ funnelStage: 'Recce rejected', funnelTone: 'rejected' });
     expect(funnelBadge('INSTALL_REJECTED')).toEqual({ funnelStage: 'Install rejected', funnelTone: 'rejected' });
+    // A SUBMITTED recce already at HO (manual, or an HO-rejected re-capture) awaits HO, not ASM.
+    expect(funnelBadge('HO_REVIEW_PENDING')).toEqual({ funnelStage: 'HO approval pending', funnelTone: 'pending' });
+  });
+
+  it('recceFunnelStage: SUBMITTED + hoReviewStatus PENDING (manual / re-capture) → HO approval pending, NOT ASM', () => {
+    expect(recceFunnelStage('SUBMITTED', 'PENDING')).toBe('HO_REVIEW_PENDING');
+    expect(funnelBadge(recceFunnelStage('SUBMITTED', 'PENDING')).funnelStage).toBe('HO approval pending');
+    // Still in the ASM stage → ASM approval pending (unchanged).
+    expect(funnelBadge(recceFunnelStage('SUBMITTED', 'NONE')).funnelStage).toBe('ASM approval pending');
+  });
+
+  it('HO_REVIEW_PENDING: geo bucket stays RECCED (never "ASM approved" — a manual recce skipped ASM); ranks between submitted and ASM-approved', () => {
+    expect(funnelStageToGeo('HO_REVIEW_PENDING')).toBe('RECCED');
+    expect(siteFunnelStage([{ status: 'SUBMITTED', hoReviewStatus: 'PENDING' }], [])).toBe('HO_REVIEW_PENDING');
+    // Beats a recce still awaiting ASM…
+    expect(
+      siteFunnelStage([{ status: 'SUBMITTED', hoReviewStatus: 'NONE' }, { status: 'SUBMITTED', hoReviewStatus: 'PENDING' }], []),
+    ).toBe('HO_REVIEW_PENDING');
+    // …but an ASM-approved recce (furthest on the map) wins regardless of order.
+    for (const recces of [
+      [{ status: 'SUBMITTED', hoReviewStatus: 'PENDING' }, { status: 'APPROVED', hoReviewStatus: 'PENDING' }],
+      [{ status: 'APPROVED', hoReviewStatus: 'PENDING' }, { status: 'SUBMITTED', hoReviewStatus: 'PENDING' }],
+    ]) {
+      expect(siteFunnelStage(recces, [])).toBe('ASM_APPROVED');
+    }
+    expect(
+      latestRecceFunnelStage([{ capturedAt: new Date('2026-05-01'), status: 'SUBMITTED', hoReviewStatus: 'PENDING', installation: null }]),
+    ).toBe('HO_REVIEW_PENDING');
   });
 
   it('recceFunnelStage: null → not started; the recce rungs + rejection', () => {

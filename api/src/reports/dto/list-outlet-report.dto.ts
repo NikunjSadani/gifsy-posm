@@ -28,8 +28,8 @@ export class ListOutletReportDto {
   vendorId?: string;
 
   /**
-   * Comma-separated outlet codes for the PPT export (GET /v1/reports/outlet-execution.pptx) — 1–3
-   * codes, validated in the service (else 400). Ignored by the JSON table + xlsx paths.
+   * Comma-separated outlet codes for the PPT export (GET /v1/reports/outlet-execution.pptx) — 1–20
+   * codes (PPTX_MAX_OUTLETS), validated in the service (else 400). Ignored by the JSON table + xlsx paths.
    */
   @IsOptional()
   @IsString()

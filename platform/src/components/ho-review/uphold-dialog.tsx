@@ -30,7 +30,12 @@ export function UpholdDialog({
   const [note, setNote] = useState('');
   const dialogRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => { if (open) setNote(''); }, [open]);
+  // Fresh note each open — adjusted during render on the closed→open transition, not in an effect.
+  const [prevOpen, setPrevOpen] = useState(open);
+  if (prevOpen !== open) {
+    setPrevOpen(open);
+    if (open) setNote('');
+  }
 
   useEffect(() => {
     if (!open) return;

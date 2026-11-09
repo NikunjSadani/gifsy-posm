@@ -20,10 +20,12 @@ export function PhotoViewer({ posms }: { posms: ReccePosm[] }) {
   const [zoomErrored, setZoomErrored] = useState(false);
   const lightboxRef = useRef<HTMLDivElement | null>(null);
 
-  // Fresh error state whenever a new photo is enlarged.
-  useEffect(() => {
+  // Fresh error state whenever a new photo is enlarged (adjusted during render, not in an effect).
+  const [prevZoom, setPrevZoom] = useState(zoom);
+  if (prevZoom !== zoom) {
+    setPrevZoom(zoom);
     setZoomErrored(false);
-  }, [zoom]);
+  }
 
   // Escape closes the lightbox.
   useEffect(() => {

@@ -22,6 +22,7 @@ import {
   fetchMyRecces,
   fetchAllMyRecces,
   fetchRejectedRecceForSite,
+  isAsmRejectedFinalError,
   RECCE_GROUP_ORDER,
   RECCE_PAGE_SIZE,
   type RecceGroupKey,
@@ -144,7 +145,7 @@ describe('groupRecces', () => {
   });
 
   it('covers every RecceGroupKey in the order constant', () => {
-    const all: RecceGroupKey[] = ['NEEDS_RECAPTURE', 'READY_TO_INSTALL', 'AWAITING_HO', 'AWAITING_ASM'];
+    const all: RecceGroupKey[] = ['NEEDS_RECAPTURE', 'READY_TO_INSTALL', 'AWAITING_HO', 'AWAITING_ASM', 'ASM_REJECTED_FINAL'];
     expect([...RECCE_GROUP_ORDER].sort()).toEqual([...all].sort());
   });
 });
@@ -331,5 +332,28 @@ describe('groupInstallableByOutlet', () => {
 
   it('returns [] for an empty list', () => {
     expect(groupInstallableByOutlet([])).toEqual([]);
+  });
+});
+
+describe('isAsmRejectedFinalError (D6)', () => {
+  it('matches only the 409 "Rejected by ASM" refusal', () => {
+    expect(isAsmRejectedFinalError({ status: 409, error: 'Rejected by ASM — this is final; no further app recces at this outlet.' })).toBe(true);
+    expect(isAsmRejectedFinalError({ status: 409, error: 'A live recce already exists' })).toBe(false);
+    expect(isAsmRejectedFinalError({ status: 400, error: 'Rejected by ASM' })).toBe(false);
+    expect(isAsmRejectedFinalError({})).toBe(false);
+  });
+});
+
+describe('classifyRecce — D6 + HO re-capture routing', () => {
+  it('the ASM-rejected APP recce itself → ASM_REJECTED_FINAL (read-only), not NEEDS_RECAPTURE', () => {
+    expect(classifyRecce({ status: 'REJECTED', hoReviewStatus: 'NONE', recceMode: 'APP', asmRejectedFinal: true })).toBe('ASM_REJECTED_FINAL');
+    expect(classifyRecce({ status: 'REJECTED', hoReviewStatus: 'REJECTED', recceMode: 'MANUAL', asmRejectedFinal: false })).toBe('NEEDS_RECAPTURE');
+  });
+  it('SUBMITTED with hoReviewStatus PENDING (HO-rejected re-capture) → AWAITING_HO, not AWAITING_ASM', () => {
+    expect(classifyRecce({ status: 'SUBMITTED', hoReviewStatus: 'PENDING', recceMode: 'APP' })).toBe('AWAITING_HO');
+    expect(classifyRecce({ status: 'SUBMITTED', hoReviewStatus: 'NONE', recceMode: 'APP' })).toBe('AWAITING_ASM');
+  });
+  it('orders the final group last', () => {
+    expect(RECCE_GROUP_ORDER[RECCE_GROUP_ORDER.length - 1]).toBe('ASM_REJECTED_FINAL');
   });
 });

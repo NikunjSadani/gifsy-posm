@@ -25,6 +25,12 @@ import { RecordsQueryDto } from './dto/records-query.dto';
 import { DrilldownMetric, DrilldownQueryDto } from './dto/drilldown-query.dto';
 import { ReportsService } from '../reports/reports.service';
 import { ListOutletReportDto } from '../reports/dto/list-outlet-report.dto';
+import {
+  RecceModeFilter,
+  recceModeOf,
+  withRecceMode,
+  withInstallRecceMode,
+} from '../common/recce-mode-filter';
 
 export type { DrilldownRecordItem, ElementTypeCount } from '../common/drilldown-record';
 
@@ -160,15 +166,22 @@ export class AnalyticsService {
    *
    * FUNNEL GRAIN = recce EVENTS, not outlets. Since an outlet can carry 1 app + N manual recces
    * (manual recces skip ASM → HO), every stage below counts recce/installation ROWS, and manual
-   * recces are INCLUDED throughout (no recceMode filter anywhere): `recced` = all recces, `approved`
-   * = recces at status APPROVED (a manual recce's HO-approve sets status APPROVED too), `hoApproved`
+   * recces are INCLUDED throughout under the default ALL: `recced` = all recces, `approved`
+   * = ASM-signed-off recces (status APPROVED && approvedById set — never a manual one), `hoApproved`
    * = those also HO-signed-off, `installed`/`audited` = installation rows. One consequence: `recced`
    * can EXCEED `totalSites` (which stays an outlet count) at outlets with multiple recces — that is
    * the intended "recce events" reading, not a bug. `byRecceMode` splits the recce total app vs
    * manual so the two paths are visible without changing the funnel. vendorScorecards counts the
    * same way (per-site groupBy summed over all recces → events), so the two views stay consistent.
+   *
+   * `recceMode` (the funnel All / App / Manual toggle, default ALL) narrows ONLY the funnel stage
+   * counts in `waterfall` (recced / approved / hoApproved / installed / audited) — never totalSites
+   * (D2) and never the KPIs / byRecceMode / elementFunnels (D7), which are always computed exactly as
+   * under ALL. ALL issues byte-identical queries to before; APP/MANUAL add five extra narrowed counts
+   * on top of the caller's resolved scope (they AND, never widen). Under MANUAL the ASM-approved stage
+   * is `null` (manual recces skip ASM — the FE renders N/A). The mode is echoed as `recceMode`.
    */
-  async summary(user: JwtPayload) {
+  async summary(user: JwtPayload, recceMode?: RecceModeFilter) {
     const s = this.resolveScope(user);
 
     const [
@@ -193,12 +206,11 @@ export class AnalyticsService {
       this.prisma.recce.count({ where: s.recce }),
       // ASM-approved = recces an ASM actually signed off: status APPROVED AND `approvedById` set
       // (stamped only by the ASM approve/bulkApprove paths). A MANUAL recce (HO-approved, never ASM)
-      // and a RESUBMITTED APP recce (approvedById nulled, reaches APPROVED via HO) both leave it null,
-      // so neither is counted — stricter than the old `recceMode: APP` proxy, which wrongly counted a
-      // resubmitted-then-HO-approved APP recce. Consistent with the ASM dashboard + the `asm-approved`
-      // drill-down. NOTE: because manual recces enter at HO, `hoApproved` (all modes) can exceed this
-      // ASM `approved`; the funnel "% of prev" is clamped to 100% (buildFunnel) since the two recce
-      // paths aren't a strict nesting.
+      // never carries it, so it is never counted. An HO-rejected APP recce KEEPS its ASM approval
+      // through re-capture (D5: resubmit no longer nulls approvedById/reviewedAt), so once HO
+      // re-approves it it counts here again — under App, HO-approved ⊆ ASM-approved. An
+      // ASM-rejected recce is terminal (D6) and never reaches HO. Under ALL, `hoApproved` can still
+      // exceed this (manual recces enter at HO); the FE compares HO vs Recce in that mode (D4).
       this.prisma.recce.count({ where: { ...s.recce, status: 'APPROVED', approvedById: { not: null } } }),
       // HO-approved / installable: status APPROVED AND hoReviewStatus APPROVED.
       this.prisma.recce.count({ where: { ...s.recce, status: 'APPROVED', hoReviewStatus: 'APPROVED' } }),
@@ -251,9 +263,42 @@ export class AnalyticsService {
     // null → omit (no AUDIT_APPROVED install with both timestamps in scope).
     if (avgTurnaroundDays !== null) kpis.avgTurnaroundDays = avgTurnaroundDays;
 
+    // `approved` = ASM-approved; `hoApproved` = HO-approved / installable. Under ALL the funnel reuses
+    // the counts above (no extra query → byte-identical to before the toggle existed).
+    let waterfall: {
+      totalSites: number; recced: number; approved: number | null; hoApproved: number; installed: number; audited: number;
+    } = { totalSites, recced, approved, hoApproved, installed, audited };
+    const mode = recceModeOf(recceMode);
+    if (mode) {
+      // Funnel-only narrowing (D7): recce stages AND {recceMode}, install stages AND {recce:{recceMode}},
+      // each on top of the SAME resolved scope (so a vendor / ASM can never see beyond their own).
+      const r = withRecceMode(s.recce, recceMode);
+      const i = withInstallRecceMode(s.install, recceMode);
+      const isManual = mode === 'MANUAL';
+      const [mRecced, mApproved, mHoApproved, mInstalled, mAudited] = await Promise.all([
+        this.prisma.recce.count({ where: r }),
+        // Manual recces skip ASM → the stage is N/A (null), not 0 (D3). No query issued.
+        isManual
+          ? Promise.resolve(null)
+          : this.prisma.recce.count({ where: { ...r, status: 'APPROVED', approvedById: { not: null } } }),
+        this.prisma.recce.count({ where: { ...r, status: 'APPROVED', hoReviewStatus: 'APPROVED' } }),
+        this.prisma.installation.count({ where: i }),
+        this.prisma.installation.count({ where: { ...i, status: 'AUDIT_APPROVED' } }),
+      ]);
+      waterfall = {
+        totalSites, // D2: the outlet universe is the same in every mode
+        recced: mRecced,
+        approved: mApproved,
+        hoApproved: mHoApproved,
+        installed: mInstalled,
+        audited: mAudited,
+      };
+    }
+
     return {
-      // `approved` = ASM-approved; `hoApproved` = HO-approved / installable (subset of approved).
-      waterfall: { totalSites, recced, approved, hoApproved, installed, audited },
+      // Echo of the applied funnel filter (ALL when omitted).
+      recceMode: recceMode ?? RecceModeFilter.ALL,
+      waterfall,
       // Recce-event split by entry path (app = total − manual). `manualTasks` below is the unrelated
       // generic manual-task lane; this is the APP-vs-MANUAL recce classification.
       byRecceMode: { app: recced - recceManual, manual: recceManual },
@@ -417,8 +462,9 @@ export class AnalyticsService {
       }),
       // ASM-approved per site = status APPROVED AND `approvedById` set (stamped only by the ASM
       // approve/bulkApprove paths). Separate exact aggregate — EXACT (no row cap), attributed via
-      // siteToVendor — because approvedById is not a group key and a MANUAL / resubmitted-APP recce
-      // reaches APPROVED without it. Mirrors the summary `approved` + the recceHoApproved pattern.
+      // siteToVendor — because approvedById is not a group key and a MANUAL recce reaches APPROVED
+      // without it (an HO-rejected-then-recaptured APP recce KEEPS it — D5). Mirrors the summary
+      // `approved` + the recceHoApproved pattern.
       this.prisma.recce.groupBy({
         by: ['siteId'],
         where: { ...s.recce, status: 'APPROVED', approvedById: { not: null } },
@@ -483,8 +529,9 @@ export class AnalyticsService {
       if (g.status === 'REJECTED') b.rejectedRecce += n;
     }
     // ASM-approved per site = status APPROVED AND `approvedById` stamped by an ASM. A MANUAL recce
-    // (HO-approved) and a resubmitted-then-HO-approved APP recce both leave approvedById null, so
-    // neither is counted here — consistent with summary `approved`.
+    // (HO-approved) never carries it, so it is not counted; an HO-rejected APP recce keeps its ASM
+    // approval through re-capture (D5) and counts again once HO re-approves — consistent with summary
+    // `approved`.
     for (const g of recceAsmApproved) {
       const b = bucket(siteToVendor.get(g.siteId));
       if (!b) continue;
@@ -597,6 +644,7 @@ export class AnalyticsService {
       HO_APPROVED: 'APPROVED',
       ASM_APPROVED: 'APPROVED',
       RECCE_SUBMITTED: 'SUBMITTED',
+      HO_REVIEW_PENDING: 'SUBMITTED',
       RECCE_REJECTED: 'REJECTED',
     };
 
@@ -975,6 +1023,9 @@ export class AnalyticsService {
       return { kind: 'site', where };
     }
 
+    // The funnel All / App / Manual toggle (`recceMode`, default ALL) narrows every record metric
+    // below — installs by their recce's mode, recces by their own — AFTER the scope + vendor narrowing
+    // (AND only, never widens). TOTAL_OUTLETS above ignores it (D2). ALL → the where is unchanged.
     const installStatus = this.installMetricStatus(q.metric);
     if (installStatus !== undefined) {
       const where: Prisma.InstallationWhereInput = { ...s.install };
@@ -982,14 +1033,14 @@ export class AnalyticsService {
       if (drillVendorId) {
         where.site = { ...(where.site as Prisma.SiteWhereInput | undefined), vendorId: drillVendorId };
       }
-      return { kind: 'install', where };
+      return { kind: 'install', where: withInstallRecceMode(where, q.recceMode) };
     }
 
     const where: Prisma.RecceWhereInput = { ...s.recce, ...this.recceMetricWhere(q.metric) };
     if (drillVendorId) {
       where.site = { ...(where.site as Prisma.SiteWhereInput | undefined), vendorId: drillVendorId };
     }
-    return { kind: 'recce', where };
+    return { kind: 'recce', where: withRecceMode(where, q.recceMode) };
   }
 
   /**
@@ -1090,9 +1141,9 @@ export class AnalyticsService {
         return {}; // all scoped recces (summary `recced`)
       case DrilldownMetric.ASM_APPROVED:
         // Actually ASM-signed-off: status APPROVED AND `approvedById` stamped (written only by the
-        // ASM approve/bulkApprove paths). A MANUAL recce and a resubmitted-then-HO-approved APP recce
-        // both leave approvedById null, so neither is listed — keeps this drill-down EXACTLY equal to
-        // the summary `approved` tile (which now uses the same predicate).
+        // ASM approve/bulkApprove paths). A MANUAL recce never carries it, so it is never listed; an
+        // HO-rejected-then-recaptured APP recce keeps it (D5) and is listed once HO re-approves —
+        // keeps this drill-down EXACTLY equal to the summary `approved` tile (same predicate).
         return { status: 'APPROVED', approvedById: { not: null } };
       case DrilldownMetric.HO_APPROVED:
         return { status: 'APPROVED', hoReviewStatus: 'APPROVED' }; // summary `hoApproved`

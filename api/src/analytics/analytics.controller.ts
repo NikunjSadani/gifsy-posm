@@ -6,6 +6,7 @@ import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import { GeoQueryDto } from './dto/geo-query.dto';
 import { RecordsQueryDto } from './dto/records-query.dto';
 import { DrilldownQueryDto } from './dto/drilldown-query.dto';
+import { RecceModeQueryDto } from '../common/recce-mode-filter';
 
 /**
  * Analytics console — read-only reporting over the POSM pipeline, serving BOTH the admin
@@ -19,11 +20,14 @@ import { DrilldownQueryDto } from './dto/drilldown-query.dto';
 export class AnalyticsController {
   constructor(private readonly analytics: AnalyticsService) {}
 
-  /** GET /v1/analytics/summary — waterfall + KPIs + manual counts, scoped. */
+  /**
+   * GET /v1/analytics/summary?recceMode=ALL|APP|MANUAL — waterfall + KPIs + manual counts, scoped.
+   * `recceMode` (default ALL) narrows ONLY the funnel stage counts (D7); KPIs stay unfiltered.
+   */
   @Get('summary')
   @Roles('CLIENT_ADMIN', 'GIFSY_ADMIN', 'VENDOR_HO', 'ASM')
-  summary(@CurrentUser() user: JwtPayload) {
-    return this.analytics.summary(user);
+  summary(@CurrentUser() user: JwtPayload, @Query() query: RecceModeQueryDto) {
+    return this.analytics.summary(user, query?.recceMode);
   }
 
   /** GET /v1/analytics/vendor-scorecards — per-vendor rows (VENDOR_HO = only their own). */

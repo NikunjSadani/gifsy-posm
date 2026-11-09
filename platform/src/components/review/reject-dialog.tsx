@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import { AlertTriangle } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
   REJECT_REASON_CODES,
@@ -11,11 +12,19 @@ import {
 import { useFocusTrap } from './use-focus-trap';
 
 /**
- * Reject modal for a recce. A rejection REQUIRES a controlled reason code (the backend refuses
+ * ASM reject modal for a recce. A rejection REQUIRES a controlled reason code (the backend refuses
  * a free-text-only rejection); an optional note (≤500 chars) rides alongside. The confirm
  * button stays disabled until a code is chosen and while the request is in flight, preventing
  * an empty or double submit. State resets each time the dialog opens.
+ *
+ * D6 (FUNNEL-RECCE-MODE-TOGGLE-PLAN.md): an ASM rejection is TERMINAL for the APP flow — no
+ * re-capture and no new app recce at the outlet (manual recces are still possible) — so the dialog
+ * warns about it up front.
  */
+
+/** The D6 warning shown in the ASM reject dialog. */
+export const ASM_REJECT_FINAL_WARNING =
+  'Rejecting is final — no further app recce at this outlet (manual recces are still possible).';
 export function RejectDialog({
   open,
   siteLabel,
@@ -33,13 +42,16 @@ export function RejectDialog({
   const [reason, setReason] = useState('');
   const panelRef = useRef<HTMLDivElement | null>(null);
 
-  // Fresh state each open.
-  useEffect(() => {
+  // Fresh state each open — reset while rendering the closed→open transition (React's "adjust state
+  // on prop change" pattern), not in an effect, so the stale reason never paints for a frame.
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
     if (open) {
       setReasonCode('');
       setReason('');
     }
-  }, [open]);
+  }
 
   useEffect(() => {
     if (!open) return;
@@ -80,15 +92,24 @@ export function RejectDialog({
         onClick={(e) => e.stopPropagation()}
       >
         <h2 className="text-lg font-bold text-gray-900">Reject recce</h2>
-        <p className="text-sm text-gray-600 mt-1">
-          {siteLabel ? (
-            <>
-              The vendor will be asked to re-capture <span className="font-semibold">{siteLabel}</span>.
-            </>
-          ) : (
-            'The vendor will be asked to re-capture this outlet.'
-          )}
-        </p>
+        {siteLabel && (
+          <p className="text-sm text-gray-600 mt-1">
+            Reject the recce for <span className="font-semibold">{siteLabel}</span>.
+          </p>
+        )}
+        <div
+          role="note"
+          data-testid="reject-final-warning"
+          className="mt-3 flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-sm text-red-800"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
+          <span>
+            <span className="font-semibold">{ASM_REJECT_FINAL_WARNING}</span>
+            <span className="block text-xs text-red-700/80 mt-0.5">
+              The vendor won’t be able to re-capture it or log a new app recce there.
+            </span>
+          </span>
+        </div>
 
         <label htmlFor="reject-reason-code" className="block text-sm font-medium text-gray-700 mt-4 mb-1.5">
           Reason <span className="text-[var(--brand-primary)]">*</span>
@@ -125,7 +146,7 @@ export function RejectDialog({
           placeholder={
             noteRequired
               ? 'Describe the issue (required for “Other”)'
-              : 'Add any detail that helps the vendor fix the recapture…'
+              : 'Add any detail for the record…'
           }
           className="w-full rounded-xl border-2 border-gray-200 focus:border-[var(--brand-primary)] focus:outline-none px-3 py-2.5 text-sm text-gray-900 resize-none disabled:opacity-50"
         />

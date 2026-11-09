@@ -14,6 +14,7 @@ import { CurrentUser } from '../common/decorators/current-user.decorator';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import { ListHoQueueDto } from './dto/list-ho-queue.dto';
 import { HoRejectDto } from './dto/ho-reject.dto';
+import { HoReclassifyRejectDto } from './dto/ho-reclassify-reject.dto';
 
 /**
  * HO/Admin escalation console — reviews audit-rejected installations (owner decision 2026-09-30).
@@ -70,15 +71,17 @@ export class HoReviewController {
   }
 
   /**
-   * POST /v1/ho-review/installations/:id/reclassify/reject — discard the proposal, no type change
-   * (reclassifyStatus PENDING → REJECTED). SEPARATE from the audit-reject reject above.
+   * POST /v1/ho-review/installations/:id/reclassify/reject — FINAL (owner decision 2026-11-07):
+   * remarks REQUIRED (`reason`, 400 if blank); discards the proposal (no type change) and REJECTS the
+   * whole installation, terminal (status AUDIT_REJECTED + hoReviewStatus REJECTED + reclassifyStatus
+   * REJECTED). SEPARATE from the audit-reject reject above.
    */
   @Post('installations/:id/reclassify/reject')
   @HttpCode(HttpStatus.OK)
   rejectReclassify(
     @CurrentUser() user: JwtPayload,
     @Param('id') id: string,
-    @Body() dto: HoRejectDto,
+    @Body() dto: HoReclassifyRejectDto,
   ) {
     return this.ho.rejectReclassify(user, id, dto);
   }

@@ -1,8 +1,19 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useSyncExternalStore } from 'react';
 import { useRouter } from 'next/navigation';
 import { getStoredUser, getRoleHome } from '@/lib/auth-client';
+
+// The stored user lives in localStorage (not reactive), so there is nothing to subscribe to —
+// the snapshot is simply re-read on render. The server/hydration snapshot is `undefined`
+// ("not resolved yet"), which keeps SSR and the first client render identical (both render null).
+const noopSubscribe = () => () => {};
+/** null = no stored user; string = the stored user's role ('' when it has none). */
+const readStoredRole = (): string | null => {
+  const user = getStoredUser();
+  return user ? (user.role ?? '') : null;
+};
+const serverStoredRole = (): string | null | undefined => undefined;
 
 /**
  * Client-side route guard. Renders its children only when (a) a session token is present and
@@ -23,26 +34,30 @@ export function RequireAuth({
   allowedRoles?: string[];
 }) {
   const router = useRouter();
-  const [ready, setReady] = useState(false);
+  const storedRole = useSyncExternalStore<string | null | undefined>(
+    noopSubscribe,
+    readStoredRole,
+    serverStoredRole,
+  );
 
   // Stable dep so an inline array prop doesn't churn the effect.
   const rolesKey = allowedRoles ? allowedRoles.join(',') : '';
 
+  // Derived during render: where (if anywhere) this user must be sent instead.
+  const redirectTo: string | null =
+    storedRole === undefined
+      ? null // not resolved yet (SSR / hydration)
+      : storedRole === null
+        ? '/auth/login'
+        : rolesKey && (!storedRole || !rolesKey.split(',').includes(storedRole))
+          ? getRoleHome(storedRole)
+          : null;
+  const ready = storedRole !== undefined && redirectTo === null;
+
+  // The effect only performs the navigation side effect; it sets no state.
   useEffect(() => {
-    const user = getStoredUser();
-    if (!user) {
-      router.replace('/auth/login');
-      return;
-    }
-    if (rolesKey) {
-      const role = user.role;
-      if (!role || !rolesKey.split(',').includes(role)) {
-        router.replace(getRoleHome(role));
-        return;
-      }
-    }
-    setReady(true);
-  }, [router, rolesKey]);
+    if (redirectTo) router.replace(redirectTo);
+  }, [router, redirectTo]);
 
   if (!ready) return null;
   return <>{children}</>;

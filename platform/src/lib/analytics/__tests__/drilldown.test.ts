@@ -41,3 +41,14 @@ describe('fetchAnalyticsDrilldown', () => {
     expect(res.success).toBe(true);
   });
 });
+
+describe('fetchAnalyticsDrilldown — recceMode', () => {
+  it('narrows a funnel-row drill-down by recce mode', async () => {
+    await fetchAnalyticsDrilldown('asm-approved', { limit: 200, recceMode: 'APP' });
+    expect(mockGet).toHaveBeenCalledWith('/api/analytics/drilldown?metric=asm-approved&limit=200&recceMode=APP');
+  });
+  it('omits ALL', async () => {
+    await fetchAnalyticsDrilldown('recce', { recceMode: 'ALL' });
+    expect(mockGet).toHaveBeenCalledWith('/api/analytics/drilldown?metric=recce');
+  });
+});

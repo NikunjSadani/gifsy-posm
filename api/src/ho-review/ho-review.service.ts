@@ -1,11 +1,14 @@
-import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { tenantScope } from '../common/tenant-scope';
 import { readMediaValue } from '../capture/visibility-types';
+import { isReclassifyRejectedFinal } from '../common/reclassify-rejected';
+import { readPosmCaptureConfig } from '../capture-integrity/posm-config.helper';
 import { ListHoQueueDto } from './dto/list-ho-queue.dto';
 import { HoRejectDto } from './dto/ho-reject.dto';
+import { HoReclassifyRejectDto } from './dto/ho-reclassify-reject.dto';
 
 /** JSON-safe snapshot for AuditLog. */
 const toJson = (v: unknown): Prisma.InputJsonValue =>
@@ -51,6 +54,10 @@ export interface MediaRef {
  *     trail — and the report's "Audit Status" column — stays truthful; "HO Approval Status"
  *     carries the override.
  *   - reject  → hoReviewStatus = REJECTED (HO upholds the auditor; terminal rejection).
+ *
+ * It ALSO decides auditor element-change (reclassify) proposals: apply → commit + return to the
+ * auditor; reject → FINAL (owner decision 2026-11-07): remarks required, the installation is
+ * rejected with the same terminal end state as an upheld audit rejection (see rejectReclassify).
  *
  * SCOPING mirrors the auditor console: CLIENT_ADMIN is tenant-wide; an un-assumed GIFSY_ADMIN is
  * platform-wide, an assumed operator is pinned to the assumed tenant. Enforced on every read AND
@@ -119,10 +126,16 @@ export class HoReviewService {
   async getInstallation(user: JwtPayload, id: string) {
     const inst = await this.prisma.installation.findFirst({
       where: { ...this.installWhere(user), id },
-      include: HO_INCLUDE,
+      // The tenant's settings ride along (detail read only) for the geofence radius below.
+      include: { ...HO_INCLUDE, client: { select: { settings: true } } },
     });
     if (!inst) throw new NotFoundException('Installation not found');
-    return this.mapItem(inst);
+    return {
+      ...this.mapItem(inst),
+      // The tenant's geofence radius R (metres) — same source as the install capture fence (default
+      // 100). The console colours each element's recce↔install distance by it.
+      fenceRadiusMeters: readPosmCaptureConfig(inst.client?.settings).geoFence.radiusMeters,
+    };
   }
 
   private mapItem(inst: HoRow) {
@@ -160,6 +173,10 @@ export class HoReviewService {
         reason: inst.rejectionReason,
       },
       hoRejectionReason: inst.hoRejectionReason,
+      // Owner decision 2026-11-07: HO rejected the auditor's element change → the installation was
+      // rejected (terminal) with HO's remarks in `hoRejectionReason`. Distinguished from an HO-upheld
+      // AUDIT rejection by the absent auditor reason code (an audit reject always carries one).
+      reclassifyRejectedFinal: isReclassifyRejectedFinal(inst),
       recceGeo: {
         lat: this.dec(inst.recce.captureLat),
         lng: this.dec(inst.recce.captureLng),
@@ -321,23 +338,56 @@ export class HoReviewService {
   }
 
   /**
-   * HO REJECTS a reclassification: discard the staged proposal (clear each `proposedPosmTypeId`),
-   * flip `reclassifyStatus = REJECTED`, and make NO element-type change. The installation stays
-   * SUBMITTED and returns to the auditor unchanged. An optional note is recorded in the audit row.
+   * HO REJECTS a reclassification — FINAL (owner decision 2026-11-07). HO's remarks are REQUIRED.
+   *
+   * The staged proposal is discarded (each `proposedPosmTypeId` cleared, NO element-type change) and
+   * the WHOLE installation becomes rejected + terminal — the SAME end state as HO upholding an audit
+   * rejection: `status = AUDIT_REJECTED`, `hoReviewStatus = REJECTED`, `hoReviewedById/At` stamped,
+   * `hoRejectionReason = remarks`, plus `reclassifyStatus = REJECTED`. It therefore leaves every
+   * queue (audit = SUBMITTED; HO = AUDIT_REJECTED+PENDING or reclassify PENDING) and every further
+   * transition 409s (audit approve/reject/propose need SUBMITTED; HO approve/reject need PENDING).
+   *
+   * Deliberately NOT written: `auditedById`/`auditedAt`/`rejectionReasonCode`/`rejectionReason` —
+   * those are the AUDITOR's sign-off + controlled reason, and the auditor never settled this audit
+   * (they proposed a change). Leaving them null keeps the report's "Audit Approval Date/By" honest
+   * (blank), and the Remarks column reads HO's remarks ("Install HO: …") — exactly as an HO-upheld
+   * rejection's HO note does. Funnel/drill-down read status+hoReviewStatus → "Install rejected".
    */
-  async rejectReclassify(user: JwtPayload, id: string, dto: HoRejectDto) {
+  async rejectReclassify(user: JwtPayload, id: string, dto: HoReclassifyRejectDto) {
+    // Defence in depth behind the DTO pipe: remarks are required (trimmed, non-blank) BEFORE any read
+    // or write, so a direct service call can never close an installation without HO's reason.
+    const remarks = typeof dto?.reason === 'string' ? dto.reason.trim() : '';
+    if (!remarks) {
+      throw new BadRequestException('Remarks are required to reject an element change.');
+    }
+    if (remarks.length > 500) {
+      throw new BadRequestException('Remarks must be at most 500 characters.');
+    }
+
     const inst = await this.loadReclassifyForMutation(user, id);
     this.assertReclassifyPending(inst.reclassifyStatus);
 
     const staged = inst.posms.filter((p) => p.proposedPosmTypeId != null);
+    const proposals = staged.map((p) => ({
+      reccePosmId: p.reccePosmId,
+      posmTypeId: p.reccePosm?.posmTypeId ?? null,
+      proposedPosmTypeId: p.proposedPosmTypeId,
+    }));
 
     return this.prisma.$transaction(async (tx) => {
       const updated = await tx.installation
         .update({
           // FIX 1: pin status=SUBMITTED here too, so a reject can never land on an installation that
-          // was audited during the pending window (symmetry with approveReclassify).
+          // was audited during the pending window (symmetry with approveReclassify). Lost race → 409.
           where: { id, reclassifyStatus: 'PENDING', status: 'SUBMITTED' },
-          data: { reclassifyStatus: 'REJECTED' },
+          data: {
+            reclassifyStatus: 'REJECTED',
+            status: 'AUDIT_REJECTED',
+            hoReviewStatus: 'REJECTED',
+            hoReviewedById: user.sub,
+            hoReviewedAt: new Date(),
+            hoRejectionReason: remarks,
+          },
         })
         .catch((e) => this.conflictOnLostRace(e));
 
@@ -350,8 +400,20 @@ export class HoReviewService {
         user,
         'REJECT',
         id,
-        { reclassifyStatus: inst.reclassifyStatus },
-        { reclassifyStatus: 'REJECTED', reason: dto.reason ?? null },
+        {
+          status: inst.status,
+          reclassifyStatus: inst.reclassifyStatus,
+          hoReviewStatus: inst.hoReviewStatus,
+          elements: proposals,
+        },
+        {
+          status: 'AUDIT_REJECTED',
+          reclassifyStatus: 'REJECTED',
+          hoReviewStatus: 'REJECTED',
+          reason: remarks,
+          // The discarded proposal per element (current type kept, proposed type rejected).
+          rejectedProposals: proposals,
+        },
         'INSTALLATION_RECLASSIFY',
       );
       return updated;
@@ -386,6 +448,7 @@ export class HoReviewService {
         id: true,
         status: true,
         reclassifyStatus: true,
+        hoReviewStatus: true, // audit-row oldValues on a (terminal) reclassify reject
         // FIX 2: the outlet's live GSB allow-flag, re-checked at COMMIT (an admin may have flipped it
         // during the pending window).
         site: { select: { gsbAllowed: true } },

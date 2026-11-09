@@ -22,12 +22,15 @@ import { GeoBadge } from '@/components/audit/geo-badge';
 import { ConfirmDialog } from '@/components/audit/confirm-dialog';
 import { Lightbox } from '@/components/audit/media-image';
 import { UpholdDialog } from '@/components/ho-review/uphold-dialog';
+import { RejectChangeDialog } from '@/components/ho-review/reject-change-dialog';
 import {
   approveHoInstallation,
   fetchHoInstallation,
   rejectHoInstallation,
   approveReclassify,
   rejectReclassify,
+  installOutcome,
+  isFinalInstallRejection,
   type HoQueueItem,
 } from '@/lib/ho-review/api';
 import { reasonLabel, formatLatLng } from '@/lib/audit/api';
@@ -41,6 +44,9 @@ export default function HoReviewDetailPage({ params }: { params: Promise<{ id: s
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [gone, setGone] = useState(false); // no longer PENDING HO review
+  // The already-decided record (loaded but no longer actionable) — drives the honest terminal-outcome
+  // line, e.g. an installation closed because HO declined an element change.
+  const [decided, setDecided] = useState<HoQueueItem | null>(null);
 
   const [confirmApprove, setConfirmApprove] = useState(false);
   const [upholdOpen, setUpholdOpen] = useState(false);
@@ -48,11 +54,19 @@ export default function HoReviewDetailPage({ params }: { params: Promise<{ id: s
 
   const [lightbox, setLightbox] = useState<{ src: string; alt: string; markup?: unknown } | null>(null);
 
-  useEffect(() => {
-    let cancelled = false;
+  // Navigating to another id resets the view to loading (adjusted during render; the initial
+  // state already covers the first load).
+  const [prevId, setPrevId] = useState(id);
+  if (prevId !== id) {
+    setPrevId(id);
     setLoading(true);
     setError(null);
     setGone(false);
+    setDecided(null);
+  }
+
+  useEffect(() => {
+    let cancelled = false;
     fetchHoInstallation(id).then((res) => {
       if (cancelled) return;
       if (res.success) {
@@ -63,7 +77,10 @@ export default function HoReviewDetailPage({ params }: { params: Promise<{ id: s
             ? res.data.reclassifyStatus === 'PENDING'
             : res.data.hoReviewStatus === 'PENDING';
         if (actionable) setItem(res.data);
-        else setGone(true);
+        else {
+          setDecided(res.data);
+          setGone(true);
+        }
       } else if (res.status === 404) {
         setGone(true);
       } else {
@@ -119,13 +136,15 @@ export default function HoReviewDetailPage({ params }: { params: Promise<{ id: s
     }
   };
 
-  const doRejectReclassify = async (note: string | undefined) => {
+  // Owner decision 2026-11-07: rejecting an element change is FINAL — remarks are required and the
+  // installation is rejected (terminal).
+  const doRejectReclassify = async (remarks: string) => {
     setSubmitting(true);
-    const res = await rejectReclassify(id, { reason: note });
+    const res = await rejectReclassify(id, { reason: remarks });
     setSubmitting(false);
     if (res.success) {
       setUpholdOpen(false);
-      toast.success('Element change rejected');
+      toast.success('Element change rejected — installation rejected');
       router.push('/admin/ho-review');
     } else {
       toast.error(res.error || 'Could not submit. Please try again.');
@@ -157,11 +176,30 @@ export default function HoReviewDetailPage({ params }: { params: Promise<{ id: s
         </div>
       ) : gone || !item ? (
         <div className="bg-white rounded-2xl border border-gray-100 shadow-sm text-center py-16 px-6">
-          <div className="mx-auto mb-3 h-12 w-12 rounded-2xl bg-gray-100 flex items-center justify-center">
-            <CheckCircle2 className="h-6 w-6 text-gray-400" />
-          </div>
+          {/* A FINAL rejection reads as a rejection (red X), never a neutral grey check. */}
+          {decided && isFinalInstallRejection(decided) ? (
+            <div
+              className="mx-auto mb-3 h-12 w-12 rounded-2xl bg-red-50 flex items-center justify-center"
+              data-testid="terminal-icon-rejected"
+            >
+              <XCircle className="h-6 w-6 text-red-600" aria-hidden="true" />
+            </div>
+          ) : (
+            <div className="mx-auto mb-3 h-12 w-12 rounded-2xl bg-gray-100 flex items-center justify-center">
+              <CheckCircle2 className="h-6 w-6 text-gray-400" aria-hidden="true" />
+            </div>
+          )}
           <p className="text-sm font-medium text-gray-700">No longer awaiting HO review</p>
-          <p className="text-xs text-gray-500 mt-1">This installation has already been decided or is outside your scope.</p>
+          {decided && installOutcome(decided) ? (
+            <>
+              <p className="mt-2 text-sm font-semibold text-gray-900">{installOutcome(decided)}</p>
+              {decided.hoRejectionReason && (
+                <p className="mt-1 text-xs text-gray-600">HO remarks: {decided.hoRejectionReason}</p>
+              )}
+            </>
+          ) : (
+            <p className="text-xs text-gray-500 mt-1">This installation has already been decided or is outside your scope.</p>
+          )}
           <Link href="/admin/ho-review" className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-[var(--brand-primary)] hover:bg-[var(--brand-primary-dark)] text-white text-sm font-semibold px-4 py-2 active:scale-95 transition-all">
             Back to HO review
           </Link>
@@ -222,7 +260,8 @@ export default function HoReviewDetailPage({ params }: { params: Promise<{ id: s
               </ul>
               <p className="mt-2 text-[11px] text-indigo-700">
                 Apply to commit the new type(s) — dimensions are cleared and the installation returns to
-                the auditor for a final audit. Reject to discard the change (no type change).
+                the auditor for a final audit. Reject to discard the change and REJECT the installation —
+                this is final and needs your remarks.
               </p>
             </div>
           ) : (
@@ -250,6 +289,7 @@ export default function HoReviewDetailPage({ params }: { params: Promise<{ id: s
                 key={row.installPosmId}
                 row={row}
                 index={i + 1}
+                fenceRadiusMeters={item.fenceRadiusMeters}
                 onEnlarge={(src, alt, markup) => setLightbox({ src, alt, markup })}
               />
             ))}
@@ -291,13 +331,23 @@ export default function HoReviewDetailPage({ params }: { params: Promise<{ id: s
             onCancel={() => !submitting && setConfirmApprove(false)}
           />
 
-          <UpholdDialog
-            open={upholdOpen}
-            siteLabel={siteLabel}
-            loading={submitting}
-            onSubmit={isReclassify ? doRejectReclassify : doUphold}
-            onCancel={() => !submitting && setUpholdOpen(false)}
-          />
+          {isReclassify ? (
+            <RejectChangeDialog
+              open={upholdOpen}
+              siteLabel={siteLabel}
+              loading={submitting}
+              onSubmit={doRejectReclassify}
+              onCancel={() => !submitting && setUpholdOpen(false)}
+            />
+          ) : (
+            <UpholdDialog
+              open={upholdOpen}
+              siteLabel={siteLabel}
+              loading={submitting}
+              onSubmit={doUphold}
+              onCancel={() => !submitting && setUpholdOpen(false)}
+            />
+          )}
         </>
       )}
 

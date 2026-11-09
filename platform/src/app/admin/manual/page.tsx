@@ -70,32 +70,48 @@ export default function ManualTasksPage() {
     })();
   }, []);
 
-  const load = useCallback(async () => {
+  // Reset to page 1 whenever a filter changes (adjusted during render, not in an effect).
+  const filterKey = `${status}|${vendorId}`;
+  const [prevFilterKey, setPrevFilterKey] = useState(filterKey);
+  if (prevFilterKey !== filterKey) {
+    setPrevFilterKey(filterKey);
+    setPage(1);
+  }
+
+  // Any filter/page change shows the loading state again before the refetch lands.
+  const requestKey = `${filterKey}|${page}`;
+  const [prevRequestKey, setPrevRequestKey] = useState(requestKey);
+  if (prevRequestKey !== requestKey) {
+    setPrevRequestKey(requestKey);
     setLoading(true);
-    const res = await manualApi.listTasks({
-      status,
-      vendorId: vendorId === ALL_FLEETS ? undefined : vendorId,
-      page,
-      limit: PAGE_SIZE,
-    });
-    if (res.success) {
-      setItems(res.data.items);
-      setTotal(res.data.total);
-      setLoadError(null);
-    } else {
-      setLoadError(res.error || 'Could not load manual tasks.');
-    }
-    setLoading(false);
-  }, [status, vendorId, page]);
+  }
+
+  // State is only set in the `.then` callback, i.e. asynchronously.
+  const load = useCallback(
+    () =>
+      manualApi
+        .listTasks({
+          status,
+          vendorId: vendorId === ALL_FLEETS ? undefined : vendorId,
+          page,
+          limit: PAGE_SIZE,
+        })
+        .then((res) => {
+          if (res.success) {
+            setItems(res.data.items);
+            setTotal(res.data.total);
+            setLoadError(null);
+          } else {
+            setLoadError(res.error || 'Could not load manual tasks.');
+          }
+          setLoading(false);
+        }),
+    [status, vendorId, page],
+  );
 
   useEffect(() => {
     void load();
   }, [load]);
-
-  // Reset to page 1 whenever a filter changes.
-  useEffect(() => {
-    setPage(1);
-  }, [status, vendorId]);
 
   const vendorOptions = useMemo(
     () => [

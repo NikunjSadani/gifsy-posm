@@ -9,6 +9,8 @@ import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { tenantScope } from '../common/tenant-scope';
 import { readMediaValue } from '../capture/visibility-types';
+import { readPosmCaptureConfig } from '../capture-integrity/posm-config.helper';
+import { isReclassifyRejectedFinal } from '../common/reclassify-rejected';
 import { ListInstallQueueDto } from './dto/list-install-queue.dto';
 import { RejectInstallationDto } from './dto/reject-installation.dto';
 import { ReclassifyInstallationDto } from './dto/reclassify-installation.dto';
@@ -123,10 +125,17 @@ export class AuditReviewService {
   async getInstallation(user: JwtPayload, id: string) {
     const inst = await this.prisma.installation.findFirst({
       where: { ...this.installWhere(user), id },
-      include: INSTALL_INCLUDE,
+      // The tenant's settings ride along (detail read only) for the geofence radius below.
+      include: { ...INSTALL_INCLUDE, client: { select: { settings: true } } },
     });
     if (!inst) throw new NotFoundException('Installation not found');
-    return this.mapInstallItem(inst);
+    return {
+      ...this.mapInstallItem(inst),
+      // The installation tenant's geofence radius R (metres) — the SAME source the install capture
+      // fence uses (`readPosmCaptureConfig(...).geoFence.radiusMeters`, default 100). The console
+      // colours each element's recce↔install distance by it (≤R / ≤2R / >2R).
+      fenceRadiusMeters: readPosmCaptureConfig(inst.client?.settings).geoFence.radiusMeters,
+    };
   }
 
   /** Map an installation row (INSTALL_INCLUDE) → the per-image compare item shape. */
@@ -137,6 +146,11 @@ export class AuditReviewService {
       // Workstream C: a live reclassify proposal awaiting install-HO review (NONE until proposed).
       // The console shows the detail read-only while this is PENDING.
       reclassifyStatus: inst.reclassifyStatus,
+      // The HO outcome + HO remarks, and whether this installation was CLOSED because HO rejected the
+      // auditor's element change (owner decision 2026-11-07: final — the installation is rejected).
+      hoReviewStatus: inst.hoReviewStatus,
+      hoRejectionReason: inst.hoRejectionReason,
+      reclassifyRejectedFinal: isReclassifyRejectedFinal(inst),
       version: inst.version,
       site: {
         id: inst.site.id,
@@ -405,8 +419,9 @@ export class AuditReviewService {
 
   /**
    * FIX 1: an audit must NOT settle while an element reclassification is awaiting install-HO review.
-   * The auditor-proposed type change has to be applied or rejected by HO first (which returns the
-   * installation to the audit queue); settling the audit over it would strand the pending proposal.
+   * The auditor-proposed type change has to be decided by HO first — HO APPLY returns the
+   * installation to the audit queue; HO REJECT closes it as rejected (terminal, owner decision
+   * 2026-11-07). Settling the audit over it would strand the pending proposal.
    */
   private assertNoPendingReclassify(reclassifyStatus: string) {
     if (reclassifyStatus === 'PENDING') {

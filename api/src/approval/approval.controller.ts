@@ -17,6 +17,7 @@ import { ListRecceQueueDto } from './dto/list-recce-queue.dto';
 import { RejectRecceDto } from './dto/reject-recce.dto';
 import { BulkApproveDto } from './dto/bulk-approve.dto';
 import { RecordsQueryDto } from './dto/records-query.dto';
+import { RecceModeQueryDto } from '../common/recce-mode-filter';
 
 /**
  * ASM approval console — Wave 2 REVIEW lane.
@@ -36,10 +37,13 @@ export class ApprovalController {
     return this.approval.listQueue(user, query);
   }
 
-  /** GET /v1/approval/waterfall — the stage-funnel counts, scoped to the caller. */
+  /**
+   * GET /v1/approval/waterfall?recceMode=ALL|APP|MANUAL — the stage-funnel counts, scoped to the
+   * caller. `recceMode` (default ALL) narrows every stage except the outlet universe (D2).
+   */
   @Get('waterfall')
-  waterfall(@CurrentUser() user: JwtPayload) {
-    return this.approval.waterfall(user);
+  waterfall(@CurrentUser() user: JwtPayload, @Query() query: RecceModeQueryDto) {
+    return this.approval.waterfall(user, query?.recceMode);
   }
 
   /**

@@ -32,13 +32,16 @@ export function RejectDialog({
   const [note, setNote] = useState('');
   const dialogRef = useRef<HTMLDivElement>(null);
 
-  // Reset the form each time the dialog is (re)opened.
-  useEffect(() => {
+  // Reset the form each time the dialog is (re)opened — adjusted during render on the
+  // closed→open transition (the initial state already covers a dialog mounted open).
+  const [prevOpen, setPrevOpen] = useState(open);
+  if (prevOpen !== open) {
+    setPrevOpen(open);
     if (open) {
       setReasonCode('');
       setNote('');
     }
-  }, [open]);
+  }
 
   useEffect(() => {
     if (!open) return;

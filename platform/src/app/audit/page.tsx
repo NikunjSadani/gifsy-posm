@@ -20,10 +20,16 @@ export default function AuditDashboard() {
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
 
-  useEffect(() => {
-    let cancelled = false;
+  // Refresh / Try again: show the spinner + clear the error in the handler, then bump the key
+  // the fetch effect depends on (the initial state already covers the first load).
+  const reload = () => {
     setLoading(true);
     setError(null);
+    setReloadKey((k) => k + 1);
+  };
+
+  useEffect(() => {
+    let cancelled = false;
     // FIFO order → the first item is the oldest-waiting one.
     fetchAuditQueue({ page: 1, limit: 1 }).then((res) => {
       if (cancelled) return;
@@ -50,7 +56,7 @@ export default function AuditDashboard() {
           <p className="text-sm text-gray-500 mt-0.5">Review installed Elements against the approved recce.</p>
         </div>
         <button
-          onClick={() => setReloadKey((k) => k + 1)}
+          onClick={reload}
           disabled={loading}
           aria-label="Refresh"
           className="inline-flex items-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-gray-600 hover:border-gray-300 disabled:opacity-50 active:scale-95 transition-all"
@@ -69,7 +75,7 @@ export default function AuditDashboard() {
           <div className="text-4xl mb-3">⚠️</div>
           <p className="text-sm text-gray-600">{error}</p>
           <button
-            onClick={() => setReloadKey((k) => k + 1)}
+            onClick={reload}
             className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-[var(--brand-primary)] hover:bg-[var(--brand-primary-dark)] text-white text-sm font-semibold px-4 py-2 active:scale-95 transition-all"
           >
             <RefreshCw className="h-4 w-4" />

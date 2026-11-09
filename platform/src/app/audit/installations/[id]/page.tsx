@@ -29,6 +29,8 @@ import {
 } from 'lucide-react';
 import { Spinner } from '@/components/ui/spinner';
 import { BeforeAfter } from '@/components/audit/before-after';
+import { FarthestFromRecce } from '@/components/audit/distance-pill';
+import { installOutcome, isFinalInstallRejection } from '@/lib/ho-review/api';
 import { GeoBadge } from '@/components/audit/geo-badge';
 import { ConfirmDialog } from '@/components/audit/confirm-dialog';
 import { RejectDialog } from '@/components/audit/reject-dialog';
@@ -55,6 +57,9 @@ export default function AuditDetailPage({ params }: { params: Promise<{ id: stri
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [gone, setGone] = useState(false); // no longer in the SUBMITTED queue
+  // The already-settled record (loaded but not SUBMITTED) — drives the honest terminal-outcome line,
+  // e.g. an installation closed because HO declined the auditor's element change (2026-11-07).
+  const [decided, setDecided] = useState<QueueItem | null>(null);
 
   const [confirmApprove, setConfirmApprove] = useState(false);
   const [rejectOpen, setRejectOpen] = useState(false);
@@ -71,11 +76,19 @@ export default function AuditDetailPage({ params }: { params: Promise<{ id: stri
 
   const reclassifyPending = item?.reclassifyStatus === 'PENDING';
 
-  useEffect(() => {
-    let cancelled = false;
+  // Navigating to another id resets the view to loading (adjusted during render; the initial
+  // state already covers the first load).
+  const [prevId, setPrevId] = useState(id);
+  if (prevId !== id) {
+    setPrevId(id);
     setLoading(true);
     setError(null);
     setGone(false);
+    setDecided(null);
+  }
+
+  useEffect(() => {
+    let cancelled = false;
     fetchInstallation(id).then((res) => {
       if (cancelled) return;
       if (res.success) {
@@ -83,7 +96,10 @@ export default function AuditDetailPage({ params }: { params: Promise<{ id: stri
         // honest "no longer awaiting audit" state (same UX as before, now also correct for a
         // record beyond the queue's page cap).
         if (res.data.status === 'SUBMITTED') setItem(res.data);
-        else setGone(true);
+        else {
+          setDecided(res.data);
+          setGone(true);
+        }
       } else if (res.status === 404) {
         // Not found or outside this auditor's tenant scope.
         setGone(true);
@@ -109,12 +125,16 @@ export default function AuditDetailPage({ params }: { params: Promise<{ id: stri
   }, []);
 
   // Seed the per-slot picks from the current element types whenever the item (re)loads.
-  useEffect(() => {
-    if (!item) return;
-    const seed: Record<number, string> = {};
-    for (const row of item.compare) seed[row.slotNo] = row.posmType.id;
-    setPicks(seed);
-  }, [item]);
+  // Adjusted during render (keyed on the item's identity) rather than in an effect.
+  const [seededFor, setSeededFor] = useState<QueueItem | null>(null);
+  if (item !== seededFor) {
+    setSeededFor(item);
+    if (item) {
+      const seed: Record<number, string> = {};
+      for (const row of item.compare) seed[row.slotNo] = row.posmType.id;
+      setPicks(seed);
+    }
+  }
 
   const siteLabel = item ? `${item.site.name} (${item.site.code})` : 'this installation';
 
@@ -202,13 +222,32 @@ export default function AuditDetailPage({ params }: { params: Promise<{ id: stri
         </div>
       ) : gone || !item ? (
         <div className="bg-white rounded-2xl border border-gray-100 shadow-sm text-center py-16 px-6">
-          <div className="mx-auto mb-3 h-12 w-12 rounded-2xl bg-gray-100 flex items-center justify-center">
-            <CheckCircle2 className="h-6 w-6 text-gray-400" />
-          </div>
+          {/* A FINAL rejection reads as a rejection (red X), never a neutral grey check. */}
+          {decided && isFinalInstallRejection(decided) ? (
+            <div
+              className="mx-auto mb-3 h-12 w-12 rounded-2xl bg-red-50 flex items-center justify-center"
+              data-testid="terminal-icon-rejected"
+            >
+              <XCircle className="h-6 w-6 text-red-600" aria-hidden="true" />
+            </div>
+          ) : (
+            <div className="mx-auto mb-3 h-12 w-12 rounded-2xl bg-gray-100 flex items-center justify-center">
+              <CheckCircle2 className="h-6 w-6 text-gray-400" aria-hidden="true" />
+            </div>
+          )}
           <p className="text-sm font-medium text-gray-700">No longer awaiting audit</p>
-          <p className="text-xs text-gray-500 mt-1">
-            This installation has already been audited or is outside your scope.
-          </p>
+          {decided && installOutcome(decided) ? (
+            <>
+              <p className="mt-2 text-sm font-semibold text-gray-900">{installOutcome(decided)}</p>
+              {decided.hoRejectionReason && (
+                <p className="mt-1 text-xs text-gray-600">HO remarks: {decided.hoRejectionReason}</p>
+              )}
+            </>
+          ) : (
+            <p className="text-xs text-gray-500 mt-1">
+              This installation has already been audited or is outside your scope.
+            </p>
+          )}
           <Link
             href="/audit/installations"
             className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-[var(--brand-primary)] hover:bg-[var(--brand-primary-dark)] text-white text-sm font-semibold px-4 py-2 active:scale-95 transition-all"
@@ -227,6 +266,12 @@ export default function AuditDetailPage({ params }: { params: Promise<{ id: stri
                 {item.site.town && <p className="text-sm text-gray-600 mt-0.5">{item.site.town}</p>}
               </div>
               <GeoBadge geoFenceOk={item.recceGeo.geoFenceOk} />
+            </div>
+
+            {/* The worst element's recce↔install distance, up top so a far install is seen without
+                scrolling (coloured by the tenant radius; absent radius → 100 m default). */}
+            <div className="mt-3">
+              <FarthestFromRecce rows={item.compare} fenceRadiusMeters={item.fenceRadiusMeters} />
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-4">
@@ -255,6 +300,7 @@ export default function AuditDetailPage({ params }: { params: Promise<{ id: stri
                 key={row.installPosmId}
                 row={row}
                 index={i + 1}
+                fenceRadiusMeters={item.fenceRadiusMeters}
                 onEnlarge={(src, alt, markup) => setLightbox({ src, alt, markup })}
               />
             ))}
@@ -276,7 +322,8 @@ export default function AuditDetailPage({ params }: { params: Promise<{ id: stri
                 </p>
                 <p className="mt-1 text-xs text-amber-800">
                   You proposed an element change for this installation. It is locked until Head-Office
-                  applies or rejects the change, after which it returns here for a final audit.
+                  decides: if HO applies it, the installation returns here for a final audit; if HO
+                  rejects it, the installation is rejected (final).
                 </p>
                 <ul className="mt-2 space-y-1">
                   {item.compare
@@ -294,8 +341,9 @@ export default function AuditDetailPage({ params }: { params: Promise<{ id: stri
               <>
                 <p className="mt-1 text-xs text-gray-500">
                   Change an element&apos;s type if it was recced under the wrong one. This is type-only —
-                  dimensions are cleared on approval. The change routes to Head-Office, then returns here
-                  for a final audit.
+                  dimensions are cleared on approval. The change routes to Head-Office: if HO applies it,
+                  the installation returns here for a final audit. If HO rejects it, the installation is
+                  rejected (final).
                 </p>
                 <div className="mt-3 space-y-3">
                   {item.compare.map((row) => (
@@ -381,7 +429,7 @@ export default function AuditDetailPage({ params }: { params: Promise<{ id: stri
           <ConfirmDialog
             open={confirmReclassify}
             title="Propose this element reclassification?"
-            message={`This sends a TYPE change for ${pendingChanges.length} element(s) at ${siteLabel} to Head-Office for approval. Dimensions are cleared on approval, and the installation returns here for a final audit. The audit is paused until HO decides.`}
+            message={`This sends a TYPE change for ${pendingChanges.length} element(s) at ${siteLabel} to Head-Office for approval. If HO applies it, dimensions are cleared and the installation returns here for a final audit; if HO rejects it, the installation is REJECTED (final). The audit is paused until HO decides.`}
             confirmLabel="Send to HO"
             loading={reclassifying}
             onConfirm={doReclassify}

@@ -176,31 +176,59 @@ export function DrillDownPanel({ target, onClose }: { target: DrillTarget | null
     };
   }, [open]);
 
-  // Reset to page 1 whenever a new target opens.
-  const targetKey = target ? `${target.stage}|${target.status ?? ''}|${target.vendorId ?? ''}` : '';
-  useEffect(() => {
+  // Reset to page 1 whenever a new target opens (keyed on the target itself, which also covers a
+  // stage/status/vendor change). Adjusted during render rather than in an effect.
+  const [prevTarget, setPrevTarget] = useState<DrillTarget | null>(target);
+  if (prevTarget !== target) {
+    setPrevTarget(target);
     if (target) setPage(1);
-  }, [targetKey, target]);
+  }
 
-  const load = useCallback(async () => {
-    if (!target) return;
-    setLoading(true);
-    setError(null);
-    const res = await fetchRecords({ stage: target.stage, status: target.status, vendorId: target.vendorId, page, limit: PAGE_SIZE });
-    if (res.success) {
-      setItems(res.data.items);
-      setTotal(res.data.total);
-    } else {
-      setError(res.error);
-      setItems([]);
-      setTotal(0);
+  // Each new (target, page) request shows the loading state + clears the error before the fetch
+  // lands — adjusted during render (the initial `null` makes a panel mounted open load too).
+  const [prevReq, setPrevReq] = useState<{ target: DrillTarget | null; page: number } | null>(null);
+  if (!prevReq || prevReq.target !== target || prevReq.page !== page) {
+    setPrevReq({ target, page });
+    if (target) {
+      setLoading(true);
+      setError(null);
     }
-    setLoading(false);
+  }
+
+  // Fetch only — state is set in the `.then` callback (asynchronously). Every request takes a
+  // generation ticket; only the NEWEST one's response is applied, so quickly paging (or switching
+  // target) can't let a slow earlier page land on top of the page the user is now looking at.
+  const reqGen = useRef(0);
+  const fetchInto = useCallback(() => {
+    if (!target) return Promise.resolve();
+    const gen = ++reqGen.current;
+    return fetchRecords({ stage: target.stage, status: target.status, vendorId: target.vendorId, page, limit: PAGE_SIZE }).then(
+      (res) => {
+        if (gen !== reqGen.current) return; // superseded by a newer page/target request
+        if (res.success) {
+          setItems(res.data.items);
+          setTotal(res.data.total);
+        } else {
+          setError(res.error);
+          setItems([]);
+          setTotal(0);
+        }
+        setLoading(false);
+      },
+    );
   }, [target, page]);
 
+  // Event-driven reload (Retry): spinner + clear the error, then refetch.
+  const load = () => {
+    if (!target) return Promise.resolve();
+    setLoading(true);
+    setError(null);
+    return fetchInto();
+  };
+
   useEffect(() => {
-    if (target) void load();
-  }, [target, load]);
+    if (target) void fetchInto();
+  }, [target, fetchInto]);
 
   if (!target) return null;
 

@@ -145,12 +145,15 @@ export function PosmCaptureCard({
   // A persistent object-URL of the captured photo, so once the Element box is placed we can show
   // the box drawn OVER the photo (not just a text chip). Tracks `file`; revoked on change/unmount.
   const [photoUrl, setPhotoUrl] = useState<string | null>(null);
+  // Photo cleared → drop the URL (adjusted during render, guarded so it converges).
+  if (!file && photoUrl !== null) setPhotoUrl(null);
   useEffect(() => {
-    if (!file) {
-      setPhotoUrl(null);
-      return;
-    }
+    if (!file) return;
     const url = URL.createObjectURL(file);
+    // The object URL is an external resource that must be created and revoked by the SAME effect
+    // (a render-time/useMemo URL would be revoked by StrictMode's simulated unmount and never
+    // recreated), so publishing it to state from here is the correct pattern.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setPhotoUrl(url);
     return () => URL.revokeObjectURL(url);
   }, [file]);

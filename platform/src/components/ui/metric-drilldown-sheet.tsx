@@ -28,7 +28,7 @@
  * while open and the PRIOR overflow value is restored (never hard-resets someone else's lock).
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { X, ChevronRight, AlertTriangle, Inbox, Download, Calendar, Ruler, Building2 } from 'lucide-react';
 import { Spinner } from '@/components/ui/spinner';
@@ -268,26 +268,41 @@ export function MetricDrilldownSheet({ open, title, targetKey, onClose, fetcher,
   const loadGenRef = useRef(0);
   // Mirror the latest state for the stable `loadMore` callback (so the IntersectionObserver
   // callback and the button read fresh values without re-creating the callback each render).
+  // Synced in a layout effect (refs must not be written during render); it runs right after commit,
+  // before any observer/click callback can call `loadMore`.
   const stateRef = useRef({ loading, error, items, total, reachedEnd });
-  stateRef.current = { loading, error, items, total, reachedEnd };
+  useLayoutEffect(() => {
+    stateRef.current = { loading, error, items, total, reachedEnd };
+  });
 
   // Load the first page on open (and when the drill TARGET changes, or a retry is requested). Keyed
   // on `resetKey` (the target identity), NOT `title` — a cosmetic title change never reloads, and
   // two targets sharing a title can never mix their rows.
+  //
+  // The STATE reset for a new load is adjusted during render (React's "adjust state on prop change"
+  // pattern) so the stale rows never paint; the effect below owns the refs + the fetch.
+  const loadKey = open ? JSON.stringify([resetKey, reloadNonce]) : null;
+  const [prevLoadKey, setPrevLoadKey] = useState<string | null>(null);
+  if (loadKey !== prevLoadKey) {
+    setPrevLoadKey(loadKey);
+    if (loadKey !== null) {
+      setLoading(true);
+      setError(null);
+      setItems([]);
+      setBreakdown([]);
+      setTotal(0);
+      setLoadingMore(false);
+      setMoreError(false);
+      setReachedEnd(false);
+    }
+  }
+
   useEffect(() => {
     if (!open) return;
     const gen = ++loadGenRef.current;
     inFlightRef.current = true;
     seenIdsRef.current = new Set();
     pageLimitRef.current = 0;
-    setLoading(true);
-    setError(null);
-    setItems([]);
-    setBreakdown([]);
-    setTotal(0);
-    setLoadingMore(false);
-    setMoreError(false);
-    setReachedEnd(false);
     void (async () => {
       const res = await fetcherRef.current(); // first page: no cursor
       if (loadGenRef.current !== gen) return; // stale: target changed / closed mid-fetch

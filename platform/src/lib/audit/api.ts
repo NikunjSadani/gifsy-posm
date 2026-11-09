@@ -115,6 +115,20 @@ export interface QueueItem {
    * review. The detail view goes read-only (no new proposal, no approve/reject) while PENDING.
    */
   reclassifyStatus: ReclassifyStatus;
+  /** HO outcome on the installation (NONE | PENDING | APPROVED | REJECTED). Optional: older API. */
+  hoReviewStatus?: ReclassifyStatus;
+  /** HO's remarks when HO rejected (an upheld audit rejection or a declined element change). */
+  hoRejectionReason?: string | null;
+  /**
+   * Owner decision 2026-11-07: true when HO REJECTED the auditor's element change, which closes the
+   * installation as rejected (final). The console shows the terminal state instead of "already audited".
+   */
+  reclassifyRejectedFinal?: boolean;
+  /**
+   * The tenant's geofence radius R (metres) — the distance pills colour by it (≤R / ≤2R / >2R).
+   * Optional: absent on an older API → the fixed {@link DEFAULT_FENCE_RADIUS_METERS} default.
+   */
+  fenceRadiusMeters?: number;
   version: number;
   site: {
     id: string;
@@ -231,6 +245,44 @@ export function distanceLabel(meters: number | null | undefined): string {
   if (meters == null || !Number.isFinite(meters)) return '—';
   if (meters < 1000) return `${Math.round(meters)} m`;
   return `${(meters / 1000).toFixed(meters < 10_000 ? 1 : 0)} km`;
+}
+
+/**
+ * Fallback geofence radius (metres) when the API did not send the tenant's `fenceRadiusMeters` —
+ * mirrors the API's DEFAULT_FENCE_RADIUS_METERS (100 m) used by `readPosmCaptureConfig`.
+ */
+export const DEFAULT_FENCE_RADIUS_METERS = 100;
+
+/** Severity band of a recce↔install distance against the tenant geofence radius R. */
+export type DistanceBand = 'near' | 'warn' | 'far' | 'unknown';
+
+/**
+ * ≤ R → near (green); ≤ 2R → warn (amber); > 2R → far (red); unknown distance → unknown (grey).
+ * An absent / non-positive radius falls back to {@link DEFAULT_FENCE_RADIUS_METERS}. Banded on the
+ * ROUNDED metres the pill displays, so "100 m" at R = 100 reads green (not amber off 100.4 m).
+ */
+export function distanceBand(meters: number | null | undefined, radiusMeters?: number | null): DistanceBand {
+  if (meters == null || !Number.isFinite(meters)) return 'unknown';
+  const r = radiusMeters != null && Number.isFinite(radiusMeters) && radiusMeters > 0 ? radiusMeters : DEFAULT_FENCE_RADIUS_METERS;
+  const m = Math.round(meters);
+  if (m <= r) return 'near';
+  if (m <= 2 * r) return 'warn';
+  return 'far';
+}
+
+/** How many elements have no known recce↔install distance (null / non-finite). */
+export function unknownDistanceCount(rows: Pick<CompareRow, 'distanceFromRecce'>[]): number {
+  return rows.filter((r) => r.distanceFromRecce == null || !Number.isFinite(r.distanceFromRecce)).length;
+}
+
+/** The largest known recce↔install distance across an installation's elements (null if none known). */
+export function maxDistanceFromRecce(rows: Pick<CompareRow, 'distanceFromRecce'>[]): number | null {
+  let max: number | null = null;
+  for (const r of rows) {
+    const d = r.distanceFromRecce;
+    if (d != null && Number.isFinite(d) && (max == null || d > max)) max = d;
+  }
+  return max;
 }
 
 /** A coordinate pair rendered as fixed-precision text, or null when incomplete. */

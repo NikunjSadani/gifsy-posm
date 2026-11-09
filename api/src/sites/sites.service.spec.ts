@@ -14,9 +14,16 @@ import type { PrismaService } from '../prisma/prisma.service';
 function makePrisma() {
   const findMany = jest.fn().mockResolvedValue([]);
   const count = jest.fn().mockResolvedValue(0);
-  const prisma = { site: { findMany, count } } as unknown as PrismaService;
-  return { prisma, findMany, count };
+  // recce.findMany backs the batched D6 closed-outlet lookup (asmRejectedFinal); none closed by default.
+  const recceFindMany = jest.fn().mockResolvedValue([]);
+  const prisma = { site: { findMany, count }, recce: { findMany: recceFindMany } } as unknown as PrismaService;
+  return { prisma, findMany, count, recceFindMany };
 }
+
+/** D6: the to-do list excludes outlets CLOSED by an ASM rejection (they need no field action). */
+const CLOSED_EXCLUSION = {
+  NOT: { recces: { some: { recceMode: 'APP', status: 'REJECTED', hoReviewStatus: 'NONE' } } },
+};
 
 const user = (over: Partial<JwtPayload>): JwtPayload => ({
   sub: 'u1', role: 'CLIENT_ADMIN', clientId: 'c1', phone: '9800000000', name: 'T', ...over,
@@ -182,10 +189,10 @@ describe('SitesService.list — role scoping', () => {
       { recces: { none: {} } },
       { recces: { some: { recceMode: 'APP', status: 'REJECTED' } } },
     ];
-    expect(where.AND).toEqual([{ OR: pendingOr }]);
+    expect(where.AND).toEqual([{ OR: pendingOr }, CLOSED_EXCLUSION]);
     expect(where.OR).toBeUndefined(); // no beat filter, so no top-level OR
     expect(where.vendorId).toBe('v1'); // still hard-pinned to the caller's vendor
-    expect(count.mock.calls[0][0].where.AND).toEqual([{ OR: pendingOr }]); // same filter on the total
+    expect(count.mock.calls[0][0].where.AND).toEqual([{ OR: pendingOr }, CLOSED_EXCLUSION]); // same filter on the total
   });
 
   it('pendingRecce list flags hasRejectedRecce per outlet and strips the joined relation', async () => {
@@ -232,6 +239,7 @@ describe('SitesService.list — role scoping', () => {
         { recces: { none: {} } },
         { recces: { some: { recceMode: 'APP', status: 'REJECTED' } } },
       ] },
+      CLOSED_EXCLUSION,
     ]);
     expect(where.vendorId).toBe('v1'); // vendor pin intact
   });
@@ -281,8 +289,10 @@ describe('SitesService.get — scoped single fetch (reachable by VENDOR_FIELD)',
   // an outlet its own vendor services, and a vendor with no scope must fail closed (404).
   function makeGetPrisma(site: unknown = null) {
     const findFirst = jest.fn().mockResolvedValue(site);
-    const prisma = { site: { findFirst } } as unknown as PrismaService;
-    return { prisma, findFirst };
+    // recce.findFirst backs the D6 closed-outlet check (asmRejectedFinal); open by default.
+    const recceFindFirst = jest.fn().mockResolvedValue(null);
+    const prisma = { site: { findFirst }, recce: { findFirst: recceFindFirst } } as unknown as PrismaService;
+    return { prisma, findFirst, recceFindFirst };
   }
 
   it('VENDOR_FIELD: findFirst where AND-s vendorId + clientId + id', async () => {
@@ -510,5 +520,99 @@ describe('UpdateSiteDto — rsCode + beatName optional but non-clearable', () =>
   it('accepts non-empty values', async () => {
     const errors = await validate(plainToInstance(UpdateSiteDto, { rsCode: 'RS9', beatName: 'Beat 9' }));
     expect(errors).toHaveLength(0);
+  });
+});
+
+// ── D6: outlets CLOSED by an ASM rejection (field-facing payloads) ──────────────────────────
+describe('SitesService — D6 closed outlets (ASM rejection is final)', () => {
+  const field = () => user({ role: 'VENDOR_FIELD', vendorId: 'v1', clientId: 'c1' });
+  function makeGetPrisma(site: unknown = null) {
+    const findFirst = jest.fn().mockResolvedValue(site);
+    const recceFindFirst = jest.fn().mockResolvedValue(null); // open by default
+    const prisma = { site: { findFirst }, recce: { findFirst: recceFindFirst } } as unknown as PrismaService;
+    return { prisma, findFirst, recceFindFirst };
+  }
+
+  it('pendingRecce: closed outlets are EXCLUDED from the to-do list AND its count (the "to do" total)', async () => {
+    const { prisma, findMany, count } = makePrisma();
+    await new SitesService(prisma).list(field(), { pendingRecce: true });
+    expect(findMany.mock.calls[0][0].where.AND).toContainEqual(CLOSED_EXCLUSION);
+    expect(count.mock.calls[0][0].where.AND).toContainEqual(CLOSED_EXCLUSION);
+    // The vendor + tenant pins are untouched.
+    expect(findMany.mock.calls[0][0].where).toMatchObject({ clientId: 'c1', vendorId: 'v1', status: 'ACTIVE' });
+  });
+
+  it('a plain list (nearby / work / admin) is NOT filtered, but each row carries asmRejectedFinal from ONE batched lookup', async () => {
+    const { prisma, findMany, recceFindMany } = makePrisma();
+    findMany.mockResolvedValueOnce([
+      { id: 's1', code: 'A', name: 'Closed', status: 'ACTIVE' },
+      { id: 's2', code: 'B', name: 'Open', status: 'ACTIVE' },
+    ]);
+    recceFindMany.mockResolvedValueOnce([{ siteId: 's1' }]);
+    const res = await new SitesService(prisma).list(field(), {});
+    expect(findMany.mock.calls[0][0].where.AND).toBeUndefined(); // closed outlets still listed
+    expect(res.sites.map((s: any) => [s.id, s.asmRejectedFinal])).toEqual([['s1', true], ['s2', false]]);
+    // ONE query for the whole page (no N+1), tenant-pinned, keyed on the page's site ids.
+    expect(recceFindMany).toHaveBeenCalledTimes(1);
+    expect(recceFindMany.mock.calls[0][0].where).toEqual({
+      clientId: 'c1', siteId: { in: ['s1', 's2'] }, recceMode: 'APP', status: 'REJECTED', hoReviewStatus: 'NONE',
+    });
+  });
+
+  it('pendingRecce rows also carry asmRejectedFinal (always false there — closed ones are excluded)', async () => {
+    const { prisma, findMany } = makePrisma();
+    findMany.mockResolvedValueOnce([{ id: 's2', code: 'B', name: 'Open', status: 'ACTIVE', recces: [] }]);
+    const res = await new SitesService(prisma).list(field(), { pendingRecce: true });
+    expect(res.sites[0]).toMatchObject({ id: 's2', asmRejectedFinal: false, hasRejectedRecce: false });
+  });
+
+  it('an empty page issues NO closed-outlet query', async () => {
+    const { prisma, recceFindMany } = makePrisma();
+    await new SitesService(prisma).list(field(), {});
+    expect(recceFindMany).not.toHaveBeenCalled();
+  });
+
+  it('get (GET /sites/:id): carries asmRejectedFinal, checked on the scoped site\'s own tenant', async () => {
+    const { prisma, recceFindFirst } = makeGetPrisma({ id: 's1', clientId: 'c1', vendorId: 'v1' });
+    recceFindFirst.mockResolvedValueOnce({ id: 'rAsm' });
+    const res = await new SitesService(prisma).get(field(), 's1');
+    expect(res).toMatchObject({ id: 's1', asmRejectedFinal: true });
+    expect(recceFindFirst.mock.calls[0][0].where).toEqual({
+      clientId: 'c1', siteId: 's1', recceMode: 'APP', status: 'REJECTED', hoReviewStatus: 'NONE',
+    });
+    const open = makeGetPrisma({ id: 's2', clientId: 'c1', vendorId: 'v1' });
+    expect((await new SitesService(open.prisma).get(field(), 's2')).asmRejectedFinal).toBe(false);
+  });
+
+  it('get: a scoped miss still 404s and never runs the closed-outlet check (no existence leak)', async () => {
+    const { prisma, recceFindFirst } = makeGetPrisma(null);
+    await expect(new SitesService(prisma).get(field(), 'sX')).rejects.toThrow('Outlet not found');
+    expect(recceFindFirst).not.toHaveBeenCalled();
+  });
+
+  it('lookup (manual-recce Outlet-ID prefill): the found site carries asmRejectedFinal', async () => {
+    const findFirst = jest.fn().mockResolvedValue({ id: 's1', clientId: 'c1', code: 'OUT1', name: 'X', address: null, phone: null, pincode: null, rsName: null, gsbAllowed: false });
+    const recceFindFirst = jest.fn().mockResolvedValue({ id: 'rAsm' });
+    const prisma = { site: { findFirst }, recce: { findFirst: recceFindFirst } } as unknown as PrismaService;
+    const res = await new SitesService(prisma).lookup(field(), 'OUT1');
+    expect(res).toMatchObject({ exists: true, site: { id: 's1', asmRejectedFinal: true } });
+    expect(recceFindFirst.mock.calls[0][0].where).toMatchObject({ clientId: 'c1', siteId: 's1' });
+    expect(res.site).not.toHaveProperty('clientId'); // the lookup payload shape is unchanged otherwise
+    // Not found → no closed check.
+    findFirst.mockResolvedValueOnce(null);
+    recceFindFirst.mockClear();
+    expect(await new SitesService(prisma).lookup(field(), 'NOPE')).toEqual({ exists: false });
+    expect(recceFindFirst).not.toHaveBeenCalled();
+  });
+
+  it('update/deactivate still work on the raw scoped site (no closed-outlet query on the write path)', async () => {
+    const existing = { id: 's1', clientId: 'c1', code: 'A', name: 'N', phone: null, lat: null, lng: null, town: null, rsCode: null, vendorId: null, asmUserId: null, status: 'ACTIVE' };
+    const prisma = {
+      site: { findFirst: jest.fn().mockResolvedValue(existing), update: jest.fn().mockResolvedValue({ ...existing, status: 'INACTIVE' }) },
+      auditLog: { create: jest.fn().mockResolvedValue({}) },
+    } as unknown as PrismaService;
+    const res = await new SitesService(prisma).deactivate(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 's1');
+    expect(res).toMatchObject({ status: 'INACTIVE' });
+    expect(res).not.toHaveProperty('asmRejectedFinal');
   });
 });

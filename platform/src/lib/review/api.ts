@@ -17,6 +17,7 @@
 
 import { api, type ApiResponse } from '@/lib/api-client';
 import type { RecceMarkup } from '@/lib/markup';
+import { appendRecceMode, type RecceModeFilter } from '@/lib/analytics/recce-mode';
 
 // ─── Domain types (mirror ApprovalService response shapes) ─────────────────────
 
@@ -105,8 +106,11 @@ export interface QueueResult {
 export interface Waterfall {
   totalSites: number;
   recced: number;
-  /** ASM-approved: status APPROVED, regardless of the HO review stage. */
-  approved: number;
+  /**
+   * ASM-approved: status APPROVED, regardless of the HO review stage. May be `null` under
+   * `recceMode=MANUAL` (manual recces skip the ASM) — the dashboard renders that tile as N/A.
+   */
+  approved: number | null;
   /** HO-approved / installable: status APPROVED && hoReviewStatus APPROVED (subset of `approved`). */
   hoApproved: number;
   /** HO-approved but not yet installed — the "waiting for the installer" bucket. */
@@ -355,9 +359,15 @@ export function fetchQueue(filters: QueueFilters = {}): Promise<ApiResponse<Queu
   return api.get<QueueResult>(`/api/approval/recces${queueQueryString(filters)}`);
 }
 
-/** GET the stage-funnel counts scoped to the caller. */
-export function fetchWaterfall(): Promise<ApiResponse<Waterfall>> {
-  return api.get<Waterfall>('/api/approval/waterfall');
+/**
+ * GET the stage-funnel counts scoped to the caller. `recceMode` (APP / MANUAL) narrows every
+ * recce/install stage; the outlet universe (`totalSites`) is mode-independent. ALL is omitted.
+ */
+export function fetchWaterfall(opts: { recceMode?: RecceModeFilter } = {}): Promise<ApiResponse<Waterfall>> {
+  const params = new URLSearchParams();
+  appendRecceMode(params, opts.recceMode);
+  const qs = params.toString();
+  return api.get<Waterfall>(`/api/approval/waterfall${qs ? `?${qs}` : ''}`);
 }
 
 /**
@@ -377,22 +387,30 @@ export type RecordsStage =
  * Serialise the records query (`stage` is always present). Paging is KEYSET: an optional `afterId`
  * (the last row the client holds) asks for the next page after it. A blank afterId is dropped.
  */
-function recordsQueryString(stage: string, opts: { limit?: number; afterId?: string } = {}): string {
+function recordsQueryString(
+  stage: string,
+  opts: { limit?: number; afterId?: string; recceMode?: RecceModeFilter } = {},
+): string {
   const params = new URLSearchParams();
   params.set('stage', stage);
   const afterId = opts.afterId?.trim();
   if (afterId) params.set('afterId', afterId);
   if (opts.limit != null) params.set('limit', String(opts.limit));
+  appendRecceMode(params, opts.recceMode);
   return `?${params.toString()}`;
 }
 
 /**
  * Same-origin .xlsx export URL for one records stage's FULL (uncapped) enriched set. Rendered as an
  * `<a href download>` so the edge proxy injects auth and the browser streams the attachment — never
- * fetched with a manual bearer header. Mirrors the analytics `drilldownExportUrl`.
+ * fetched with a manual bearer header. Mirrors the analytics `drilldownExportUrl`. An Execution-funnel
+ * tile's export carries the funnel's `recceMode` (ALL omitted).
  */
-export function recordsExportUrl(stage: string): string {
-  return `/api/approval/records.xlsx?stage=${encodeURIComponent(stage)}`;
+export function recordsExportUrl(stage: string, opts: { recceMode?: RecceModeFilter } = {}): string {
+  const params = new URLSearchParams();
+  params.set('stage', stage);
+  appendRecceMode(params, opts.recceMode);
+  return `/api/approval/records.xlsx?${params.toString()}`;
 }
 
 /**
@@ -402,7 +420,7 @@ export function recordsExportUrl(stage: string): string {
  */
 export function fetchRecords(
   stage: string,
-  opts: { limit?: number; afterId?: string } = {},
+  opts: { limit?: number; afterId?: string; recceMode?: RecceModeFilter } = {},
 ): Promise<ApiResponse<RecordsResult>> {
   return api.get<RecordsResult>(`/api/approval/records${recordsQueryString(stage, opts)}`);
 }

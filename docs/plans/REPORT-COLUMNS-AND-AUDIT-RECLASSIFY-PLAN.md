@@ -211,7 +211,13 @@ Add to **`Installation`** (schema):
    the audit-reject escalation). HO **approve** → commit: set `ReccePosm.posmTypeId = proposedPosmTypeId`,
    `dimensions=null` (auto-clear), clear the proposal, `reclassifyStatus=APPROVED`, and **return to auditor**:
    leave `Installation.status=SUBMITTED` so it re-enters the audit queue with the corrected element. HO **reject** →
-   `reclassifyStatus=REJECTED`, clear the proposal, no type change; back to the auditor unchanged.
+   ~~`reclassifyStatus=REJECTED`, clear the proposal, no type change; back to the auditor unchanged.~~
+   **SUPERSEDED (owner decision 2026-11-07): HO reject is FINAL.** HO remarks are REQUIRED (blank → 400); in one
+   status-guarded transaction the proposal is cleared (no type change) and the WHOLE installation is rejected,
+   terminal — `reclassifyStatus=REJECTED`, `status=AUDIT_REJECTED`, `hoReviewStatus=REJECTED`, `hoReviewedById/At`,
+   `hoRejectionReason=<remarks>` (the same end state as HO upholding an audit rejection). Auditor sign-off fields
+   (`auditedById/At`, `rejectionReasonCode/Reason`) stay null. It leaves every queue; re-audit / re-propose / HO
+   re-decide all 409. See `docs/ARCHITECTURE.md` §5 Installation step 4.
 3. **Auditor re-audits** the corrected installation normally (approve/reject) — existing transitions.
 
 ### C3. Ripples to handle (verified consumers)
@@ -225,7 +231,9 @@ Add to **`Installation`** (schema):
 - Auditor detail (`platform/src/app/audit/installations/[id]/page.tsx`): a per-element **type picker** (active
   `PosmType`s) + a "Propose reclassification" action; `lib/audit/api.ts` `+reclassifyInstallation`.
 - Install-HO detail (`platform/src/app/admin/ho-review/[id]/page.tsx`): show the proposed vs current element, an
-  "Apply & return to auditor" and "Reject change" action; `lib/ho-review/api.ts` wrappers; the queue page shows a
+  "Apply & return to auditor" and "Reject change" action (2026-11-07: "Reject change" opens a REQUIRED-remarks dialog
+  warning "Rejecting the element change is final — the installation will be rejected."; decided records show the
+  terminal outcome + HO remarks); `lib/ho-review/api.ts` wrappers; the queue page shows a
   "reclassification" badge to distinguish from audit-reject escalations.
 
 ### C5. Tests

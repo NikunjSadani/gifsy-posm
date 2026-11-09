@@ -16,6 +16,12 @@ import { CreateRecceDto, ReccePosmLineDto } from './dto/create-recce.dto';
 import { CreateManualRecceDto } from './dto/create-manual-recce.dto';
 import { ResubmitRecceDto } from './dto/resubmit-recce.dto';
 import { ListRecceDto } from './dto/list-recce.dto';
+import {
+  ASM_REJECTED_FINAL_MESSAGE,
+  ASM_REJECTED_WHERE,
+  assertSiteNotClosedByAsm,
+  isAsmRejected,
+} from '../common/asm-rejected';
 
 /**
  * Linear conversion factors → feet, for every dimension unit the recce capture UI can record.
@@ -39,6 +45,10 @@ const AREA_UNIT_TO_FT: Record<string, number> = {
 /** JSON-safe conversion (Dates → ISO, strips undefined) for the AuditLog Json columns. */
 const toJson = (v: unknown): Prisma.InputJsonValue =>
   JSON.parse(JSON.stringify(v ?? null)) as Prisma.InputJsonValue;
+
+// D6 — the app-flow-closed rule (an outlet's APP flow is closed ⇔ it carries an ASM-rejected recce)
+// lives in common/asm-rejected (shared with the sites to-do list); re-exported for existing importers.
+export { ASM_REJECTED_FINAL_MESSAGE, ASM_REJECTED_WHERE, isAsmRejected } from '../common/asm-rejected';
 
 /** A media reference the field UI can render: object key + auth-gated relative view-path. */
 export interface MediaRef {
@@ -71,7 +81,10 @@ interface PreparedRecce {
 
 /**
  * RecceService — the Recce field-capture stage (Wave 2 CAPTURE lane). Owns the state
- * transition **∅ → SUBMITTED** (and REJECTED → SUBMITTED on resubmit, bumping `version`).
+ * transition **∅ → SUBMITTED** (and HO-REJECTED → SUBMITTED + hoReviewStatus PENDING on resubmit,
+ * bumping `version` and KEEPING any ASM approval — D5). An ASM rejection is TERMINAL for the APP flow
+ * only (D6): no resubmit of that recce and no new APP recce at that outlet (409
+ * {@link ASM_REJECTED_FINAL_MESSAGE}); MANUAL create / resubmit are unaffected.
  * Approval/rejection is a DIFFERENT lane (ApprovalService).
  *
  * SECURITY (the anti-fraud + isolation concern), enforced on every path:
@@ -81,7 +94,7 @@ interface PreparedRecce {
  *   - The site must be ACTIVE.
  *   - At most 2 POSM lines (DTO + defensive service check).
  *   - The recce is IMMUTABLE once submitted: one live recce per site
- *     (`@@unique([clientId, siteId])`); only a REJECTED one can be re-captured (resubmit).
+ *     (`@@unique([clientId, siteId])`); only an HO-REJECTED one can be re-captured (resubmit).
  *   - Per-photo geo is server-verified against the SITE reference: any fix OUTSIDE the fence
  *     is a HARD 403 when the tenant fence is enabled (a flag, not a block, when disabled or
  *     unverifiable). Content hashes are recorded for the cross-submission duplicate flag.
@@ -104,6 +117,8 @@ export class RecceService {
     // go through resubmit (not a fresh POST). The old (clientId, siteId) hard unique was relaxed to
     // an APP-only partial unique (`recces_app_one_per_site`) so MANUAL recces can be unlimited, so
     // this guard now filters to recceMode=APP (findFirst, not findUnique on the dropped compound).
+    // D6: an outlet whose APP recce the ASM rejected takes no further APP recce (manual is unaffected).
+    await assertSiteNotClosedByAsm(this.prisma, clientId, site.id);
     const existing = await this.prisma.recce.findFirst({
       where: { clientId, siteId: site.id, recceMode: RecceMode.APP },
       select: { id: true, status: true },
@@ -186,7 +201,9 @@ export class RecceService {
    *   - `outletId` blank → create a Site with a provisional `MAN-<uuid>` code (HO finalises it).
    * An `outletId` that collides with an outlet NOT serviced by this vendor surfaces a clean 409
    * (the (clientId, code) unique) — never a cross-vendor attach or a silent duplicate. A manual
-   * recce is allowed even when the outlet already has an APP recce (manual is unlimited per outlet).
+   * recce is allowed even when the outlet already has an APP recce (manual is unlimited per outlet)
+   * — INCLUDING when that APP recce was rejected by the ASM: D6 closes the APP flow only, and manual
+   * is outside the app flow, so this lane never consults the ASM-rejection rule.
    */
   async createManual(user: JwtPayload, dto: CreateManualRecceDto) {
     const clientId = user.clientId;
@@ -331,6 +348,11 @@ export class RecceService {
         `Only a REJECTED recce can be resubmitted (this one is ${recce.status}).`,
       );
     }
+    // D6: the ASM-rejected APP recce itself is terminal (no re-capture). This is the ONLY recce the
+    // rule touches here — an HO-rejected recce (APP or MANUAL) re-captures normally, even at an outlet
+    // whose APP flow is closed (manual is outside the app flow). The status-guarded write below also
+    // excludes the marker, so a stale pre-read can never re-open it.
+    if (isAsmRejected(recce)) throw new ConflictException(ASM_REJECTED_FINAL_MESSAGE);
     if (recce.site.status !== 'ACTIVE') throw new BadRequestException('Outlet is not active');
 
     // Resubmit pins the element COUNT only: the same number of lines as the original (no silent
@@ -359,20 +381,28 @@ export class RecceService {
         const next = await tx.recce.update({
           // Status-guarded transition (matches the codebase's race-safe pattern): if a concurrent
           // resubmit already moved it off REJECTED, this matches 0 rows → P2025 → clean 409 below.
-          where: { id, status: RecceStatus.REJECTED },
+          // The guard ALSO excludes the ASM-rejected marker (D6), so even a stale pre-read can never
+          // re-open an ASM-rejected recce: NOT(APP ∧ hoReviewStatus NONE) ∧ REJECTED = HO-rejected.
+          where: {
+            id,
+            status: RecceStatus.REJECTED,
+            NOT: { recceMode: ASM_REJECTED_WHERE.recceMode, hoReviewStatus: ASM_REJECTED_WHERE.hoReviewStatus },
+          },
           data: {
             status: RecceStatus.SUBMITTED,
             version: { increment: 1 },
             receivedAt: new Date(),
-            approvedById: null,
-            reviewedAt: null,
+            // D5: the ASM approval SURVIVES an HO rejection + re-capture. `approvedById` +
+            // `reviewedAt` (the ASM sign-off and its time) are deliberately NOT cleared, so the
+            // funnel's ASM-approved count (status APPROVED ∧ approvedById set) and the report's ASM
+            // approval columns keep the real ASM decision once HO re-approves. Safe for every ASM
+            // consumer: the ASM queue / bulk approve / reminders / mutation guard all pin
+            // hoReviewStatus NONE, and this recce goes to PENDING below, so it can never re-enter the
+            // ASM lane. (A MANUAL recce never has an ASM approval, so this is a no-op there.)
             rejectionReasonCode: null,
             rejectionReason: null,
-            // A re-captured recce re-enters the pipeline straight at HO review — for BOTH modes.
-            // A REJECTED recce was already seen once; on resubmit it skips the ASM stage and goes
-            // directly to the HO queue (status SUBMITTED, hoReviewStatus PENDING), so the field's
-            // re-work lands in front of HO, never back in the ASM queue. (Previously only MANUAL
-            // went straight to HO and an APP resubmit returned to NONE / re-entered ASM.)
+            // A re-captured (HO-rejected) recce re-enters the pipeline straight at HO review — for
+            // BOTH modes (status SUBMITTED, hoReviewStatus PENDING), never back in the ASM queue.
             hoReviewStatus: HoReviewStatus.PENDING,
             hoReviewedById: null,
             hoReviewedAt: null,
@@ -503,9 +533,18 @@ export class RecceService {
       capturedAt: r.capturedAt,
       receivedAt: r.receivedAt,
       rejectionReasonCode: r.rejectionReasonCode,
+      // The ASM's free-text note (null when none) — the My Work "App recce rejected by ASM (final)"
+      // card shows it beside the code. Parity with the detail endpoint (present()).
+      rejectionReason: r.rejectionReason ?? null,
       // The HO rejection reason (null unless HO sent it back) — the My Work re-capture card reads
       // this when hoReviewStatus === 'REJECTED', since the ASM `rejectionReasonCode` is null then.
       hoRejectionReasonCode: r.hoRejectionReasonCode,
+      // The HO's free-text note (null when none) — parity with the detail endpoint.
+      hoRejectionReason: r.hoRejectionReason ?? null,
+      // D6 (RECCE semantics): true ONLY for the ASM-rejected APP recce itself — terminal, no
+      // re-capture; the My Work card labels it "Rejected by ASM (final)". A manual recce at the same
+      // outlet is unaffected (false).
+      asmRejectedFinal: isAsmRejected(r),
     }));
     return { recces, total, page, limit };
   }
@@ -525,10 +564,14 @@ export class RecceService {
 
   // ── Resolve the resubmit target for a site (field app re-capture) ───────────────
   /**
-   * Resolve the REJECTED recce the CURRENT caller may re-capture at a given site — the
-   * authoritative target for the field app's re-capture flow. Returns `{ recce: <RecceDetail> }`
-   * (the SAME shape as get(), so the FE can PRE-FILL from `recce.posms`) or `{ recce: null }`
-   * when the site has no rejected recce the caller can act on.
+   * Resolve the HO-REJECTED recce (APP or MANUAL) the CURRENT caller may re-capture at a given site —
+   * the authoritative target for the field app's re-capture flow. Returns `{ recce: <RecceDetail> |
+   * null, asmRejectedFinal }` (the recce has the SAME shape as get(), so the FE can PRE-FILL from
+   * `recce.posms`). The ASM-rejected APP recce is NEVER offered (D6). `asmRejectedFinal` is the SITE
+   * flag: true when the outlet's APP flow is closed by an ASM rejection (no app re-capture / new app
+   * recce) — an HO-rejected MANUAL recce there is still returned (manual is outside the app flow).
+   * `asmRejection` = `{ reasonCode, reason, rejectedAt }` of that ASM rejection when the flag is true,
+   * else null. When several recces are re-capturable the APP one wins, then the newest.
    *
    * Scoped EXACTLY like resubmit() (via `scopeWhere`: tenant + vendor pin, fail-closed for a vendor
    * with no vendorId) — never widened. This replaces the FE's fragile "scan my-recces + take the
@@ -539,16 +582,43 @@ export class RecceService {
    */
   async forSite(user: JwtPayload, siteId: string) {
     const scope = this.scopeWhere(user);
-    if (scope === null) return { recce: null }; // fail-closed (a vendor with no vendorId)
+    // fail-closed (a vendor with no vendorId)
+    if (scope === null) return { recce: null, asmRejectedFinal: false, asmRejection: null };
 
+    // D6 SITE flag: is the APP flow at this outlet closed by an ASM rejection? Scoped exactly like the
+    // lookup below (vendor pin), so the flag can never leak about a foreign outlet. Same marker as the
+    // shared common/asm-rejected rule.
+    const asmRejected = await this.prisma.recce.findFirst({
+      where: { ...scope, siteId, ...ASM_REJECTED_WHERE },
+      // The ASM's reason + decision time ride along so the field can show WHY the app flow is closed.
+      select: { id: true, rejectionReasonCode: true, rejectionReason: true, reviewedAt: true },
+    });
+    const asmRejectedFinal = !!asmRejected;
+    const asmRejection = asmRejected
+      ? {
+          reasonCode: asmRejected.rejectionReasonCode ?? null,
+          reason: asmRejected.rejectionReason ?? null,
+          rejectedAt: asmRejected.reviewedAt ?? null,
+        }
+      : null;
+
+    // Only a NON-ASM-rejected (i.e. HO-rejected, APP or MANUAL) recce is re-capturable — the same
+    // predicate resubmit()'s guarded write uses. The ASM-rejected APP recce is never offered.
     const recce = await this.prisma.recce.findFirst({
-      where: { ...scope, siteId, status: RecceStatus.REJECTED },
-      orderBy: { createdAt: 'desc' },
+      where: {
+        ...scope,
+        siteId,
+        status: RecceStatus.REJECTED,
+        NOT: { recceMode: ASM_REJECTED_WHERE.recceMode, hoReviewStatus: ASM_REJECTED_WHERE.hoReviewStatus },
+      },
+      // Deterministic pick when several are re-capturable: the APP recce FIRST (Postgres orders an
+      // enum by declaration order, and RecceMode is declared APP, MANUAL), then the newest.
+      orderBy: [{ recceMode: 'asc' }, { createdAt: 'desc' }],
       include: this.detailInclude(),
     });
-    if (!recce) return { recce: null };
+    if (!recce) return { recce: null, asmRejectedFinal, asmRejection };
     const duplicate = await this.recceDuplicate(recce.clientId, recce.id);
-    return { recce: this.present(recce, { duplicate }) };
+    return { recce: this.present(recce, { duplicate }), asmRejectedFinal, asmRejection };
   }
 
   /**
@@ -876,6 +946,9 @@ export class RecceService {
       hoReviewStatus: r.hoReviewStatus,
       hoRejectionReasonCode: r.hoRejectionReasonCode ?? null,
       hoRejectionReason: r.hoRejectionReason ?? null,
+      // D6 (RECCE semantics): true ONLY when THIS is the ASM-rejected APP recce — terminal, no
+      // re-capture ("Rejected by ASM (final)"). A manual recce at the same outlet → false.
+      asmRejectedFinal: isAsmRejected(r),
       posms: r.posms.map((p) => ({
         id: p.id,
         slotNo: p.slotNo,

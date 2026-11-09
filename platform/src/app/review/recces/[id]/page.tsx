@@ -57,12 +57,9 @@ export default function RecceDetailPage() {
   const [rejectOpen, setRejectOpen] = useState(false);
   const [acting, setActing] = useState(false);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    setNotFound(false);
-    setReviewedStatus(null);
-    const res = await fetchRecce(id);
+  // Apply a fetched recce to state (always AFTER the await, so the mount effect never sets state
+  // synchronously).
+  const apply = useCallback((res: Awaited<ReturnType<typeof fetchRecce>>) => {
     if (!res.success) {
       // A 404 is the "not in your scope / no longer exists" case — a distinct, honest state
       // from a transport/server error (which offers a retry).
@@ -79,11 +76,24 @@ export default function RecceDetailPage() {
     // Only a SUBMITTED recce is actionable; anything already reviewed shows the reviewed state.
     if (res.data.status !== 'SUBMITTED') setReviewedStatus(res.data.status);
     setLoading(false);
-  }, [id]);
+  }, []);
 
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    setNotFound(false);
+    setReviewedStatus(null);
+    apply(await fetchRecce(id));
+  }, [id, apply]);
+
+  // Initial load (state starts as loading); a response for a superseded id is dropped.
   useEffect(() => {
-    void load();
-  }, [load]);
+    let alive = true;
+    void fetchRecce(id).then((res) => alive && apply(res));
+    return () => {
+      alive = false;
+    };
+  }, [id, apply]);
 
   const onApprove = async () => {
     setActing(true);
@@ -111,7 +121,8 @@ export default function RecceDetailPage() {
       if (res.status === 409) void load();
       return;
     }
-    toast.success('Recce rejected. The vendor will be asked to re-capture.');
+    // D6: an ASM rejection is terminal for the APP flow (manual recces are still possible).
+    toast.success('Recce rejected (final) — no further app recce at this outlet.');
     router.push('/review/recces');
   };
 

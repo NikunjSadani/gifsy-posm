@@ -27,3 +27,6 @@ crash.log
 terraform/backend.tf
 terraform/environments/*.tfvars
 !terraform/environments/*.tfvars.example
+
+# Personal Claude Code settings (never commit)
+.claude/settings.local.json

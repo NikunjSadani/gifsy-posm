@@ -41,21 +41,38 @@ export default function SubmissionReviewPage() {
   const [rejectBusy, setRejectBusy] = useState(false);
   const [rejectError, setRejectError] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
+  // Fetch only — state is set in the `.then` callback (asynchronously). Callers own the
+  // "show the spinner" step (initial state / id change / load()).
+  const fetchSubmission = useCallback(
+    () =>
+      manualApi.getSubmission(id).then((res) => {
+        if (res.success) {
+          setDetail(res.data);
+          setLoadError(null);
+        } else {
+          setLoadError(res.error || 'Could not load this submission.');
+        }
+        setLoading(false);
+      }),
+    [id],
+  );
+
+  // Event-driven reload (Retry / after approve / after reject): spinner, then refetch.
+  const load = () => {
     setLoading(true);
-    const res = await manualApi.getSubmission(id);
-    if (res.success) {
-      setDetail(res.data);
-      setLoadError(null);
-    } else {
-      setLoadError(res.error || 'Could not load this submission.');
-    }
-    setLoading(false);
-  }, [id]);
+    return fetchSubmission();
+  };
+
+  // A different submission id shows the spinner again (adjusted during render, not in the effect).
+  const [prevId, setPrevId] = useState(id);
+  if (prevId !== id) {
+    setPrevId(id);
+    setLoading(true);
+  }
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void fetchSubmission();
+  }, [fetchSubmission]);
 
   const doApprove = async () => {
     setApproveBusy(true);

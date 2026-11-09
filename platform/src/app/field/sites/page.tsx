@@ -41,15 +41,20 @@ const FIELD_CLASS =
 
 export default function SitesPage() {
   // ── The inline RS + Beat filter (persisted per-device) ──────────────────────
-  const [rsCode, setRsCode] = useState('');
-  const [beatNames, setBeatNames] = useState<string[]>([]);
+  // Pre-filled from the saved per-device filter at mount (lazy initial state — no effect needed).
+  // Safe for hydration: the /field layout's RequireAuth renders nothing until it has read the
+  // client-only stored user, so this page only ever first-renders on the client. No redirect: this
+  // screen no longer bounces to /field/filter when nothing is saved — it shows the picker inline.
+  const [rsCode, setRsCode] = useState(() => getOutletFilter()?.rsCode ?? '');
+  const [beatNames, setBeatNames] = useState<string[]>(() => getOutletFilter()?.beatNames ?? []);
 
   const [rsCodes, setRsCodes] = useState<RsCodeOption[]>([]);
   const [rsLoading, setRsLoading] = useState(true);
   const [rsError, setRsError] = useState<string | null>(null);
 
   const [beats, setBeats] = useState<string[]>([]);
-  const [beatsLoading, setBeatsLoading] = useState(false);
+  // A saved RS code's beats are fetched on mount (below), so start in the loading state for it.
+  const [beatsLoading, setBeatsLoading] = useState(() => !!getOutletFilter()?.rsCode);
   const [beatsError, setBeatsError] = useState<string | null>(null);
 
   // ── The outlet list ─────────────────────────────────────────────────────────
@@ -73,17 +78,38 @@ export default function SitesPage() {
   }, [capture]);
 
   // Load the vendor's RS codes (for the first dropdown), mirroring the old filter screen.
-  const loadRsCodes = async () => {
+  // Fetch-only half: state is set in the `.then` callback (asynchronously).
+  //
+  // A saved RS that's no longer in the vendor's scope (e.g. the outlet was reassigned) would
+  // otherwise sit selected and show a misleading "all caught up". Once RS options have loaded
+  // cleanly, drop a committed RS that isn't among them so the rep is prompted to pick a current one.
+  // (Checked here, where the options land: the only way a committed RS can be out-of-scope is a
+  // stale saved one — the picker itself only offers loaded options. The per-device saved filter
+  // always mirrors the committed RS, so it is the source for the check.)
+  const fetchRsCodesInto = () =>
+    fetchRsCodes().then((res) => {
+      if (res.success) {
+        const options = res.data.rsCodes ?? [];
+        setRsCodes(options);
+        const committed = getOutletFilter()?.rsCode ?? '';
+        if (committed && !options.some((o) => o.code === committed)) {
+          setRsCode('');
+          setBeatNames([]);
+          setBeats([]);
+          clearOutletFilter();
+        }
+      } else {
+        setRsError(res.error || 'Could not load your RS codes. Please try again.');
+        setRsCodes([]);
+      }
+      setRsLoading(false);
+    });
+
+  // Event-driven reload (Retry): spinner + clear the error, then refetch.
+  const loadRsCodes = () => {
     setRsLoading(true);
     setRsError(null);
-    const res = await fetchRsCodes();
-    if (res.success) {
-      setRsCodes(res.data.rsCodes ?? []);
-    } else {
-      setRsError(res.error || 'Could not load your RS codes. Please try again.');
-      setRsCodes([]);
-    }
-    setRsLoading(false);
+    return fetchRsCodesInto();
   };
 
   // Guards against an out-of-order beats response: if the rep switches RS code while a beats
@@ -91,37 +117,38 @@ export default function SitesPage() {
   // (which would let them filter on a mismatched RS+Beat pair).
   const beatsReq = useRef(0);
 
-  const loadBeats = async (code: string) => {
+  // Fetch-only half for a NON-empty code: state is set in the `.then` callback.
+  const fetchBeatsInto = (code: string) => {
+    const seq = ++beatsReq.current;
+    return fetchBeats(code).then((res) => {
+      if (seq !== beatsReq.current) return; // a newer RS selection superseded this request
+      if (res.success) {
+        setBeats(res.data.beats ?? []);
+      } else {
+        setBeatsError(res.error || 'Could not load beats for this RS code.');
+        setBeats([]);
+      }
+      setBeatsLoading(false);
+    });
+  };
+
+  // Event-driven beats load (RS change): spinner + clear the error, then fetch.
+  const loadBeats = (code: string) => {
     if (!code) {
       setBeats([]);
       return;
     }
-    const seq = ++beatsReq.current;
     setBeatsLoading(true);
     setBeatsError(null);
-    const res = await fetchBeats(code);
-    if (seq !== beatsReq.current) return; // a newer RS selection superseded this request
-    if (res.success) {
-      setBeats(res.data.beats ?? []);
-    } else {
-      setBeatsError(res.error || 'Could not load beats for this RS code.');
-      setBeats([]);
-    }
-    setBeatsLoading(false);
+    void fetchBeatsInto(code);
   };
 
   useEffect(() => {
-    void loadRsCodes();
-    // Pre-fill from the saved per-device filter. If an RS code was saved, load its beats so the
-    // saved beats render as selected rather than being silently dropped. No redirect: this screen
-    // no longer bounces to /field/filter when nothing is saved — it shows the picker inline.
+    void fetchRsCodesInto();
+    // A saved RS code was pre-filled into state at mount: load its beats so the saved beats render
+    // as selected rather than being silently dropped (`beatsLoading` already started true for it).
     const saved = getOutletFilter();
-    if (saved) {
-      setRsCode(saved.rsCode);
-      setBeatNames(saved.beatNames);
-      void loadBeats(saved.rsCode);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (saved?.rsCode) void fetchBeatsInto(saved.rsCode);
   }, []);
 
   // RS change: clear the dependent beats (their list no longer applies), reload beats, and persist
@@ -133,25 +160,11 @@ export default function SitesPage() {
     setBeatsError(null);
     if (next) {
       setOutletFilter({ rsCode: next, beatNames: [] });
-      void loadBeats(next);
+      loadBeats(next);
     } else {
       clearOutletFilter();
     }
   };
-
-  // A saved RS that's no longer in the vendor's scope (e.g. the outlet was reassigned) would
-  // otherwise sit selected and show a misleading "all caught up". Once RS options have loaded
-  // cleanly, drop a committed RS that isn't among them so the rep is prompted to pick a current one.
-  useEffect(() => {
-    if (rsLoading || rsError || !rsCode) return;
-    if (!rsCodes.some((o) => o.code === rsCode)) {
-      setRsCode('');
-      setBeatNames([]);
-      setBeats([]);
-      clearOutletFilter();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rsLoading, rsError, rsCodes, rsCode]);
 
   // Beats change: persist the (RS, beats) selection alongside updating local state.
   const onBeatsChange = (next: string[]) => {
@@ -176,10 +189,17 @@ export default function SitesPage() {
   );
   const filtersKey = JSON.stringify(filters);
 
+  // Any change to an active (RS-chosen) filter shows the loading state again before the debounced
+  // refetch lands — adjusted during render rather than synchronously inside the fetch effect.
+  const [prevFiltersKey, setPrevFiltersKey] = useState(filtersKey);
+  if (prevFiltersKey !== filtersKey) {
+    setPrevFiltersKey(filtersKey);
+    if (filters) setLoading(true);
+  }
+
   useEffect(() => {
     if (!filters) return;
     let cancelled = false;
-    setLoading(true);
     // Debounce so changing RS, toggling beats, or typing a name doesn't fire a request per change.
     const t = setTimeout(async () => {
       // LOAD ALL matching outlets (every page), not just the first window — a global

@@ -44,21 +44,38 @@ export default function ManualTaskDetailPage() {
   const [saveError, setSaveError] = useState<string | null>(null);
   const [statusBusy, setStatusBusy] = useState(false);
 
-  const load = useCallback(async () => {
+  // Fetch only — callers own the "show the spinner" step (initial state / id change / load()).
+  // (State is only set in the `.then` callback, i.e. asynchronously.)
+  const fetchTask = useCallback(
+    () =>
+      manualApi.getTask(id).then((res) => {
+        if (res.success) {
+          setDetail(res.data);
+          setLoadError(null);
+        } else {
+          setLoadError(res.error || 'Could not load this task.');
+        }
+        setLoading(false);
+      }),
+    [id],
+  );
+
+  // Event-driven reload (Retry / after save / after a status change): spinner, then refetch.
+  const load = () => {
     setLoading(true);
-    const res = await manualApi.getTask(id);
-    if (res.success) {
-      setDetail(res.data);
-      setLoadError(null);
-    } else {
-      setLoadError(res.error || 'Could not load this task.');
-    }
-    setLoading(false);
-  }, [id]);
+    return fetchTask();
+  };
+
+  // A different task id shows the spinner again (adjusted during render, not in the effect).
+  const [prevId, setPrevId] = useState(id);
+  if (prevId !== id) {
+    setPrevId(id);
+    setLoading(true);
+  }
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void fetchTask();
+  }, [fetchTask]);
 
   useEffect(() => {
     void (async () => {

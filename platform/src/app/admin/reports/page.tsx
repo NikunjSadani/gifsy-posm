@@ -78,35 +78,52 @@ export default function AdminReportsPage() {
     setAsmIntervalRaw(String(asm.reminderIntervalHours));
   }, []);
 
-  const loadConfig = useCallback(async () => {
+  // Fetch-only halves: state is set in the `.then` callbacks (asynchronously). The initial load
+  // relies on the loading flags starting true / errors starting null; the event-driven reloads
+  // below (Retry / Refresh / after a save) own the "show the spinner, clear the error" step.
+  const fetchConfigInto = useCallback(
+    () =>
+      fetchConfig().then((res) => {
+        if (res.success) {
+          applyConfig(res.data);
+        } else {
+          setLoadError(res.error);
+        }
+        setLoading(false);
+      }),
+    [applyConfig],
+  );
+
+  const fetchPreviewInto = useCallback(
+    () =>
+      fetchPreview().then((res) => {
+        if (res.success) {
+          setPreview(res.data);
+        } else {
+          setPreview(null);
+          setPreviewError(res.error);
+        }
+        setPreviewLoading(false);
+      }),
+    [],
+  );
+
+  const loadConfig = () => {
     setLoading(true);
     setLoadError(null);
-    const res = await fetchConfig();
-    if (res.success) {
-      applyConfig(res.data);
-    } else {
-      setLoadError(res.error);
-    }
-    setLoading(false);
-  }, [applyConfig]);
+    return fetchConfigInto();
+  };
 
-  const loadPreview = useCallback(async () => {
+  const loadPreview = () => {
     setPreviewLoading(true);
     setPreviewError(null);
-    const res = await fetchPreview();
-    if (res.success) {
-      setPreview(res.data);
-    } else {
-      setPreview(null);
-      setPreviewError(res.error);
-    }
-    setPreviewLoading(false);
-  }, []);
+    return fetchPreviewInto();
+  };
 
   useEffect(() => {
-    void loadConfig();
-    void loadPreview();
-  }, [loadConfig, loadPreview]);
+    void fetchConfigInto();
+    void fetchPreviewInto();
+  }, [fetchConfigInto, fetchPreviewInto]);
 
   // ─── Derived validation ───────────────────────────────────────────────────
   const parsed = parseRecipients(recipientsRaw);

@@ -11,7 +11,7 @@
  *  - 'unavailable'  — no install affordance yet (unsupported browser / event not fired).
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 
 /** The non-standard beforeinstallprompt event (not in lib.dom) — the minimal shape we use. */
 interface BeforeInstallPromptEvent extends Event {
@@ -38,16 +38,33 @@ export function isIosDevice(): boolean {
   return iDevice || iPadOs;
 }
 
+/**
+ * The device/display facts the status starts from. Read via useSyncExternalStore: the server (and
+ * hydration) snapshot is null → 'unavailable' (no SSR flash), then the client snapshot resolves it.
+ * Neither fact changes during a page session, so there is nothing to subscribe to.
+ */
+type PwaEnv = 'standalone' | 'ios' | 'other';
+const noopSubscribe = () => () => {};
+const readPwaEnv = (): PwaEnv => (isStandaloneDisplay() ? 'standalone' : isIosDevice() ? 'ios' : 'other');
+const serverPwaEnv = (): PwaEnv | null => null;
+
 export function usePwaInstall(): { status: PwaInstallStatus; install: () => Promise<void> } {
-  // Starts 'unavailable' (no SSR flash); resolves to a concrete state on the client.
-  const [status, setStatus] = useState<PwaInstallStatus>('unavailable');
+  const env = useSyncExternalStore<PwaEnv | null>(noopSubscribe, readPwaEnv, serverPwaEnv);
+  // What the browser events (or our own install()) have told us since mount; it overrides the
+  // env-derived default ('ios' never gets beforeinstallprompt, so in practice only 'other' does).
+  const [eventStatus, setStatus] = useState<'android' | 'installed' | null>(null);
   const [deferred, setDeferred] = useState<BeforeInstallPromptEvent | null>(null);
 
+  // Derived during render (no setState in an effect): already-standalone always wins.
+  const status: PwaInstallStatus =
+    env === null
+      ? 'unavailable'
+      : env === 'standalone'
+        ? 'installed'
+        : (eventStatus ?? (env === 'ios' ? 'ios' : 'unavailable'));
+
   useEffect(() => {
-    if (isStandaloneDisplay()) {
-      setStatus('installed');
-      return;
-    }
+    if (isStandaloneDisplay()) return; // already installed — nothing to listen for
     const onBeforeInstall = (e: Event) => {
       e.preventDefault(); // stop Chrome's mini-infobar; we re-offer it in-app
       setDeferred(e as BeforeInstallPromptEvent);
@@ -61,8 +78,7 @@ export function usePwaInstall(): { status: PwaInstallStatus; install: () => Prom
     };
     window.addEventListener('appinstalled', onInstalled);
 
-    // iOS never fires beforeinstallprompt — offer the manual instruction instead.
-    if (isIosDevice()) setStatus('ios');
+    // (iOS never fires beforeinstallprompt — the 'ios' manual instruction is derived from `env`.)
 
     return () => {
       window.removeEventListener('beforeinstallprompt', onBeforeInstall);

@@ -36,11 +36,22 @@ export default function HoReviewQueuePage() {
   const filters = useMemo(() => ({ siteCode: siteCode.trim(), town: town.trim() }), [siteCode, town]);
   const filtersKey = JSON.stringify(filters);
 
-  useEffect(() => { setPage(1); }, [filtersKey]);
+  // A filter change jumps back to page 1, and any filter/page change or refresh shows the
+  // spinner again — both adjusted during render (not synchronously inside the fetch effect).
+  const [prevFiltersKey, setPrevFiltersKey] = useState(filtersKey);
+  if (prevFiltersKey !== filtersKey) {
+    setPrevFiltersKey(filtersKey);
+    setPage(1);
+  }
+  const requestKey = `${filtersKey}|${page}|${reloadKey}`;
+  const [prevRequestKey, setPrevRequestKey] = useState(requestKey);
+  if (prevRequestKey !== requestKey) {
+    setPrevRequestKey(requestKey);
+    setLoading(true);
+  }
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
     const t = setTimeout(async () => {
       const res = await fetchHoQueue({ ...filters, page, limit: PAGE_SIZE });
       if (cancelled) return;

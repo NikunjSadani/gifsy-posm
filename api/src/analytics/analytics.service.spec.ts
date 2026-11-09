@@ -1,6 +1,10 @@
 import { ForbiddenException, StreamableFile } from '@nestjs/common';
 import { Readable } from 'node:stream';
+import { validate } from 'class-validator';
+import { plainToInstance } from 'class-transformer';
 import { AnalyticsService } from './analytics.service';
+import { DrilldownQueryDto } from './dto/drilldown-query.dto';
+import { RecceModeFilter, RecceModeQueryDto } from '../common/recce-mode-filter';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { ListOutletReportDto } from '../reports/dto/list-outlet-report.dto';
@@ -178,7 +182,7 @@ describe('AnalyticsService.summary — KPI math + 0-guards', () => {
 
     // approved = ASM-approved (6); hoApproved = installable (4), a strict subset.
     expect(res.waterfall).toEqual({ totalSites: 10, recced: 8, approved: 6, hoApproved: 4, installed: 5, audited: 3 });
-    expect(res.waterfall.hoApproved).toBeLessThanOrEqual(res.waterfall.approved);
+    expect(res.waterfall.hoApproved).toBeLessThanOrEqual(res.waterfall.approved as number);
     // App-vs-manual recce split: manual = 3 (last recce.count), app = recced − manual = 5. The
     // funnel total (recced=8) still COUNTS the manual recces — the split only breaks them out.
     expect(res.byRecceMode).toEqual({ app: 5, manual: 3 });
@@ -997,5 +1001,207 @@ describe('AnalyticsService.drilldownXlsx — full-column report, scoped to the d
     // ASM) can only ever be that ASM's territory outlets.
     expect(fns.recce.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', site: { asmUserId: 'asm-3' } });
     expect([...(reportsStream.mock.calls[0]![2]?.siteIds ?? [])]).toEqual(['s1']);
+  });
+});
+
+// ── Execution-funnel All / App / Manual toggle (FUNNEL-RECCE-MODE-TOGGLE-PLAN.md) ──────────────
+describe('AnalyticsService — recceMode funnel toggle', () => {
+  const admin = () => user({ role: 'CLIENT_ADMIN', clientId: 'c1' });
+
+  it('summary ALL / omitted: byte-identical queries (no extra counts), echoes recceMode ALL', async () => {
+    const a = makePrisma();
+    const b = makePrisma();
+    const resOmitted = await new AnalyticsService(a.prisma, reportsMock).summary(admin());
+    const resAll = await new AnalyticsService(b.prisma, reportsMock).summary(admin(), RecceModeFilter.ALL);
+    // Same number of queries, each with the SAME where, as before the toggle existed.
+    expect(a.fns.recce.count.mock.calls.length).toBe(9);
+    expect(a.fns.installation.count.mock.calls.length).toBe(4);
+    expect(b.fns.recce.count.mock.calls).toEqual(a.fns.recce.count.mock.calls);
+    expect(b.fns.installation.count.mock.calls).toEqual(a.fns.installation.count.mock.calls);
+    expect(b.fns.site.count.mock.calls).toEqual(a.fns.site.count.mock.calls);
+    // No query anywhere mentions recceMode except the pre-existing app/manual split + ASM-queue KPI.
+    expect(JSON.stringify(a.fns.installation.count.mock.calls)).not.toContain('recceMode');
+    expect(resOmitted.recceMode).toBe('ALL');
+    expect(resAll.recceMode).toBe('ALL');
+  });
+
+  it('summary APP: funnel recce stages pin recceMode, install stages pin recce.recceMode; KPIs + totalSites stay unfiltered', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.site.count.mockResolvedValueOnce(10);
+    // 9 unfiltered recce counts (recced, approved, hoApproved, rejected, pendingAsm, geoTrue, geoDecided,
+    // recceManual, pendingHo) then the 3 APP funnel counts (recced, approved, hoApproved).
+    const recceCounts = [18, 15, 17, 1, 0, 9, 10, 2, 0, /* APP */ 16, 15, 15];
+    let ri = 0;
+    fns.recce.count.mockImplementation(() => Promise.resolve(recceCounts[ri++]));
+    // 4 unfiltered install counts (installed, audited, rejected, pending) then 2 APP (installed, audited).
+    const installCounts = [7, 4, 1, 2, /* APP */ 6, 3];
+    let ii = 0;
+    fns.installation.count.mockImplementation(() => Promise.resolve(installCounts[ii++]));
+
+    const res = await new AnalyticsService(prisma, reportsMock).summary(admin(), RecceModeFilter.APP);
+
+    const rc = fns.recce.count.mock.calls.map((c: any[]) => c[0].where);
+    expect(rc).toHaveLength(12);
+    expect(rc[9]).toEqual({ clientId: 'c1', recceMode: 'APP' });
+    expect(rc[10]).toEqual({ clientId: 'c1', recceMode: 'APP', status: 'APPROVED', approvedById: { not: null } });
+    expect(rc[11]).toEqual({ clientId: 'c1', recceMode: 'APP', status: 'APPROVED', hoReviewStatus: 'APPROVED' });
+    const ic = fns.installation.count.mock.calls.map((c: any[]) => c[0].where);
+    expect(ic[4]).toEqual({ clientId: 'c1', recce: { recceMode: 'APP' } });
+    expect(ic[5]).toEqual({ clientId: 'c1', recce: { recceMode: 'APP' }, status: 'AUDIT_APPROVED' });
+    // The 9 + 4 unfiltered queries are exactly as under ALL (no recceMode leaked onto the funnel ones).
+    expect(rc[0]).toEqual({ clientId: 'c1' });
+    expect(ic[0]).toEqual({ clientId: 'c1' });
+
+    expect(res.recceMode).toBe('APP');
+    expect(res.waterfall).toEqual({ totalSites: 10, recced: 16, approved: 15, hoApproved: 15, installed: 6, audited: 3 });
+    // D7: KPI tiles + byRecceMode are computed from the UNFILTERED counts.
+    expect(res.kpis.recceApprovalRatePct).toBe(93.8); // 15 / (15 + 1)
+    expect(res.kpis.installAuditApprovalRatePct).toBe(80); // 4 / (4 + 1)
+    expect(res.byRecceMode).toEqual({ app: 16, manual: 2 });
+  });
+
+  it('summary MANUAL: ASM-approved is null (N/A, no ASM query), other stages pin MANUAL', async () => {
+    const { prisma, fns } = makePrisma();
+    const res = await new AnalyticsService(prisma, reportsMock).summary(admin(), RecceModeFilter.MANUAL);
+    const rc = fns.recce.count.mock.calls.map((c: any[]) => c[0].where);
+    expect(rc).toHaveLength(11); // 9 unfiltered + recced + hoApproved (no ASM-approved count)
+    expect(rc[9]).toEqual({ clientId: 'c1', recceMode: 'MANUAL' });
+    expect(rc[10]).toEqual({ clientId: 'c1', recceMode: 'MANUAL', status: 'APPROVED', hoReviewStatus: 'APPROVED' });
+    expect(rc.slice(9).some((w: any) => 'approvedById' in w)).toBe(false);
+    expect(res.waterfall.approved).toBeNull();
+    expect(res.recceMode).toBe('MANUAL');
+  });
+
+  it('summary: recceMode NEVER widens scope — VENDOR_HO keeps the fleet pin, ASM keeps the territory pin', async () => {
+    const v = makePrisma();
+    await new AnalyticsService(v.prisma, reportsMock).summary(
+      user({ role: 'VENDOR_HO', clientId: 'c1', vendorId: 'v-7' }), RecceModeFilter.APP,
+    );
+    expect(v.fns.recce.count.mock.calls[9][0].where).toEqual({ clientId: 'c1', site: { vendorId: 'v-7' }, recceMode: 'APP' });
+    expect(v.fns.installation.count.mock.calls[4][0].where).toEqual({
+      clientId: 'c1', site: { vendorId: 'v-7' }, recce: { recceMode: 'APP' },
+    });
+    // totalSites stays the (fleet-scoped) outlet universe — unaffected by the mode (D2).
+    expect(v.fns.site.count.mock.calls).toHaveLength(1);
+    expect(v.fns.site.count.mock.calls[0][0].where).toEqual({ clientId: 'c1', vendorId: 'v-7' });
+
+    const a = makePrisma();
+    await new AnalyticsService(a.prisma, reportsMock).summary(
+      user({ role: 'ASM', sub: 'asm-3', clientId: 'c1' }), RecceModeFilter.MANUAL,
+    );
+    expect(a.fns.recce.count.mock.calls[9][0].where).toEqual({ clientId: 'c1', site: { asmUserId: 'asm-3' }, recceMode: 'MANUAL' });
+
+    // A vendor with no fleet still fails closed regardless of the mode.
+    const n = makePrisma();
+    await expect(
+      new AnalyticsService(n.prisma, reportsMock).summary(user({ role: 'VENDOR_HO', clientId: 'c1', vendorId: undefined }), RecceModeFilter.APP),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('drilldown: ho-approved narrows by recceMode; installed narrows by recce.recceMode', async () => {
+    const r = makePrisma();
+    await new AnalyticsService(r.prisma, reportsMock).drilldown(admin(), { metric: 'ho-approved', recceMode: 'APP' } as any);
+    expect(r.fns.recce.findMany.mock.calls[0][0].where).toEqual({
+      clientId: 'c1', status: 'APPROVED', hoReviewStatus: 'APPROVED', recceMode: 'APP',
+    });
+    expect(r.fns.recce.count.mock.calls[0][0].where).toEqual(r.fns.recce.findMany.mock.calls[0][0].where);
+
+    const i = makePrisma();
+    await new AnalyticsService(i.prisma, reportsMock).drilldown(admin(), { metric: 'installed', recceMode: 'MANUAL' } as any);
+    expect(i.fns.installation.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', recce: { recceMode: 'MANUAL' } });
+  });
+
+  it('drilldown: omitted / ALL recceMode leaves the where unchanged', async () => {
+    const a = makePrisma();
+    await new AnalyticsService(a.prisma, reportsMock).drilldown(admin(), { metric: 'ho-approved', recceMode: 'ALL' } as any);
+    expect(a.fns.recce.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', status: 'APPROVED', hoReviewStatus: 'APPROVED' });
+  });
+
+  it('drilldown: total-outlets IGNORES recceMode (D2)', async () => {
+    const { prisma, fns } = makePrisma();
+    await new AnalyticsService(prisma, reportsMock).drilldown(admin(), { metric: 'total-outlets', recceMode: 'MANUAL' } as any);
+    expect(fns.site.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1' });
+    expect(fns.site.count.mock.calls[0][0].where).toEqual({ clientId: 'c1' });
+  });
+
+  it('drilldown: a metric that already pins recceMode is AND-ed, never overwritten (recces-app ∧ MANUAL = nothing)', async () => {
+    const { prisma, fns } = makePrisma();
+    await new AnalyticsService(prisma, reportsMock).drilldown(admin(), { metric: 'recces-app', recceMode: 'MANUAL' } as any);
+    expect(fns.recce.findMany.mock.calls[0][0].where).toEqual({
+      clientId: 'c1', recceMode: 'APP', AND: [{ recceMode: 'MANUAL' }],
+    });
+  });
+
+  it('drilldown: VENDOR_HO + recceMode keeps the fleet pin and ignores a foreign vendorId', async () => {
+    const { prisma, fns } = makePrisma();
+    await new AnalyticsService(prisma, reportsMock).drilldown(
+      user({ role: 'VENDOR_HO', clientId: 'c1', vendorId: 'v-7' }),
+      { metric: 'recce', recceMode: 'APP', vendorId: 'v-OTHER' } as any,
+    );
+    const where = fns.recce.findMany.mock.calls[0][0].where;
+    expect(where).toEqual({ clientId: 'c1', site: { vendorId: 'v-7' }, recceMode: 'APP' });
+    expect(JSON.stringify(where)).not.toContain('v-OTHER');
+  });
+
+  it('drilldown.xlsx passes recceMode through the shared plan (record-strict ids are mode-filtered)', async () => {
+    const { prisma, fns } = makePrisma();
+    reportsStream.mockClear();
+    fns.recce.findMany.mockResolvedValueOnce([{ id: 'r1', site: { id: 's1' } }]);
+    await new AnalyticsService(prisma, reportsMock).drilldownXlsx(admin(), { metric: 'ho-approved', recceMode: 'APP' } as any);
+    expect(fns.recce.findMany.mock.calls[0][0].where).toEqual({
+      clientId: 'c1', status: 'APPROVED', hoReviewStatus: 'APPROVED', recceMode: 'APP',
+    });
+    expect([...(reportsStream.mock.calls[0]![2]?.onlyRecceIds ?? [])]).toEqual(['r1']);
+
+    const i = makePrisma();
+    i.fns.installation.findMany.mockResolvedValueOnce([]);
+    await new AnalyticsService(i.prisma, reportsMock).drilldownXlsx(admin(), { metric: 'audited', recceMode: 'MANUAL' } as any);
+    expect(i.fns.installation.findMany.mock.calls[0][0].where).toEqual({
+      clientId: 'c1', status: 'AUDIT_APPROVED', recce: { recceMode: 'MANUAL' },
+    });
+  });
+
+  it('DTO: recceMode=foo is rejected (→ 400); ALL/APP/MANUAL/omitted accepted', async () => {
+    const bad = await validate(plainToInstance(DrilldownQueryDto, { metric: 'recce', recceMode: 'foo' }));
+    expect(bad.map((e) => e.property)).toContain('recceMode');
+    const badSummary = await validate(plainToInstance(RecceModeQueryDto, { recceMode: 'app' })); // case-sensitive
+    expect(badSummary.map((e) => e.property)).toContain('recceMode');
+    for (const ok of [undefined, 'ALL', 'APP', 'MANUAL']) {
+      expect(await validate(plainToInstance(DrilldownQueryDto, { metric: 'recce', recceMode: ok }))).toHaveLength(0);
+      expect(await validate(plainToInstance(RecceModeQueryDto, { recceMode: ok }))).toHaveLength(0);
+    }
+  });
+});
+
+describe('AnalyticsService — HO_REVIEW_PENDING badge (SUBMITTED + hoReviewStatus PENDING)', () => {
+  it('drilldown recce row: a manual / re-captured recce at HO reads "HO approval pending", an ASM-stage one "ASM approval pending"', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.recce.findMany.mockResolvedValue([
+      { id: 'm', status: 'SUBMITTED', recceMode: 'MANUAL', hoReviewStatus: 'PENDING', site: { code: 'C1', name: 'N1', town: null } },
+      { id: 'r', status: 'SUBMITTED', recceMode: 'APP', hoReviewStatus: 'PENDING', site: { code: 'C2', name: 'N2', town: null } },
+      { id: 'a', status: 'SUBMITTED', recceMode: 'APP', hoReviewStatus: 'NONE', site: { code: 'C3', name: 'N3', town: null } },
+    ]);
+    const res = await new AnalyticsService(prisma, reportsMock).drilldown(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), { metric: 'recce' } as any);
+    expect(res.items.map((i: any) => i.funnelStage)).toEqual(['HO approval pending', 'HO approval pending', 'ASM approval pending']);
+  });
+
+  it('total-outlets badge (latest recce) reads "HO approval pending" for a manual recce awaiting HO', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.site.findMany.mockResolvedValue([
+      { id: 's1', code: 'C1', name: 'N1', town: null, status: 'ACTIVE',
+        recces: [{ capturedAt: new Date('2026-03-01'), status: 'SUBMITTED', hoReviewStatus: 'PENDING', installation: null }] },
+    ]);
+    const res = await new AnalyticsService(prisma, reportsMock).drilldown(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), { metric: 'total-outlets' } as any);
+    expect(res.items[0]).toMatchObject({ funnelStage: 'HO approval pending', funnelTone: 'pending' });
+  });
+
+  it('geo: a manual recce awaiting HO stays on the RECCED map bucket (never "ASM approved"), raw status SUBMITTED', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.site.findMany.mockResolvedValue([
+      { id: 's1', code: 'C1', name: 'N1', town: null, lat: 1, lng: 2, vendorId: null,
+        recces: [{ status: 'SUBMITTED', hoReviewStatus: 'PENDING' }], installs: [] },
+    ]);
+    const res = await new AnalyticsService(prisma, reportsMock).geo(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), {} as any);
+    expect(res.points[0]).toMatchObject({ furthestStage: 'RECCED', latestStatus: 'SUBMITTED' });
   });
 });

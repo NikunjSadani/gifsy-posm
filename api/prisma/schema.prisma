@@ -453,7 +453,9 @@ model Installation {
   // so the two never collide on the install-HO queue (that one keys on status=AUDIT_REJECTED). The
   // auditor proposes a new element TYPE per element at audit (staged on InstallPosm.proposedPosmTypeId);
   // it routes to the install-side HO; on approve the new type is committed to ReccePosm and the install
-  // returns to the auditor (status stays SUBMITTED). NONE until a reclassification is proposed.
+  // returns to the auditor (status stays SUBMITTED). On HO REJECT (owner 2026-11-07) it is FINAL: HO
+  // remarks required → status AUDIT_REJECTED + hoReviewStatus REJECTED (+ hoRejectionReason), the same
+  // terminal end state as an upheld audit rejection. NONE until a reclassification is proposed.
   reclassifyStatus       HoReviewStatus @default(NONE)
   reclassifyProposedById String? // the AUDITOR who proposed the change
 

@@ -6,7 +6,7 @@ const { post, get } = vi.hoisted(() => ({
 }));
 vi.mock('@/lib/api-client', () => ({ api: { post, get } }));
 
-import { approveReclassify, rejectReclassify, kindLabel } from '@/lib/ho-review/api';
+import { approveReclassify, rejectReclassify, kindLabel, installOutcome } from '@/lib/ho-review/api';
 
 beforeEach(() => {
   post.mockClear();
@@ -20,14 +20,22 @@ describe('approveReclassify', () => {
 });
 
 describe('rejectReclassify', () => {
-  it('POSTs to the reclassify/reject endpoint with the optional note', async () => {
-    await rejectReclassify('i1', { reason: 'not needed' });
-    expect(post).toHaveBeenCalledWith('/api/ho-review/installations/i1/reclassify/reject', { reason: 'not needed' });
+  it('POSTs to the reclassify/reject endpoint with the REQUIRED remarks (trimmed)', async () => {
+    await rejectReclassify('i1', { reason: '  wrong element  ' });
+    expect(post).toHaveBeenCalledWith('/api/ho-review/installations/i1/reclassify/reject', { reason: 'wrong element' });
   });
+});
 
-  it('defaults to an empty body when no note is given', async () => {
-    await rejectReclassify('i1');
-    expect(post).toHaveBeenCalledWith('/api/ho-review/installations/i1/reclassify/reject', {});
+describe('installOutcome — HO-side terminal state label', () => {
+  it('an HO-rejected element change reads as a final installation rejection', () => {
+    expect(installOutcome({ reclassifyRejectedFinal: true, status: 'AUDIT_REJECTED', hoReviewStatus: 'REJECTED' })).toBe(
+      'Installation rejected — element change declined by HO (final)',
+    );
+  });
+  it('an HO-upheld audit rejection and an override read distinctly', () => {
+    expect(installOutcome({ status: 'AUDIT_REJECTED', hoReviewStatus: 'REJECTED' })).toBe('Installation rejected — audit rejection upheld by HO (final)');
+    expect(installOutcome({ status: 'AUDIT_REJECTED', hoReviewStatus: 'APPROVED' })).toBe('Approved by HO (audit rejection overridden)');
+    expect(installOutcome({ status: 'SUBMITTED', hoReviewStatus: 'NONE' })).toBeNull();
   });
 });
 
@@ -35,5 +43,15 @@ describe('kindLabel', () => {
   it('labels the two HO review kinds distinctly', () => {
     expect(kindLabel('RECLASSIFY')).toBe('Element change');
     expect(kindLabel('AUDIT_REJECT')).toBe('Audit rejection');
+  });
+});
+
+describe('isFinalInstallRejection', () => {
+  it('true for an HO-declined element change or an upheld audit rejection; false otherwise', async () => {
+    const { isFinalInstallRejection } = await import('@/lib/ho-review/api');
+    expect(isFinalInstallRejection({ status: 'AUDIT_REJECTED', reclassifyRejectedFinal: true })).toBe(true);
+    expect(isFinalInstallRejection({ status: 'AUDIT_REJECTED', hoReviewStatus: 'REJECTED' })).toBe(true);
+    expect(isFinalInstallRejection({ status: 'AUDIT_REJECTED', hoReviewStatus: 'APPROVED' })).toBe(false);
+    expect(isFinalInstallRejection({ status: 'AUDIT_APPROVED' })).toBe(false);
   });
 });
