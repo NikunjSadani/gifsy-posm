@@ -141,7 +141,10 @@ export interface SiteFilters {
   limit?: number;
 }
 
-/** POST /v1/sites/bulk-upload (and the bulk-deactivate endpoints) response. */
+/**
+ * POST /v1/users/bulk-upload + /v1/users/bulk-deactivate (synchronous) response.
+ * The OUTLET bulk upload/deactivate are background jobs (202 { jobId }) — see bulk-jobs.ts.
+ */
 export interface BulkUploadResult {
   batchId: string;
   rowCount: number;

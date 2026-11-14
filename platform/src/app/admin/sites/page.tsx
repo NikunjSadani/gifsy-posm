@@ -16,7 +16,9 @@ import { DataTable, type Column } from '@/components/admin/data-table';
 import { FormDialog } from '@/components/admin/form-dialog';
 import { ConfirmDialog } from '@/components/admin/confirm-dialog';
 import { StatusBadge } from '@/components/admin/status-badge';
-import { BulkActionPanel } from '@/components/admin/bulk-action-panel';
+import { BackgroundBulkPanel } from '@/components/admin/background-bulk-panel';
+import { RecentBulkJobs } from '@/components/admin/recent-bulk-jobs';
+import { useBulkJobs } from '@/lib/admin/use-bulk-jobs';
 import { Modal } from '@/components/ui/modal';
 import { sitesApi, vendorsApi, usersApi, type SiteCreate, type SiteUpdate } from '@/lib/admin/api';
 import { type Site, type SiteStatus, type Vendor, type AdminUser } from '@/lib/admin/types';
@@ -119,6 +121,18 @@ export default function SitesPage() {
     void loadRefs();
   }, [loadRefs]);
 
+  // Background bulk jobs (upload + deactivate): one poller per kind lives HERE (not in the modal),
+  // so progress survives closing the dialog and a running job is picked up on page load.
+  const reloadAfterJob = useCallback(
+    (job: { status: string }) => {
+      if (job.status === 'SUCCEEDED') void load();
+    },
+    [load],
+  );
+  const uploadJobs = useBulkJobs('SITE_UPLOAD', sitesApi.bulkUpload, reloadAfterJob);
+  const deactivateJobs = useBulkJobs('SITE_DEACTIVATE', sitesApi.bulkDeactivate, reloadAfterJob);
+  const bulkUploadDialogOpen = editing?.mode === 'create' && createTab === 'bulk';
+
   // Any filter change returns to page 1 so the user never lands on an out-of-range page
   // (e.g. was on page 5, then a filter narrows the result to a single page). Adjusted during
   // render rather than in an effect.
@@ -167,6 +181,8 @@ export default function SitesPage() {
   const openCreate = () => {
     setEditing({ mode: 'create' });
     setCreateTab('single');
+    // A finished job's card from a previous visit is cleared on re-open (a running one stays).
+    uploadJobs.dismissFinished();
     setForm({ ...emptyForm });
     setFieldErrors({});
     setFormError(null);
@@ -529,7 +545,13 @@ export default function SitesPage() {
               <FileSpreadsheet className="h-4 w-4" />
               Recce Report
             </Link>
-            <Button variant="outline" onClick={() => setBulkDeactivateOpen(true)}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                deactivateJobs.dismissFinished();
+                setBulkDeactivateOpen(true);
+              }}
+            >
               <Ban className="h-4 w-4" />
               Bulk deactivate
             </Button>
@@ -622,6 +644,14 @@ export default function SitesPage() {
         )}
       </div>
 
+      {/* Background bulk jobs — visible after leaving and returning to the page. */}
+      {/* Each section carries its own id (#recent-uploads / #recent-deactivations). The sending status
+          and start error show here whenever the dialog that would show them is closed. */}
+      <div className="grid gap-4 lg:grid-cols-2">
+        <RecentBulkJobs jobs={uploadJobs} showStartState={!bulkUploadDialogOpen} />
+        <RecentBulkJobs jobs={deactivateJobs} showStartState={!bulkDeactivateOpen} />
+      </div>
+
       {/* New outlet — tabbed: single entry OR bulk upload. Built on the lower-level Modal
           because FormDialog's single fixed submit footer can't serve two tabs. */}
       <Modal
@@ -686,13 +716,12 @@ export default function SitesPage() {
               </div>
             </form>
           ) : (
-            <BulkActionPanel
+            <BackgroundBulkPanel
               instructions="Existing outlets matched by code are updated; new codes created."
               templateUrl="/api/sites/bulk-upload/template"
               templateFileName="outlet-upload-template.xlsx"
-              reportBaseName="outlet-upload"
-              upload={sitesApi.bulkUpload}
-              onDone={() => void load()}
+              jobs={uploadJobs}
+              onViewRecent={() => setEditing(null)}
             />
           )}
         </div>
@@ -717,13 +746,12 @@ export default function SitesPage() {
         onOpenChange={setBulkDeactivateOpen}
         title="Bulk deactivate outlets"
       >
-        <BulkActionPanel
+        <BackgroundBulkPanel
           instructions="Upload an .xlsx with a code column; listed active outlets are set to Inactive."
           templateUrl={sitesApi.bulkDeactivateTemplateUrl}
           templateFileName="outlet-deactivate-template.xlsx"
-          reportBaseName="outlet-deactivate"
-          upload={sitesApi.bulkDeactivate}
-          onDone={() => void load()}
+          jobs={deactivateJobs}
+          onViewRecent={() => setBulkDeactivateOpen(false)}
         />
       </Modal>
 

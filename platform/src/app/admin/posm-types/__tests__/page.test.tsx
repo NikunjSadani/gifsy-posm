@@ -86,7 +86,7 @@ describe('PosmTypesPage — element config inputs', () => {
 
     await user.click(screen.getByRole('button', { name: /create element type/i }));
 
-    await waitFor(() => expect(createMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(createMock).toHaveBeenCalledTimes(1), { timeout: 10000 });
     expect(createMock).toHaveBeenCalledWith(
       expect.objectContaining({
         code: 'GLOW',
@@ -97,7 +97,9 @@ describe('PosmTypesPage — element config inputs', () => {
         maxAreaSqFt: 50,
       }),
     );
-  });
+    // ~30 typed keystrokes via userEvent: well under 1 s alone, but ~5 s under full-suite CPU load
+    // (the repo's known RTL suite-load flake class) — the default 5 s budget false-failed it.
+  }, 20000);
 
   it('shows the size inputs for a DIMENSION element and hides them for a UNIT element', async () => {
     const user = userEvent.setup({ pointerEventsCheck: 0 });

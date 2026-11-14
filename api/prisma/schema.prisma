@@ -50,6 +50,7 @@ model Client {
   // (the relations already exist on those models; these are the mandatory back-references).
   recces    Recce[]
   installs  Installation[]
+  bulkJobs  BulkJob[]
 
   @@map("clients")
 }
@@ -624,6 +625,56 @@ model EmailDigestLog {
 // so concurrent instances of the same tick collide on the unique key and only ONE sends — killing
 // the multi-instance duplicate-email race (the per-recce `Recce.lastRemindedAt` is the separate
 // across-tick interval throttle). Mirrors EmailDigestLog.
+// ═════════════════════════════════════════════════════════════════════════════
+// BACKGROUND BULK JOBS — outlet bulk upload / bulk deactivate
+//   docs/plans/OUTLET-UPLOAD-BACKGROUND-JOB-PLAN.md. The API stores the file, creates a QUEUED row
+//   and triggers the worker (Cloud Run Job `posm-bulk-worker-<env>`, or in-process in dev); the
+//   worker claims it (QUEUED → RUNNING, status-guarded), saves in ONE transaction and writes the
+//   counts + compressed report. One ACTIVE (QUEUED/RUNNING) job per TENANT (either kind) is enforced
+//   by the raw PARTIAL unique index "bulk_jobs_one_active_per_tenant" (migration
+//   20261114130000_bulk_jobs_one_active_per_tenant; Prisma can't model it). A row QUEUED > 3 min or
+//   RUNNING > 15 min is reported FAILED. Files under bulk-jobs/ expire after 30 days (bucket rule).
+// ═════════════════════════════════════════════════════════════════════════════
+
+enum BulkJobKind {
+  SITE_UPLOAD
+  SITE_DEACTIVATE
+}
+
+enum BulkJobStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  FAILED
+}
+
+model BulkJob {
+  id            String        @id @default(cuid())
+  clientId      String
+  kind          BulkJobKind
+  status        BulkJobStatus @default(QUEUED)
+  fileKey       String // storage key of the uploaded .xlsx (bulk-jobs/<clientId>/<jobId>.xlsx)
+  fileName      String // the user's original file name (display only)
+  totalRows     Int           @default(0) // data rows (blank rows excluded)
+  processedRows Int           @default(0)
+  created       Int           @default(0)
+  updated       Int           @default(0) // upload: updated outlets · deactivate: deactivated outlets
+  skipped       Int           @default(0) // deactivate: already-inactive outlets (no-op success)
+  errorCount    Int           @default(0) // rejected rows (listed in the report)
+  resultKey     String? // storage key of the compressed report .xlsx
+  errorMessage  String? // job-level failure reason (user-facing)
+  createdById   String // the admin who uploaded (JWT sub)
+  createdAt     DateTime      @default(now())
+  startedAt     DateTime?
+  finishedAt    DateTime?
+
+  client Client @relation(fields: [clientId], references: [id])
+
+  @@index([clientId, kind, status])
+  @@index([clientId, createdAt])
+  @@map("bulk_jobs")
+}
+
 model AsmReminderLog {
   id        String   @id @default(cuid())
   clientId  String

@@ -10,6 +10,8 @@ import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import { CreateSiteDto } from './dto/create-site.dto';
 import { UpdateSiteDto } from './dto/update-site.dto';
 import { ListSitesDto } from './dto/list-sites.dto';
+import { BulkJobsService } from '../bulk-jobs/bulk-jobs.service';
+import { BULK_MULTER_LIMIT_BYTES } from '../bulk-jobs/bulk-jobs.constants';
 
 /**
  * Site master — Wave 1.
@@ -20,7 +22,10 @@ import { ListSitesDto } from './dto/list-sites.dto';
  */
 @Controller('sites')
 export class SitesController {
-  constructor(private readonly sites: SitesService) {}
+  constructor(
+    private readonly sites: SitesService,
+    private readonly bulkJobs: BulkJobsService,
+  ) {}
 
   /** GET /v1/sites — role-scoped list/search/filter. */
   @Roles('GIFSY_ADMIN', 'CLIENT_ADMIN', 'ASM', 'VENDOR_HO', 'VENDOR_FIELD')
@@ -43,15 +48,18 @@ export class SitesController {
     });
   }
 
-  /** POST /v1/sites/bulk-upload — Excel bulk-ingestion with a base64 rejection report. */
+  /**
+   * POST /v1/sites/bulk-upload — starts a BACKGROUND job (docs/plans/OUTLET-UPLOAD-BACKGROUND-JOB-PLAN.md):
+   * validates the file (.xlsx, ≤ 8 MB, required columns, ≤ 25,000 rows), stores it, returns
+   * 202 `{ jobId }`; poll GET /v1/bulk-jobs/:id. 409 (with `data.jobId`) while one is running.
+   * Multer's ceiling (10 MB) sits above the 8 MB product limit so 8–10 MB gets the clear 400.
+   */
   @Roles('GIFSY_ADMIN', 'CLIENT_ADMIN')
   @Post('bulk-upload')
-  @HttpCode(HttpStatus.OK)
-  // F2: cap the raw upload at 5 MB — a larger multipart part is rejected by Multer before it
-  // ever reaches the parser, bounding the memory/CPU an untrusted upload can consume.
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 5 * 1024 * 1024 } }))
+  @HttpCode(HttpStatus.ACCEPTED)
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: BULK_MULTER_LIMIT_BYTES } }))
   bulkUpload(@CurrentUser() user: JwtPayload, @UploadedFile() file: Express.Multer.File) {
-    return this.sites.bulkUpload(user, file);
+    return this.bulkJobs.start(user, 'SITE_UPLOAD', file);
   }
 
   /**
@@ -68,16 +76,17 @@ export class SitesController {
   }
 
   /**
-   * POST /v1/sites/bulk-deactivate — deactivate outlets in bulk from an .xlsx of `code`s. Each
-   * ACTIVE outlet is soft-deleted via the same mechanism as the single endpoint; an already-inactive
-   * code is a no-op success; an unknown code is an error row. Returns the shared BulkUploadResult.
+   * POST /v1/sites/bulk-deactivate — starts a BACKGROUND bulk-deactivate job from an .xlsx of
+   * `code`s (same validation/limits/202/409 contract as bulk-upload). Each ACTIVE outlet is
+   * soft-deleted with the same status + DEACTIVATE audit as the single endpoint; already-inactive =
+   * no-op success; unknown code = an error row in the report.
    */
   @Roles('GIFSY_ADMIN', 'CLIENT_ADMIN')
   @Post('bulk-deactivate')
-  @HttpCode(HttpStatus.OK)
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 5 * 1024 * 1024 } }))
+  @HttpCode(HttpStatus.ACCEPTED)
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: BULK_MULTER_LIMIT_BYTES } }))
   bulkDeactivate(@CurrentUser() user: JwtPayload, @UploadedFile() file: Express.Multer.File) {
-    return this.sites.bulkDeactivate(user, file);
+    return this.bulkJobs.start(user, 'SITE_DEACTIVATE', file);
   }
 
   /** POST /v1/sites — create. */

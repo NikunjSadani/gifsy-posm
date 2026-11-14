@@ -1,34 +1,30 @@
 import * as XLSX from 'xlsx';
-import type { Prisma } from '@prisma/client';
-import { SitesService } from './sites.service';
-import { outletCodeRawMock } from '../common/outlet-code.test-util-spec';
-import type { JwtPayload } from '../common/decorators/current-user.decorator';
+import { Prisma } from '@prisma/client';
+import { SiteBulkEngine, BulkEngineInput } from '../bulk-jobs/site-bulk.engine';
+import { BulkInputError } from '../bulk-jobs/xlsx-stream-reader';
+import { isCuid } from '../common/cuid';
 import type { PrismaService } from '../prisma/prisma.service';
 
 /**
- * Bulk-deactivate-by-upload proof: an ACTIVE outlet is soft-deleted via the SAME mechanism as the
- * single endpoint (status→INACTIVE + a DEACTIVATE audit entry); an already-inactive code is a no-op
- * SUCCESS; an unknown code is an ERROR row; and the 5000-row cap is enforced before any DB work.
+ * Outlet BULK DEACTIVATE — background-job engine. Same semantics as the single soft-delete
+ * (status → INACTIVE + a per-site DEACTIVATE audit with old/new snapshots), set-based and in ONE
+ * transaction: an already-inactive code is a no-op success (skipped), an unknown/blank/duplicate code
+ * is an error row, codes match case-insensitively + trimmed, the 25,000-row cap stops the read.
  */
 
 function buildXlsxBuffer(codes: (string | number)[], header = 'code'): Buffer {
-  const aoa = [[header], ...codes.map((c) => [c])];
-  const ws = XLSX.utils.aoa_to_sheet(aoa);
+  const ws = XLSX.utils.aoa_to_sheet([[header], ...codes.map((c) => [c])]);
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Outlets');
   return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
 }
 
-function readSheet(base64: string): string[][] {
-  const buf = Buffer.from(base64, 'base64');
-  const wb = XLSX.read(buf, { type: 'buffer' });
-  const ws = wb.Sheets[wb.SheetNames[0]];
+function readSheet(report: Buffer, name: string): string[][] {
+  const wb = XLSX.read(report, { type: 'buffer' });
+  const ws = wb.Sheets[name];
+  if (!ws) return [];
   return XLSX.utils.sheet_to_json<string[]>(ws, { header: 1, defval: '', raw: false }) as string[][];
 }
-
-const admin: JwtPayload = {
-  sub: 'admin1', role: 'CLIENT_ADMIN', clientId: 'c1', phone: '9800000000', name: 'Admin',
-};
 
 type SiteRow = { id: string; code: string; name: string; status: 'ACTIVE' | 'INACTIVE' };
 
@@ -37,151 +33,140 @@ function makePrisma(seed: SiteRow[]) {
     ...s, clientId: 'c1', phone: null, lat: null, lng: null, town: null,
     rsCode: null, vendorId: null, asmUserId: null,
   });
-  // The exact lower("code") raw lookup (Outlet IDs match case-insensitively) → ids, then the full
-  // tenant-pinned rows by id.
-  const $queryRaw = outletCodeRawMock(seed.map((s) => ({ id: s.id, code: s.code, clientId: 'c1' })));
-  const findMany = jest.fn().mockImplementation(({ where }: any) =>
-    Promise.resolve(seed.filter((s) => where.clientId === 'c1' && (where?.id?.in ?? []).includes(s.id)).map(full)));
-  const update = jest.fn().mockImplementation(({ where, data }: any) => {
-    const s = seed.find((x) => x.id === where.id)!;
-    return Promise.resolve({ ...full(s), ...data });
+  const lookup = jest.fn().mockImplementation((q: Prisma.Sql) => {
+    const keys = ((q.values as unknown[])[1] as string[]).map((c) => c.toLowerCase());
+    return Promise.resolve(seed.filter((s) => keys.includes(s.code.toLowerCase())).map((s) => ({ id: s.id, code: s.code })));
   });
+  const findMany = jest.fn().mockImplementation(({ where }: any) =>
+    Promise.resolve(seed.filter((s) => where.clientId === 'c1' && where.id.in.includes(s.id)).map(full)));
+  // tx.$queryRaw = the UPDATE … RETURNING "id" (only rows still ACTIVE).
+  const txQueryRaw = jest.fn().mockImplementation((q: Prisma.Sql) => {
+    const ids = (q.values as unknown[]).find(Array.isArray) as string[];
+    return Promise.resolve(seed.filter((s) => ids.includes(s.id) && s.status === 'ACTIVE').map((s) => ({ id: s.id })));
+  });
+  const executeRaw = jest.fn().mockResolvedValue(1);
   const auditCreate = jest.fn().mockResolvedValue({});
-  const prisma = {
-    $queryRaw,
-    site: { findMany, update },
-    auditLog: { create: auditCreate },
-  } as unknown as PrismaService;
-  return { prisma, $queryRaw, findMany, update, auditCreate };
+  const tx = { $queryRaw: txQueryRaw, $executeRaw: executeRaw, auditLog: { create: auditCreate } };
+  const $transaction = jest.fn().mockImplementation(async (fn: (t: unknown) => Promise<unknown>) => fn(tx));
+  const prisma = { $queryRaw: lookup, site: { findMany }, $transaction } as unknown as PrismaService;
+  return { prisma, lookup, findMany, txQueryRaw, executeRaw, auditCreate, $transaction };
 }
 
-describe('SitesService.bulkDeactivate', () => {
-  it('found + ACTIVE → deactivated (status INACTIVE) and a DEACTIVATE audit is written', async () => {
-    const { prisma, update, auditCreate } = makePrisma([
-      { id: 's1', code: 'A1', name: 'Alpha', status: 'ACTIVE' },
-    ]);
-    const svc = new SitesService(prisma);
-    const res = await svc.bulkDeactivate(admin, { originalname: 'x.xlsx', buffer: buildXlsxBuffer(['A1']) } as Express.Multer.File);
+const input = (buffer: Buffer): BulkEngineInput => ({
+  jobId: 'job9', clientId: 'c1', actorId: 'admin1', fileName: 'x.xlsx', buffer,
+});
 
-    expect(res.successCount).toBe(1);
-    expect(res.errorCount).toBe(0);
-    expect(update).toHaveBeenCalledTimes(1);
-    expect(update.mock.calls[0][0]).toMatchObject({ where: { id: 's1' }, data: { status: 'INACTIVE' } });
+/** prepare + commit → the FINAL outcome (what the DB actually did), plus totalRows. */
+async function run(m: ReturnType<typeof makePrisma>, buffer: Buffer) {
+  const prepared = await new SiteBulkEngine(m.prisma).prepareDeactivate(input(buffer));
+  const outcome = await prepared.commit();
+  return { totalRows: prepared.totalRows, ...outcome };
+}
 
-    // A per-site DEACTIVATE audit entry was written (plus the batch-level IMPORT audit).
-    const events = auditCreate.mock.calls.map((c) => (c[0].data.metadata as any)?.event);
-    expect(events).toContain('DEACTIVATE');
-    expect(events).toContain('SITE_BULK_DEACTIVATE');
+describe('SiteBulkEngine.prepareDeactivate (outlet bulk deactivate job)', () => {
+  it('found + ACTIVE → set-based status INACTIVE (tenant-pinned, ACTIVE-guarded) + a DEACTIVATE audit per site', async () => {
+    const m = makePrisma([{ id: 's1', code: 'A1', name: 'Alpha', status: 'ACTIVE' }]);
+    const res = await run(m, buildXlsxBuffer(['A1']));
+    expect(res).toMatchObject({ totalRows: 1, updated: 1, skipped: 0, errorCount: 0 });
 
-    const rows = readSheet(res.successFileBase64 as string);
+    const upd = m.txQueryRaw.mock.calls[0][0] as Prisma.Sql;
+    expect(upd.text).toContain(`SET "status" = 'INACTIVE'`);
+    expect(upd.text).toContain(`"status" = 'ACTIVE'`);
+    expect(upd.values).toEqual(['c1', ['s1']]);
+
+    // Per-site audit = the single deactivate's entry: UPDATE, entity SITE, old/new snapshots, event.
+    const audit = m.executeRaw.mock.calls[0][0] as Prisma.Sql;
+    expect(audit.text).toContain('INSERT INTO "audit_logs"');
+    expect(audit.text).toContain(`'UPDATE'::"AuditAction"`);
+    const [actor, meta, ids, entityIds, olds, news] = audit.values as [string, string, string[], string[], string[], string[]];
+    expect(actor).toBe('admin1');
+    expect(JSON.parse(meta)).toMatchObject({ clientId: 'c1', event: 'DEACTIVATE' });
+    expect(isCuid(ids[0])).toBe(true);
+    expect(entityIds).toEqual(['s1']);
+    expect(JSON.parse(olds[0])).toMatchObject({ id: 's1', code: 'A1', status: 'ACTIVE' });
+    expect(JSON.parse(news[0])).toMatchObject({ id: 's1', code: 'A1', status: 'INACTIVE' });
+
+    expect(m.auditCreate.mock.calls[0][0].data.metadata).toMatchObject({ event: 'SITE_BULK_DEACTIVATE', successCount: 1 });
+    const rows = readSheet(res.report, 'Deactivated');
     expect(rows[0]).toEqual(['code', 'name', 'action']);
     expect(rows[1]).toEqual(['A1', 'Alpha', 'Deactivated']);
   });
 
   it('not-found code → an error row, no update', async () => {
-    const { prisma, update } = makePrisma([]);
-    const svc = new SitesService(prisma);
-    const res = await svc.bulkDeactivate(admin, { originalname: 'x.xlsx', buffer: buildXlsxBuffer(['GHOST']) } as Express.Multer.File);
-
-    expect(res.successCount).toBe(0);
-    expect(res.errorCount).toBe(1);
-    expect(update).not.toHaveBeenCalled();
-    expect(res.successFileBase64).toBeNull();
-    const rows = readSheet(res.errorFileBase64 as string);
+    const m = makePrisma([]);
+    const res = await run(m, buildXlsxBuffer(['GHOST']));
+    expect(res).toMatchObject({ updated: 0, errorCount: 1 });
+    expect(m.txQueryRaw).not.toHaveBeenCalled();
+    const rows = readSheet(res.report, 'Errors');
     expect(rows[0]).toEqual(['row_number', 'code', 'error_remarks']);
-    expect(rows[1][rows[1].length - 1]).toMatch(/outlet code not found/i);
+    expect(rows[1]).toEqual(['2', 'GHOST', 'outlet code not found']);
   });
 
-  it('already-INACTIVE code → a no-op SUCCESS (no update), labelled Already inactive', async () => {
-    const { prisma, update } = makePrisma([
-      { id: 's2', code: 'B1', name: 'Beta', status: 'INACTIVE' },
-    ]);
-    const svc = new SitesService(prisma);
-    const res = await svc.bulkDeactivate(admin, { originalname: 'x.xlsx', buffer: buildXlsxBuffer(['B1']) } as Express.Multer.File);
-
-    expect(res.successCount).toBe(1);
-    expect(res.errorCount).toBe(0);
-    expect(update).not.toHaveBeenCalled();
-    const rows = readSheet(res.successFileBase64 as string);
-    expect(rows[1]).toEqual(['B1', 'Beta', 'Already inactive']);
+  it('already-INACTIVE → a no-op success counted as skipped, labelled Already inactive', async () => {
+    const m = makePrisma([{ id: 's2', code: 'B1', name: 'Beta', status: 'INACTIVE' }]);
+    const res = await run(m, buildXlsxBuffer(['B1']));
+    expect(res).toMatchObject({ updated: 0, skipped: 1, errorCount: 0 });
+    expect(m.txQueryRaw).not.toHaveBeenCalled();
+    expect(readSheet(res.report, 'Deactivated')[1]).toEqual(['B1', 'Beta', 'Already inactive']);
   });
 
-  it('a transient per-row failure becomes an error row — the batch completes and still reports the rest', async () => {
-    const { prisma, update } = makePrisma([
+  it('case-insensitive + trimmed: " shop1 " deactivates the stored "SHOP1"; a case-variant repeat is a duplicate', async () => {
+    const m = makePrisma([{ id: 's2', code: 'SHOP1', name: 'Upper', status: 'ACTIVE' }]);
+    const res = await run(m, buildXlsxBuffer([' shop1 ', 'SHOP1']));
+    expect((m.lookup.mock.calls[0][0] as Prisma.Sql).values).toEqual(['c1', ['shop1', 'SHOP1']]);
+    expect(m.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', id: { in: ['s2'] } });
+    expect(res).toMatchObject({ updated: 1, errorCount: 1 });
+    expect(readSheet(res.report, 'Deactivated')[1]).toEqual(['SHOP1', 'Upper', 'Deactivated']);
+    expect(readSheet(res.report, 'Errors')[1].at(-1)).toMatch(/duplicate code/i);
+  });
+
+  it('an outlet deactivated by someone else between parse and commit: no audit, counted + reported "Already inactive"', async () => {
+    const m = makePrisma([
       { id: 's1', code: 'A1', name: 'Alpha', status: 'ACTIVE' },
       { id: 's2', code: 'A2', name: 'Able', status: 'ACTIVE' },
     ]);
-    // The FIRST deactivation's update throws (e.g. a transient DB blip); the second must still run.
-    update.mockImplementationOnce(() => Promise.reject(new Error('db blip')));
-    const svc = new SitesService(prisma);
-    const res = await svc.bulkDeactivate(admin, { originalname: 'x.xlsx', buffer: buildXlsxBuffer(['A1', 'A2']) } as Express.Multer.File);
-
-    expect(res.successCount).toBe(1); // A2 still deactivated
-    expect(res.errorCount).toBe(1); // A1 reported as an error, not a 500
-    const errRows = readSheet(res.errorFileBase64 as string);
-    expect(errRows[1][1]).toBe('A1');
-    expect(errRows[1][errRows[1].length - 1]).toMatch(/db blip/i);
-    const okRows = readSheet(res.successFileBase64 as string);
-    expect(okRows[1]).toEqual(['A2', 'Able', 'Deactivated']);
-  });
-
-  it('Outlet IDs are case-insensitive + trimmed: "shop1" deactivates the stored "SHOP1"', async () => {
-    const { prisma, update, findMany, $queryRaw } = makePrisma([
-      { id: 's2', code: 'SHOP1', name: 'Upper', status: 'ACTIVE' },
+    m.txQueryRaw.mockResolvedValueOnce([{ id: 's2' }]); // s1 was flipped concurrently — not returned
+    const prepared = await new SiteBulkEngine(m.prisma).prepareDeactivate(input(buildXlsxBuffer(['A1', 'A2'])));
+    expect(prepared.updated).toBe(2); // the PLAN
+    let persisted: { updated: number } | undefined;
+    const outcome = await prepared.commit(async (o) => { persisted = o; });
+    expect(outcome).toMatchObject({ updated: 1, skipped: 1, errorCount: 0 }); // what actually happened
+    expect(persisted).toBe(outcome); // the report persisted inside the tx is the FINAL one
+    expect(readSheet(outcome.report, 'Deactivated').slice(1)).toEqual([
+      ['A1', 'Alpha', 'Already inactive'],
+      ['A2', 'Able', 'Deactivated'],
     ]);
-    const svc = new SitesService(prisma);
-    const res = await svc.bulkDeactivate(admin, { originalname: 'x.xlsx', buffer: buildXlsxBuffer([' shop1 ']) } as Express.Multer.File);
-
-    expect(($queryRaw.mock.calls[0][0] as Prisma.Sql).values).toEqual(['c1', 'shop1']);
-    expect(findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', id: { in: ['s2'] } }); // tenant pin kept
-    expect(res.successCount).toBe(1);
-    expect(res.errorCount).toBe(0);
-    expect(update.mock.calls[0][0]).toMatchObject({ where: { id: 's2' } });
-    // The report echoes the STORED code (never rewritten).
-    expect(readSheet(res.successFileBase64 as string)[1]).toEqual(['SHOP1', 'Upper', 'Deactivated']);
+    const audit = m.executeRaw.mock.calls[0][0] as Prisma.Sql;
+    expect((audit.values as unknown[])[3]).toEqual(['s2']); // entityIds: only the outlet we flipped
+    expect(m.auditCreate.mock.calls[0][0].data.metadata).toMatchObject({ deactivatedCount: 1 });
   });
 
-  it('two rows differing only in case are the SAME outlet → the second is a within-file duplicate', async () => {
-    const { prisma, update } = makePrisma([
-      { id: 's2', code: 'SHOP1', name: 'Upper', status: 'ACTIVE' },
-    ]);
-    const svc = new SitesService(prisma);
-    const res = await svc.bulkDeactivate(admin, { originalname: 'x.xlsx', buffer: buildXlsxBuffer(['shop1', 'SHOP1']) } as Express.Multer.File);
-
-    expect(res.successCount).toBe(1);
-    expect(res.errorCount).toBe(1);
-    expect(update).toHaveBeenCalledTimes(1);
-    const errRows = readSheet(res.errorFileBase64 as string);
-    expect(errRows[1][errRows[1].length - 1]).toMatch(/duplicate code/i);
+  it('persistReport runs INSIDE the transaction — if it fails, the commit fails (nothing saved)', async () => {
+    const m = makePrisma([{ id: 's1', code: 'A1', name: 'Alpha', status: 'ACTIVE' }]);
+    const prepared = await new SiteBulkEngine(m.prisma).prepareDeactivate(input(buildXlsxBuffer(['A1'])));
+    await expect(prepared.commit(async () => { throw new Error('GCS down'); })).rejects.toThrow('GCS down');
   });
 
-  it('enforces the 5000-row cap before any DB work', async () => {
-    const { prisma, update, findMany } = makePrisma([]);
-    const svc = new SitesService(prisma);
-    const many = Array.from({ length: 5001 }, (_, i) => `C${i}`);
-    await expect(
-      svc.bulkDeactivate(admin, { originalname: 'x.xlsx', buffer: buildXlsxBuffer(many) } as Express.Multer.File),
-    ).rejects.toThrow(/Too many rows/i);
-    expect(findMany).not.toHaveBeenCalled();
-    expect(update).not.toHaveBeenCalled();
+  it('ALL-OR-NOTHING: an audit-insert failure rejects the commit (the UPDATE in the same tx rolls back)', async () => {
+    const m = makePrisma([{ id: 's1', code: 'A1', name: 'Alpha', status: 'ACTIVE' }]);
+    m.executeRaw.mockRejectedValueOnce(new Error('db blip'));
+    const prepared = await new SiteBulkEngine(m.prisma).prepareDeactivate(input(buildXlsxBuffer(['A1'])));
+    await expect(prepared.commit()).rejects.toThrow('db blip');
+    expect(m.$transaction).toHaveBeenCalledTimes(1);
+    expect(m.auditCreate).not.toHaveBeenCalled();
   });
 
-  it('throws when the required `code` column is missing', async () => {
-    const { prisma } = makePrisma([]);
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer(['X'], 'outlet'); // wrong header
-    await expect(
-      svc.bulkDeactivate(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File),
-    ).rejects.toThrow(/Missing required columns/i);
-  });
+  it('25,001 codes → BulkInputError before any DB work', async () => {
+    const m = makePrisma([]);
+    const many = Array.from({ length: 25_001 }, (_, i) => `C${i}`);
+    await expect(new SiteBulkEngine(m.prisma).prepareDeactivate(input(buildXlsxBuffer(many))))
+      .rejects.toThrow(/Too many rows/);
+    expect(m.lookup).not.toHaveBeenCalled();
+  }, 60_000);
 
-  it('F8: an un-assumed GIFSY_ADMIN is refused (400)', async () => {
-    const { prisma, findMany } = makePrisma([]);
-    const svc = new SitesService(prisma);
-    const gifsy = { sub: 'op1', role: 'GIFSY_ADMIN', clientId: 'gifsy', phone: '9', name: 'Op' } as unknown as JwtPayload;
-    await expect(
-      svc.bulkDeactivate(gifsy, { originalname: 'x.xlsx', buffer: buildXlsxBuffer(['A1']) } as Express.Multer.File),
-    ).rejects.toThrow(/Assume a tenant/i);
-    expect(findMany).not.toHaveBeenCalled();
+  it('missing `code` column → BulkInputError', async () => {
+    const m = makePrisma([]);
+    await expect(new SiteBulkEngine(m.prisma).prepareDeactivate(input(buildXlsxBuffer(['X'], 'outlet'))))
+      .rejects.toBeInstanceOf(BulkInputError);
   });
 });

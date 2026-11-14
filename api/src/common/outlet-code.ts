@@ -65,9 +65,36 @@ export async function findSitesByOutletCodes(
   );
 }
 
-/** Is this a Prisma unique-constraint violation (P2002)? */
+/**
+ * The bulk (≤ 25,000 codes) form of {@link findSitesByOutletCodes}: the SAME exact
+ * `lower("code") = lower(x)` rule, tenant-pinned, but the codes travel as ONE bound text[] array
+ * (`unnest`) instead of one bind parameter each — so a 25k-row sheet is one query with two params.
+ */
+export async function findSitesByOutletCodesBulk(
+  db: RawQueryable,
+  codes: string[],
+  clientId: string,
+): Promise<OutletCodeRow[]> {
+  const keys = [...new Set(codes.map(normalizeOutletCode).filter(Boolean))];
+  if (keys.length === 0) return [];
+  return db.$queryRaw<OutletCodeRow[]>(
+    Prisma.sql`SELECT "id", "code" FROM "sites" WHERE "clientId" = ${clientId} AND lower("code") IN (SELECT lower(x) FROM unnest(${keys}::text[]) AS x)`,
+  );
+}
+
+/**
+ * Is this a unique-constraint violation? Prisma's P2002 for model writes; a RAW write (the bulk
+ * INSERT … SELECT FROM unnest) surfaces Postgres SQLSTATE 23505 inside a raw-query error instead.
+ */
 export function isUniqueViolation(e: unknown): boolean {
-  return e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002';
+  if (e instanceof Prisma.PrismaClientKnownRequestError) {
+    if (e.code === 'P2002') return true;
+    const meta = e.meta as Record<string, unknown> | undefined;
+    if (meta && (meta.code === '23505' || String(meta.message ?? '').includes('23505'))) return true;
+    return /23505|unique constraint/i.test(e.message);
+  }
+  if (e && typeof e === 'object' && (e as { code?: unknown }).code === '23505') return true;
+  return false;
 }
 
 /** Map a P2002 on a Site write to the clean 409; any other error passes through unchanged. */

@@ -207,12 +207,13 @@ export const HELP_CONTENT: Record<HelpRole, RoleGuide> = {
       'You run the program for your organisation: set up the masters (vendors, users, Element types, outlets), configure capture rules, assign ad-hoc tasks, and watch progress through analytics and reports. You can also open the review and audit consoles.',
     topics: [
       {
-        title: 'Add outlets (bulk Excel upload)',
+        title: 'Add outlets (single entry or bulk Excel upload)',
         steps: [
           'Open “Outlets”.',
-          'Outlets are added by uploading an Excel file — there is no one-by-one add form.',
-          'Download the template, fill in each outlet with its location, and upload it.',
-          'Review the import summary — any rejected rows come back in an error file to fix and re-upload.',
+          'Click “New outlet”: use “Single entry” to add one outlet, or the “Bulk upload” tab to add many from Excel.',
+          'For a bulk upload, download the template, fill in each outlet with its location, and upload it.',
+          'Each file can have up to 25,000 rows and be up to 8 MB. Large files run in the background — you can leave the page and come back.',
+          'Check “Recent uploads” on the Outlets page for progress and the result (created / updated / skipped / errors), and download the report — fix any rejected rows and re-upload them.',
         ],
       },
       {
@@ -276,7 +277,7 @@ export const HELP_CONTENT: Record<HelpRole, RoleGuide> = {
         title: 'Manage masters and configuration',
         steps: [
           'Outlets, vendors, users, Element types, settings, manual tasks, analytics and reports all work as they do for a Client Admin.',
-          'Remember outlets are always added by bulk Excel upload, never a single-record form.',
+          'Outlets can be added one at a time (“New outlet” → Single entry) or in bulk from Excel (“New outlet” → Bulk upload).',
         ],
       },
       {

@@ -43,6 +43,7 @@ env:
   API_SERVICE: posm-api-prod
   FE_SERVICE: posm-frontend-prod
   MIGRATE_JOB: posm-migrate-prod
+  WORKER_JOB: posm-bulk-worker-prod
   MEDIA_BUCKET: posm-prod-files # informational: provisioned by Terraform, wired in the service env
 
 jobs:
@@ -126,9 +127,64 @@ jobs:
           gcloud run jobs update "$MIGRATE_JOB" --region "$REGION" --image "$API_IMAGE" --quiet
           gcloud run jobs execute "$MIGRATE_JOB" --region "$REGION" --wait
 
+      # Outlet bulk upload / deactivate worker — identical to deploy-staging.yml (see the comments
+      # there): built from the API service's own runtime config (SA, Cloud SQL, VPC, env, secrets).
+      - name: Deploy bulk worker job
+        run: |
+          set -euo pipefail
+          SVC="$(gcloud run services describe "$API_SERVICE" --region "$REGION" --format=json)"
+          SA="$(jq -r '.spec.template.spec.serviceAccountName // empty' <<<"$SVC")"
+          SQL="$(jq -r '.spec.template.metadata.annotations["run.googleapis.com/cloudsql-instances"] // empty' <<<"$SVC")"
+          NETIF="$(jq -r '.spec.template.metadata.annotations["run.googleapis.com/network-interfaces"] // empty' <<<"$SVC")"
+          EGRESS="$(jq -r '.spec.template.metadata.annotations["run.googleapis.com/vpc-access-egress"] // empty' <<<"$SVC")"
+          ENVV="$(jq -r '[.spec.template.spec.containers[0].env[]? | select(.value != null and .name != "BULK_WORKER_JOB") | "\(.name)=\(.value)"] | join("@@")' <<<"$SVC")"
+          SECRETS="$(jq -r '[.spec.template.spec.containers[0].env[]? | select(.valueFrom.secretKeyRef != null) | "\(.name)=\(.valueFrom.secretKeyRef.name):\(.valueFrom.secretKeyRef.key)"] | join(",")' <<<"$SVC")"
+          [ -n "$SA" ]  || { echo "::error::could not read the service account of $API_SERVICE"; exit 1; }
+          [ -n "$SQL" ] || { echo "::error::could not read the Cloud SQL instance of $API_SERVICE"; exit 1; }
+          ARGS=(--region "$REGION" --image "$API_IMAGE" --command node --args dist/bulk-worker.js
+                --service-account "$SA" --set-cloudsql-instances "$SQL"
+                --memory 1Gi --cpu 1 --tasks 1 --parallelism 1 --max-retries 0 --task-timeout 15m
+                --labels "app=gifsy-posm,env=prod,git-sha=${GIT_SHA::40}" --quiet)
+          [ -n "$ENVV" ] && ARGS+=(--set-env-vars "^@@^${ENVV}")
+          [ -n "$SECRETS" ] && ARGS+=(--set-secrets "$SECRETS")
+          if [ -n "$NETIF" ]; then
+            NET="$(jq -r '.[0].network // empty' <<<"$NETIF")"; SUBNET="$(jq -r '.[0].subnetwork // empty' <<<"$NETIF")"
+            ARGS+=(--network "$NET" --subnet "$SUBNET" --vpc-egress "${EGRESS:-private-ranges-only}")
+          fi
+          gcloud run jobs deploy "$WORKER_JOB" "${ARGS[@]}"
+
+      # GATE (identical to deploy-staging.yml): fail BEFORE the API/frontend roll if the API's SA may
+      # not start the worker with overrides — the old API + old frontend keep serving together.
+      - name: Verify the API may start the bulk worker (IAM gate)
+        run: |
+          set -uo pipefail
+          SA="$(gcloud run services describe "$API_SERVICE" --region "$REGION" --format='value(spec.template.spec.serviceAccountName)')"
+          [ -n "$SA" ] || { echo "::error::could not read the service account of $API_SERVICE"; exit 1; }
+          MEMBER="serviceAccount:${SA}"
+          ROLES='["roles/run.jobsExecutorWithOverrides","roles/run.developer","roles/run.admin","roles/owner","roles/editor"]'
+          gcloud run jobs add-iam-policy-binding "$WORKER_JOB" --region "$REGION" \
+            --member "$MEMBER" --role roles/run.jobsExecutorWithOverrides --quiet >/dev/null 2>&1 \
+            && echo "granted roles/run.jobsExecutorWithOverrides on $WORKER_JOB to $SA" \
+            || echo "deployer cannot set IAM on $WORKER_JOB (expected with run.developer) — checking existing grants"
+          count() { jq --arg m "$MEMBER" --argjson r "$ROLES" '[.bindings[]? | select(.role as $x | $r | index($x)) | .members[]? | select(. == $m)] | length'; }
+          JOB_HITS="$(gcloud run jobs get-iam-policy "$WORKER_JOB" --region "$REGION" --format=json | count)" || JOB_HITS=0
+          if PROJ_POLICY="$(gcloud projects get-iam-policy "$PROJECT_ID" --format=json 2>/dev/null)"; then
+            PROJ_HITS="$(count <<<"$PROJ_POLICY")"
+          else
+            PROJ_HITS=0; echo "::warning::deployer cannot read the project IAM policy — only the job-level policy was checked"
+          fi
+          echo "job-level grants: ${JOB_HITS:-0}, project-level grants: ${PROJ_HITS:-0}"
+          if [ "${JOB_HITS:-0}" -gt 0 ] || [ "${PROJ_HITS:-0}" -gt 0 ]; then
+            echo "OK: $SA may run $WORKER_JOB with overrides"; exit 0
+          fi
+          echo "::error::$SA cannot start $WORKER_JOB (needs roles/run.jobsExecutorWithOverrides). The deploy stops BEFORE the API/frontend roll — the old versions keep serving. Owner: run the one-time grant in docs/plans/ENVIRONMENTS.md section 3a, then re-run this workflow."
+          exit 1
+
       - name: Deploy API
         run: |
           gcloud run deploy "$API_SERVICE" --region "$REGION" --image "$API_IMAGE" \
+            --memory 1Gi \
+            --update-env-vars "BULK_WORKER_JOB=projects/${PROJECT_ID}/locations/${REGION}/jobs/${WORKER_JOB}" \
             --update-labels "git-sha=${GIT_SHA::40}" --quiet
 
       - name: Deploy frontend
@@ -165,6 +221,12 @@ jobs:
               echo "::error::$svc is serving $img, expected $want"; fail=1
             fi
           done
+          job_img="$(gcloud run jobs describe "$WORKER_JOB" --region "$REGION" --format='value(spec.template.spec.template.spec.containers[0].image)')"
+          echo "$WORKER_JOB -> image=$job_img"
+          echo "| $WORKER_JOB (job) | - | \`$job_img\` | - |" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$job_img" != "$API_IMAGE" ]; then
+            echo "::error::$WORKER_JOB runs $job_img, expected $API_IMAGE"; fail=1
+          fi
           echo "SERVING IMAGE SHA: ${GIT_SHA}"
           exit $fail
 

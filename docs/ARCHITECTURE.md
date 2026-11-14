@@ -173,6 +173,13 @@ columns stay camelCase.
 - **AsmReminderLog** — `@@unique([clientId, asmUserId, periodKey])`, guards the per-ASM pending-recce
   reminder (an IST-hour bucket); `Recce.lastRemindedAt` is the separate across-tick throttle.
 
+### Background jobs
+- **BulkJob** (`bulk_jobs`) — one outlet bulk upload / deactivate: `kind` SITE_UPLOAD|SITE_DEACTIVATE,
+  `status` QUEUED → RUNNING → SUCCEEDED|FAILED, file/report storage keys, counts (`created`, `updated`
+  [deactivate: deactivated], `skipped` [deactivate: already inactive], `errorCount`), `processedRows`,
+  `createdById`. Raw partial unique index `bulk_jobs_one_active_per_tenant` (clientId) WHERE status
+  IN (QUEUED, RUNNING) = ONE active outlet job per tenant across both kinds (§10).
+
 ### Enums
 `UserRole` (GIFSY_ADMIN, CLIENT_ADMIN, ASM, AUDITOR, VENDOR_HO, VENDOR_FIELD) · `AuditAction` (CREATE,
 UPDATE, DELETE, LOGIN, LOGOUT, APPROVE, REJECT, EXPORT, IMPORT) · `SiteStatus` (ACTIVE, INACTIVE) ·
@@ -286,8 +293,15 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
 | Route | Roles | Notes |
 |---|---|---|
 | `GET /sites` | all read roles | scoped list; non-admins pinned to ACTIVE; `pendingRecce` + rs/beat filters |
-| `GET /sites/bulk-upload/template`, `POST /sites/bulk-upload` | admin | 5 MB / 5000-row cap; new outlet **requires rs_code + beat**; blank-preserve updates; `gsb_allowed` Yes/No; a case-variant of an existing code UPDATES that outlet (stored code kept); in-file case-variants = duplicate row |
-| `GET/POST /sites/bulk-deactivate(/template)` | admin | bulk soft-delete via shared `performDeactivate` |
+| `GET /sites/bulk-upload/template`, `POST /sites/bulk-upload` | admin | **background job** (§10): `.xlsx` only (`.xls` → 400 "save as .xlsx"), 8 MB / 25,000-row cap → 400; **202 `{ jobId }`**; 409 (+`data.jobId`) while one runs. New outlet **requires rs_code + beat**; blank-preserve updates; `gsb_allowed` Yes/No; a case-variant of an existing code UPDATES that outlet (stored code kept); in-file case-variants = duplicate row |
+| `GET/POST /sites/bulk-deactivate(/template)` | admin | **background job**, same contract; set-based soft-delete with the same status change + per-site `DEACTIVATE` audit as `performDeactivate` |
+
+### `bulk-jobs` — background outlet bulk upload / deactivate (admin; tenant-scoped, cross-tenant id → 404)
+| Route | Notes |
+|---|---|
+| `GET /bulk-jobs/:id` | `{ id, kind, status, fileName, totalRows, processedRows, created, updated, skipped, errorCount, hasResult, errorMessage, createdAt, startedAt, finishedAt, createdByName }`; a job QUEUED > 3 min ("could not be started") or RUNNING > 15 min ("timed out") is persisted + returned FAILED |
+| `GET /bulk-jobs/:id/result` | the compressed report `.xlsx` (sheets `Errors` + `Imported`/`Deactivated`, same columns as the old base64 files); reports are kept **30 days** (bucket lifecycle on `bulk-jobs/`), then 404 |
+| `GET /bulk-jobs?kind=SITE_UPLOAD\|SITE_DEACTIVATE&limit=10` | `{ jobs }`, newest first (limit 1–50) |
 | `POST /sites`, `PATCH /sites/:id`, `POST /sites/:id/deactivate` | admin | create/update/soft-delete (un-assumed GIFSY_ADMIN refused); code trimmed, case-insensitive clash → 409 |
 | `GET /sites/filter-options/{rs-codes,beats}` | admin + VENDOR_FIELD | dependent dropdowns |
 | `GET /sites/lookup?outletId=` | admin + VENDOR_FIELD | case-insensitive, trimmed Outlet-ID resolution (manual-recce prefill) |
@@ -373,8 +387,12 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
   can't both win. The transition and its `AuditLog` row commit in one `$transaction`.
 - **Idempotency ledgers.** `EmailDigestLog` (once-per-day digests) and `AsmReminderLog` (per-ASM-hour
   reminders) make the cron jobs safe to re-run.
-- **Bulk upload** runs in one `$transaction` with an `IMPORT` audit row; a per-row failure becomes an error
-  row (the rest of the batch still commits), reported back as a downloadable error xlsx.
+- **Outlet bulk upload / deactivate** (background job, §10): invalid ROWS become report rows; the valid
+  rows + the `IMPORT` audit row are saved in ONE all-or-nothing transaction (a DB failure saves nothing
+  and fails the job). ONE active outlet job per tenant across both kinds (partial unique index → 409
+  naming what is running + its `jobId`); the worker claims
+  `QUEUED → RUNNING` status-guarded, so a duplicate execution is a no-op. (The **user** bulk upload is
+  still synchronous: one `$transaction` with an `IMPORT` audit row.)
 - **Export scoping** reuses the exact read `where`, so a download can never exceed the on-screen scope
   (fail-closed xlsx/pptx streams).
 
@@ -397,7 +415,24 @@ bulk-deactivate. Rules that matter:
 - **New outlet requires `rs_code` + `beat`**; `gsb_allowed` parses Yes/No (blank ⇒ false).
 - **User upsert keys on `(clientId, email)`**, email required; an existing login updates only
   name/phone/promoter/password. (An older plan described a phone-keyed upload — that is superseded.)
-- 5 MB / 5000-row caps; every import writes an `IMPORT` audit row.
+- Users: 5 MB / 5000-row caps, synchronous. Every import writes an `IMPORT` audit row.
+- **Outlets: a background job** ([plans/OUTLET-UPLOAD-BACKGROUND-JOB-PLAN.md](plans/OUTLET-UPLOAD-BACKGROUND-JOB-PLAN.md);
+  module `api/src/bulk-jobs/`). `POST /sites/bulk-upload|bulk-deactivate` validates (`.xlsx`, ≤ 8 MB,
+  required columns, ≤ 25,000 rows via a streamed count), stores the file at
+  `bulk-jobs/<clientId>/<jobId>.xlsx`, creates a `BulkJob` (QUEUED) and returns 202 `{ jobId }`. The
+  worker — Cloud Run Job `posm-bulk-worker-<env>` (`node dist/bulk-worker.js`, started per job via the
+  Cloud Run Admin API with `BULK_JOB_ID`; **in-process** when `BULK_WORKER_JOB` is unset, i.e. local) —
+  streams the sheet (ExcelJS, blank rows skipped, stops at row 25,001), resolves existing codes / vendors
+  / ASMs with one batched query each, applies the same row rules and messages as before, and saves in
+  ONE transaction: new outlets via `INSERT … SELECT FROM unnest(arrays)` with app-generated cuids
+  (`common/cuid.ts`, Prisma's cuid-v1 format), existing ones via `UPDATE … FROM unnest(arrays)` where a
+  blank cell travels as NULL and `COALESCE` keeps the stored value. Progress (`processedRows`) every
+  1,000 rows; the report — built from what the save ACTUALLY did (e.g. an outlet deactivated by
+  someone else meanwhile is "Already inactive") — is written compressed inside the save transaction.
+  Report row numbers are the real sheet rows. `.xls` → 400 "save as .xlsx"; an encrypted/password
+  workbook → 400. **Retention:** the input file is deleted when the job finishes; reports live under
+  `bulk-jobs/` and are deleted after 30 days by the bucket lifecycle rule. API memory 1 GiB.
+  Ops: [plans/ENVIRONMENTS.md §3a](plans/ENVIRONMENTS.md).
 
 ---
 

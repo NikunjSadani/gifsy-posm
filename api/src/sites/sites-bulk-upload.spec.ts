@@ -1,27 +1,25 @@
 import * as XLSX from 'xlsx';
-import { ConflictException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { SitesService } from './sites.service';
+import { SiteBulkEngine, BulkEngineInput } from '../bulk-jobs/site-bulk.engine';
+import { BulkInputError } from '../bulk-jobs/xlsx-stream-reader';
 import { SITE_UPLOAD_HEADERS } from './sites.constants';
-import type { JwtPayload } from '../common/decorators/current-user.decorator';
+import { isCuid } from '../common/cuid';
 import type { PrismaService } from '../prisma/prisma.service';
 
 /**
- * Wave-1 bulk-upload proof: bad rows are rejected with a correct, CSV-injection-safe
- * error file; good rows are upserted inside a transaction with an ingestion audit entry.
- *
- * Rows are built from a partial record keyed by column name (so a template re-order never
- * breaks a positional array) and emitted in the canonical SITE_UPLOAD_HEADERS order. The
- * template dropped `phone` + `asm_phone` and gained `rs_name`, `pincode`, `asm_email`,
- * `gsb_allowed` — the specs below exercise the new contract.
+ * Outlet BULK UPLOAD — background-job engine (bulk-jobs/site-bulk.engine.ts). Ported from the old
+ * synchronous SitesService.bulkUpload spec: the SAME validation, messages and report columns, now
+ * proven against the set-based save (one INSERT … unnest for new rows, one UPDATE … FROM unnest for
+ * existing rows — a NULL value = blank cell = keep the stored value) inside ONE transaction.
  */
 
 type Row = Record<string, string | number>;
 
-function buildXlsxBuffer(dataRows: Row[], headers: readonly string[] = SITE_UPLOAD_HEADERS): Buffer {
-  const aoa = [
+function buildXlsxBuffer(dataRows: Row[], headers: readonly string[] = SITE_UPLOAD_HEADERS, trailingBlank = 0): Buffer {
+  const aoa: unknown[][] = [
     [...headers],
     ...dataRows.map((r) => headers.map((h) => (r[h] ?? '') as string | number)),
+    ...Array.from({ length: trailingBlank }, () => headers.map(() => '')),
   ];
   const ws = XLSX.utils.aoa_to_sheet(aoa);
   const wb = XLSX.utils.book_new();
@@ -29,94 +27,87 @@ function buildXlsxBuffer(dataRows: Row[], headers: readonly string[] = SITE_UPLO
   return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
 }
 
-function readErrorFile(base64: string): string[][] {
-  const buf = Buffer.from(base64, 'base64');
-  const wb = XLSX.read(buf, { type: 'buffer' });
-  const ws = wb.Sheets[wb.SheetNames[0]];
+function readSheet(report: Buffer, name: string): string[][] {
+  const wb = XLSX.read(report, { type: 'buffer' });
+  const ws = wb.Sheets[name];
+  if (!ws) return [];
   return XLSX.utils.sheet_to_json<string[]>(ws, { header: 1, defval: '', raw: false }) as string[][];
 }
 
-const admin: JwtPayload = {
-  sub: 'admin1', role: 'CLIENT_ADMIN', clientId: 'c1', phone: '9800000000', name: 'Admin',
-};
+const INSERT_COLS = ['id', 'code', 'name', 'lat', 'lng', 'region', 'state', 'cluster', 'town', 'rsCode',
+  'rsName', 'asmIdCode', 'beatName', 'channel', 'address', 'pincode', 'vendorId', 'asmUserId',
+  'gsbAllowed', 'status'] as const;
+const UPDATE_COLS = ['id', 'name', 'lat', 'lng', 'region', 'state', 'cluster', 'town', 'rsCode', 'rsName',
+  'asmIdCode', 'beatName', 'channel', 'address', 'pincode', 'vendorId', 'asmUserId', 'gsbAllowed',
+  'status'] as const;
 
-/**
- * `existingCodes` controls the create-vs-update classification (the mandatory-RS/Beat rule only
- * applies to rows whose code does NOT already exist). Default 'all' makes every uploaded code an
- * EXISTING outlet (an UPDATE), so the blank-preserve update path is exercised unchanged; pass `[]`
- * (or a subset) to treat rows as NEW.
- */
-function makePrisma(opts: { existingCodes?: string[] | 'all' } = {}) {
-  const existingCodes = opts.existingCodes ?? 'all';
-  const upsert = jest.fn().mockImplementation((args) => ({ __upsert: args }));
-  const auditCreate = jest.fn().mockResolvedValue({});
-  const $transaction = jest.fn().mockResolvedValue([]);
-  // Reflects which of the queried codes already exist in the tenant (the create-vs-update probe).
-  // The exact lower("code") raw lookup (common/outlet-code): bound values = [clientId, ...codes];
-  // answers with the STORED code, which may differ in case from the queried one.
-  const siteRaw = jest.fn().mockImplementation((q: Prisma.Sql) => {
-    const queried = (q.values as string[]).slice(1);
-    const exist = existingCodes === 'all' ? queried : existingCodes;
-    const qKeys = queried.map((c) => c.toLowerCase());
-    return Promise.resolve(
-      exist.filter((c) => qKeys.includes(c.toLowerCase())).map((code) => ({ id: `id-${code}`, code })),
-    );
-  });
-  const vendorFindUnique = jest.fn().mockImplementation(({ where }) =>
-    where.clientId_code.code === 'VC1' ? Promise.resolve({ id: 'v1' }) : Promise.resolve(null),
-  );
-  // Users are stored with a normalized (trim + lower-cased) email; the service normalizes the
-  // sheet's asm_email cell before this lookup. 'asm@kw.in' → an ASM; 'field@kw.in' → a non-ASM.
-  const userFindUnique = jest.fn().mockImplementation(({ where }) => {
-    const email = where.clientId_email.email;
-    if (email === 'asm@kw.in') return Promise.resolve({ id: 'asm1', role: 'ASM' });
-    if (email === 'field@kw.in') return Promise.resolve({ id: 'u2', role: 'VENDOR_FIELD' });
-    return Promise.resolve(null);
-  });
-  const prisma = {
-    $queryRaw: siteRaw,
-    site: { upsert },
-    vendor: { findUnique: vendorFindUnique },
-    user: { findUnique: userFindUnique },
-    auditLog: { create: auditCreate },
-    $transaction,
-  } as unknown as PrismaService;
-  return { prisma, upsert, auditCreate, $transaction, siteRaw, userFindUnique };
+/** Decode the bound unnest arrays of an INSERT/UPDATE into row objects. */
+function decode(sql: Prisma.Sql, cols: readonly string[], offset: number): Array<Record<string, string | null>> {
+  const arrays = (sql.values as unknown[]).slice(offset, offset + cols.length) as Array<Array<string | null>>;
+  return arrays[0].map((_, i) => Object.fromEntries(cols.map((c, k) => [c, arrays[k][i]])));
 }
 
-describe('SitesService.bulkUpload', () => {
-  it('accepts a good row, rejects bad rows, and returns a sanitised error file', async () => {
-    const { prisma, upsert, $transaction } = makePrisma();
-    const svc = new SitesService(prisma);
+function makePrisma(opts: { existing?: Array<{ id: string; code: string }> } = {}) {
+  const existing = opts.existing ?? [];
+  const lookup = jest.fn().mockImplementation((q: Prisma.Sql) => {
+    const keys = ((q.values as unknown[])[1] as string[]).map((c) => c.toLowerCase());
+    return Promise.resolve(existing.filter((s) => keys.includes(s.code.toLowerCase())));
+  });
+  const vendorFindMany = jest.fn().mockImplementation(({ where }) =>
+    Promise.resolve((where.code.in as string[]).includes('VC1') ? [{ id: 'v1', code: 'VC1' }] : []));
+  const userFindMany = jest.fn().mockImplementation(({ where }) => {
+    const all = [
+      { id: 'asm1', email: 'asm@kw.in', role: 'ASM' },
+      { id: 'u2', email: 'field@kw.in', role: 'VENDOR_FIELD' },
+    ];
+    return Promise.resolve(all.filter((u) => (where.email.in as string[]).includes(u.email)));
+  });
+  const executeRaw = jest.fn().mockResolvedValue(1);
+  const auditCreate = jest.fn().mockResolvedValue({});
+  const tx = { $executeRaw: executeRaw, $queryRaw: jest.fn(), auditLog: { create: auditCreate } };
+  const $transaction = jest.fn().mockImplementation(async (fn: (t: unknown) => Promise<unknown>) => fn(tx));
+  const prisma = {
+    $queryRaw: lookup,
+    vendor: { findMany: vendorFindMany },
+    user: { findMany: userFindMany },
+    $transaction,
+  } as unknown as PrismaService;
+  const statements = () => executeRaw.mock.calls.map((c) => c[0] as Prisma.Sql);
+  const inserts = () => statements().filter((s) => s.text.trim().startsWith('INSERT'))
+    .flatMap((s) => decode(s, INSERT_COLS, 1));
+  const updates = () => statements().filter((s) => s.text.trim().startsWith('UPDATE'))
+    .flatMap((s) => decode(s, UPDATE_COLS, 0));
+  return { prisma, lookup, vendorFindMany, userFindMany, executeRaw, auditCreate, $transaction, inserts, updates };
+}
 
-    const buffer = buildXlsxBuffer([
-      // good: resolves vendor VC1 + ASM email (an existing code → UPDATE, so RS/Beat not required)
+const input = (buffer: Buffer, over: Partial<BulkEngineInput> = {}): BulkEngineInput => ({
+  jobId: 'job1', clientId: 'c1', actorId: 'admin1', fileName: 'sites.xlsx', buffer, ...over,
+});
+
+/** prepare + commit → the FINAL outcome, plus totalRows. */
+async function run(m: ReturnType<typeof makePrisma>, buffer: Buffer) {
+  const prepared = await new SiteBulkEngine(m.prisma).prepareUpload(input(buffer));
+  const outcome = await prepared.commit();
+  return { totalRows: prepared.totalRows, ...outcome };
+}
+
+describe('SiteBulkEngine.prepareUpload (outlet bulk upload job)', () => {
+  it('accepts a good row, rejects bad rows, and writes a sanitised Errors sheet (same columns as before)', async () => {
+    const m = makePrisma({
+      existing: [{ id: 'sA1', code: 'A1' }, { id: 'sA2', code: 'A2' }, { id: 'sA3', code: 'A3' }],
+    });
+    const res = await run(m, buildXlsxBuffer([
       { code: 'A1', name: 'Alpha', lat: 12.9, lng: 77.6, town: 'Town1', rs_code: 'RS1', vendor_code: 'VC1', asm_email: 'asm@kw.in', status: 'ACTIVE' },
-      // bad: missing code
       { name: 'NoCode' },
-      // bad: lat out of range
       { code: 'A2', name: 'Beta', lat: 999, lng: 77 },
-      // bad: invalid status; malicious name must be neutralised in the error echo
       { code: 'A3', name: "=cmd|'/c calc'!A1", status: 'BOGUS' },
-    ]);
-
-    const file = { originalname: 'sites.xlsx', buffer } as Express.Multer.File;
-    const res = await svc.bulkUpload(admin, file);
-
-    expect(res.rowCount).toBe(4);
-    expect(res.successCount).toBe(1);
+    ]));
+    expect(res.totalRows).toBe(4);
+    expect(res.updated).toBe(1);
+    expect(res.created).toBe(0);
     expect(res.errorCount).toBe(3);
-    expect(res.batchId).toBeTruthy();
-    expect(res.errorFileBase64).toBeTruthy();
 
-    // One upsert (the good row) + one audit entry ran in the transaction.
-    expect(upsert).toHaveBeenCalledTimes(1);
-    expect(upsert.mock.calls[0][0].where).toEqual({ clientId_code: { clientId: 'c1', code: 'A1' } });
-    expect($transaction).toHaveBeenCalledTimes(1);
-    expect($transaction.mock.calls[0][0]).toHaveLength(2); // 1 upsert + 1 audit
-
-    const rows = readErrorFile(res.errorFileBase64 as string);
-    // header + 3 error rows — mirrors the NEW template columns.
+    const rows = readSheet(res.report, 'Errors');
     expect(rows[0]).toEqual([
       'row_number', 'code', 'name', 'lat', 'lng',
       'region', 'state', 'cluster', 'town', 'rs_code', 'rs_name', 'asm_id',
@@ -127,443 +118,276 @@ describe('SitesService.bulkUpload', () => {
     expect(remarks[0]).toMatch(/code is required/i);
     expect(remarks[1]).toMatch(/lat/i);
     expect(remarks[2]).toMatch(/status/i);
+    expect(rows[1][0]).toBe('3');
+    expect(rows[3][0]).toBe('5');
+    expect(rows.find((r) => r[0] === '5')![2]).toBe("'=cmd|'/c calc'!A1");
 
-    // Row numbers echo the spreadsheet rows (header = row 1).
-    expect(rows[1][0]).toBe('3'); // missing-code row was the 2nd data row → sheet row 3
-    expect(rows[3][0]).toBe('5'); // status row → sheet row 5
-
-    // CSV-injection neutralisation: the malicious name is prefixed with an apostrophe.
-    const statusRow = rows.find((r) => r[0] === '5')!;
-    expect(statusRow[2]).toBe("'=cmd|'/c calc'!A1");
+    // The good row is an UPDATE of the stored outlet, with every filled cell written.
+    expect(m.updates()).toEqual([expect.objectContaining({
+      id: 'sA1', name: 'Alpha', lat: '12.9', lng: '77.6', town: 'Town1', rsCode: 'RS1',
+      vendorId: 'v1', asmUserId: 'asm1', status: 'ACTIVE',
+    })]);
+    // ONE transaction, with a raised timeout, + the batch IMPORT audit inside it.
+    expect(m.$transaction).toHaveBeenCalledTimes(1);
+    expect(m.$transaction.mock.calls[0][1].timeout).toBeGreaterThanOrEqual(60_000);
+    expect(m.auditCreate).toHaveBeenCalledTimes(1);
+    expect(m.auditCreate.mock.calls[0][0].data).toMatchObject({
+      action: 'IMPORT', entityType: 'SITE', entityId: 'job1', actorId: 'admin1',
+      metadata: { event: 'SITE_BULK_UPLOAD', clientId: 'c1', fileName: 'sites.xlsx', rowCount: 4, successCount: 1, errorCount: 3 },
+    });
   });
 
-  it('success file: a mixed batch lists each imported row with its Created / Updated action', async () => {
-    // UPD1 already exists (→ Updated); NEW1 does not (→ Created, so it must carry rs_code + beat_name).
-    const { prisma, upsert } = makePrisma({ existingCodes: ['UPD1'] });
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([
+  it('report: a mixed batch lists each imported row as Created / Updated', async () => {
+    const m = makePrisma({ existing: [{ id: 'sU', code: 'UPD1' }] });
+    const res = await run(m, buildXlsxBuffer([
       { code: 'UPD1', name: 'Updated Outlet' },
       { code: 'NEW1', name: 'New Outlet', rs_code: 'RS1', beat_name: 'Beat 1' },
-    ]);
-    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(res.successCount).toBe(2);
-    expect(res.errorCount).toBe(0);
-    expect(upsert).toHaveBeenCalledTimes(2);
-    expect(res.successFileBase64).toBeTruthy();
-
-    const rows = readErrorFile(res.successFileBase64 as string);
+    ]));
+    expect(res).toMatchObject({ created: 1, updated: 1, errorCount: 0 });
+    const rows = readSheet(res.report, 'Imported');
     expect(rows[0]).toEqual(['code', 'name', 'action']);
     const byCode = new Map(rows.slice(1).map((r) => [r[0], r[2]]));
     expect(byCode.get('UPD1')).toBe('Updated');
     expect(byCode.get('NEW1')).toBe('Created');
+    expect(readSheet(res.report, 'Errors')).toEqual([]); // no Errors sheet when nothing was rejected
   });
 
-  it('success file: an all-error batch yields successFileBase64: null', async () => {
-    const { prisma, upsert } = makePrisma({ existingCodes: [] });
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([{ name: 'NoCode' }]); // missing code → rejected
-    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(res.successCount).toBe(0);
+  it('report is written COMPRESSED (zip entries deflated, not stored) and is far smaller than a stored one', async () => {
+    const m = makePrisma();
+    const many = Array.from({ length: 2000 }, (_, i) => ({ name: `N${i} ${'x'.repeat(100)}` })); // all rejected
+    const res = await run(m, buildXlsxBuffer(many));
+    expect(res.errorCount).toBe(2000);
+    // ZIP local file header: bytes 8-9 = compression method (8 = deflate, 0 = store).
+    expect(res.report.readUInt16LE(8)).toBe(8);
+    const stored = XLSX.write(XLSX.read(res.report, { type: 'buffer' }), { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+    expect(res.report.length).toBeLessThan(stored.length / 2);
+    // Builds + re-encodes a 2,000-row workbook: ~1 s alone, but slower under full-suite load.
+  }, 30000);
+
+  it('an all-error batch writes no outlet but still records the IMPORT audit', async () => {
+    const m = makePrisma();
+    const res = await run(m, buildXlsxBuffer([{ name: 'NoCode' }]));
+    expect(res).toMatchObject({ created: 0, updated: 0, errorCount: 1 });
+    expect(m.executeRaw).not.toHaveBeenCalled();
+    expect(m.auditCreate).toHaveBeenCalledTimes(1);
+    expect(readSheet(res.report, 'Imported')).toEqual([]);
+  });
+
+  it('rejects an unknown vendor code (ONE batched vendor lookup for the whole sheet)', async () => {
+    const m = makePrisma({ existing: [{ id: 's1', code: 'B1' }, { id: 's2', code: 'B2' }] });
+    const res = await run(m, buildXlsxBuffer([
+      { code: 'B1', name: 'Beta', vendor_code: 'NOPE' },
+      { code: 'B2', name: 'Gamma', vendor_code: 'VC1' },
+    ]));
     expect(res.errorCount).toBe(1);
-    expect(res.successFileBase64).toBeNull();
-    expect(upsert).not.toHaveBeenCalled();
+    expect(m.vendorFindMany).toHaveBeenCalledTimes(1);
+    expect(m.vendorFindMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', code: { in: ['NOPE', 'VC1'] } });
+    expect(readSheet(res.report, 'Errors')[1].at(-1)).toMatch(/vendor code .* not found/i);
   });
 
-  it('rejects an unknown vendor code with a per-row error', async () => {
-    const { prisma } = makePrisma();
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([{ code: 'B1', name: 'Beta', vendor_code: 'NOPE' }]);
-    const res = await svc.bulkUpload(
-      admin,
-      { originalname: 'x.xlsx', buffer } as Express.Multer.File,
-    );
-    expect(res.successCount).toBe(0);
-    expect(res.errorCount).toBe(1);
-    const remarks = readErrorFile(res.errorFileBase64 as string).slice(1).map((r) => r[r.length - 1]);
-    expect(remarks[0]).toMatch(/vendor code .* not found/i);
+  it('rejects a within-file duplicate code (case-insensitive)', async () => {
+    const m = makePrisma({ existing: [{ id: 's1', code: 'DUP' }] });
+    const res = await run(m, buildXlsxBuffer([{ code: 'DUP', name: 'First' }, { code: 'dup', name: 'Second' }]));
+    expect(res).toMatchObject({ updated: 1, errorCount: 1 });
+    expect(readSheet(res.report, 'Errors')[1].at(-1)).toMatch(/duplicate code/i);
   });
 
-  it('rejects a within-file duplicate code', async () => {
-    const { prisma } = makePrisma();
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([
-      { code: 'DUP', name: 'First' },
-      { code: 'dup', name: 'Second' },
-    ]);
-    const res = await svc.bulkUpload(
-      admin,
-      { originalname: 'x.xlsx', buffer } as Express.Multer.File,
-    );
-    expect(res.successCount).toBe(1);
-    expect(res.errorCount).toBe(1);
-    const remarks = readErrorFile(res.errorFileBase64 as string).slice(1).map((r) => r[r.length - 1]);
-    expect(remarks[0]).toMatch(/duplicate code/i);
+  it('a case-variant of an EXISTING code (" upd1 " vs stored "UPD1") UPDATES that outlet by id — never a 2nd outlet', async () => {
+    const m = makePrisma({ existing: [{ id: 'sU', code: 'UPD1' }] });
+    const res = await run(m, buildXlsxBuffer([{ code: ' upd1 ', name: 'Renamed' }]));
+    // ONE tenant-pinned lookup, codes trimmed + bound as a single array.
+    expect(m.lookup).toHaveBeenCalledTimes(1);
+    expect((m.lookup.mock.calls[0][0] as Prisma.Sql).values).toEqual(['c1', ['upd1']]);
+    expect(res.updated).toBe(1);
+    expect(m.inserts()).toEqual([]);
+    expect(m.updates()[0]).toMatchObject({ id: 'sU', name: 'Renamed' });
   });
 
-  // ── Outlet IDs are case-insensitive + trimmed ────────────────────────────────────
-  it('a case-variant of an EXISTING code ("upd1" vs stored "UPD1") is an UPDATE of that outlet, never a 2nd outlet', async () => {
-    const { prisma, upsert, siteRaw } = makePrisma({ existingCodes: ['UPD1'] });
-    const svc = new SitesService(prisma);
-    // No rs_code/beat_name: allowed only because it resolves to an existing outlet (UPDATE).
-    const buffer = buildXlsxBuffer([{ code: ' upd1 ', name: 'Renamed' }]);
-    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    // ONE tenant-pinned exact lower() lookup for the whole sheet, values bound (trimmed).
-    expect(siteRaw).toHaveBeenCalledTimes(1);
-    expect((siteRaw.mock.calls[0][0] as Prisma.Sql).values).toEqual(['c1', 'upd1']);
-    expect(res.successCount).toBe(1);
-    expect(res.errorCount).toBe(0);
-    // Upserts against the STORED code → hits the existing row; the stored code is not rewritten.
-    expect(upsert.mock.calls[0][0].where).toEqual({ clientId_code: { clientId: 'c1', code: 'UPD1' } });
-    expect(upsert.mock.calls[0][0].update).toEqual({ name: 'Renamed' });
-    const rows = readErrorFile(res.successFileBase64 as string);
-    expect(rows[1][2]).toBe('Updated');
-  });
-
-  it('a P2002 from the case-insensitive unique (concurrent create) → clean 409, not a 500', async () => {
-    const { prisma, $transaction } = makePrisma({ existingCodes: [] });
-    $transaction.mockRejectedValueOnce(
-      new Prisma.PrismaClientKnownRequestError('unique', { code: 'P2002', clientVersion: 'x' }),
-    );
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([{ code: 'K1', name: 'N', rs_code: 'RS1', beat_name: 'B1' }]);
-    await expect(
-      svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File),
-    ).rejects.toThrow(new ConflictException('An outlet with this Outlet ID already exists.'));
-  });
-
-  it('a NEW row whose code uses the reserved "MAN-" prefix (any case / padding) is a per-row error', async () => {
-    const { prisma, upsert } = makePrisma({ existingCodes: [] });
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([
+  it('a NEW row using the reserved "MAN-" prefix (any case / padding) is a per-row error', async () => {
+    const m = makePrisma();
+    const res = await run(m, buildXlsxBuffer([
       { code: 'MAN-1', name: 'A', rs_code: 'RS1', beat_name: 'B1' },
       { code: 'man-2', name: 'B', rs_code: 'RS1', beat_name: 'B1' },
       { code: ' Man-3 ', name: 'C', rs_code: 'RS1', beat_name: 'B1' },
-    ]);
-    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(res.successCount).toBe(0);
-    expect(res.errorCount).toBe(3);
-    expect(upsert).not.toHaveBeenCalled();
-    const remarks = readErrorFile(res.errorFileBase64 as string).slice(1).map((r) => r[r.length - 1]);
-    for (const r of remarks) expect(r).toMatch(/reserved prefix "MAN-"/);
+    ]));
+    expect(res).toMatchObject({ created: 0, errorCount: 3 });
+    for (const r of readSheet(res.report, 'Errors').slice(1)) expect(r.at(-1)).toMatch(/reserved prefix "MAN-"/);
   });
 
-  it('a row matching an EXISTING provisional "MAN-…" outlet is an UPDATE (not refused, code not rewritten)', async () => {
-    const { prisma, upsert } = makePrisma({ existingCodes: ['MAN-abc'] });
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([{ code: 'man-abc', name: 'Fixed name' }]);
-    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(res.successCount).toBe(1);
-    expect(upsert.mock.calls[0][0].where).toEqual({ clientId_code: { clientId: 'c1', code: 'MAN-abc' } });
+  it('a row matching an EXISTING provisional "MAN-…" outlet is an UPDATE (not refused)', async () => {
+    const m = makePrisma({ existing: [{ id: 'sP', code: 'MAN-abc' }] });
+    const res = await run(m, buildXlsxBuffer([{ code: 'man-abc', name: 'Fixed name' }]));
+    expect(res.updated).toBe(1);
+    expect(m.updates()[0].id).toBe('sP');
   });
 
-  it('codes with \\ % _ and a trailing \\ resolve exactly (bound verbatim, no wildcard): only real matches UPDATE', async () => {
-    const { prisma, upsert, siteRaw } = makePrisma({ existingCodes: ['A\\1', 'B%'] });
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([
-      { code: 'a\\1', name: 'x' },                                     // existing (case-variant) → UPDATE
-      { code: 'b%', name: 'y' },                                       // existing → UPDATE
-      { code: 'C_1', name: 'z', rs_code: 'RS1', beat_name: 'B1' },     // new
-      { code: 'D1\\', name: 'w', rs_code: 'RS1', beat_name: 'B1' },    // new, trailing backslash
-    ]);
-    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(res.successCount).toBe(4);
-    expect((siteRaw.mock.calls[0][0] as Prisma.Sql).values).toEqual(['c1', 'a\\1', 'b%', 'C_1', 'D1\\']);
-    expect(upsert.mock.calls.map((c) => c[0].where.clientId_code.code)).toEqual(['A\\1', 'B%', 'C_1', 'D1\\']);
+  it('NEW rows: app-generated cuid ids, stored code trimmed (casing kept), defaults gsbAllowed/status via NULL', async () => {
+    const m = makePrisma();
+    await run(m, buildXlsxBuffer([{ code: ' new9 ', name: 'N', rs_code: 'RS1', beat_name: 'B1' }]));
+    const [ins] = m.inserts();
+    expect(isCuid(ins.id)).toBe(true);
+    expect(ins).toMatchObject({ code: 'new9', name: 'N', rsCode: 'RS1', beatName: 'B1', gsbAllowed: null, status: null, lat: null, vendorId: null });
+    // NULL gsbAllowed/status on INSERT → the SQL defaults (false / ACTIVE).
+    const sql = m.executeRaw.mock.calls[0][0] as Prisma.Sql;
+    expect(sql.text).toContain('COALESCE(v."gsbAllowed"::boolean, false)');
+    expect(sql.text).toContain(`COALESCE(v."status", 'ACTIVE')::"SiteStatus"`);
+    expect((sql.values as unknown[])[0]).toBe('c1'); // tenant bound, never from the sheet
   });
 
-  it('a case-variant of a NEW code is still a NEW outlet only when no case-insensitive match exists', async () => {
-    const { prisma, upsert } = makePrisma({ existingCodes: [] });
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([{ code: 'new9', name: 'N', rs_code: 'RS1', beat_name: 'B1' }]);
-    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(res.successCount).toBe(1);
-    expect(upsert.mock.calls[0][0].where).toEqual({ clientId_code: { clientId: 'c1', code: 'new9' } });
-    expect(upsert.mock.calls[0][0].create).toMatchObject({ code: 'new9' });
-  });
-
-  it('throws when a required column is missing', async () => {
-    const { prisma } = makePrisma();
-    const svc = new SitesService(prisma);
-    // No `name` column.
+  it('throws a BulkInputError when a required column is missing', async () => {
+    const m = makePrisma();
     const ws = XLSX.utils.aoa_to_sheet([['code'], ['A1']]);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Sites');
     const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
-    await expect(
-      svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File),
-    ).rejects.toThrow(/Missing required columns/i);
+    await expect(new SiteBulkEngine(m.prisma).prepareUpload(input(buffer)))
+      .rejects.toThrow(new BulkInputError('Missing required columns: name. Please use the downloaded template.'));
   });
 
-  // ── F2 — row cap ───────────────────────────────────────────────────────────────
-  it('F2: rejects an upload exceeding the 5000-row cap (before any per-row work)', async () => {
-    const { prisma, upsert } = makePrisma();
-    const svc = new SitesService(prisma);
-    const many = Array.from({ length: 5001 }, (_, i) => ({ code: `C${i}`, name: `N${i}` }));
-    const buffer = buildXlsxBuffer(many);
-    await expect(
-      svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File),
-    ).rejects.toThrow(/Too many rows/i);
-    expect(upsert).not.toHaveBeenCalled();
+  it('25,001 data rows → BulkInputError "Too many rows" before ANY DB work', async () => {
+    const m = makePrisma();
+    const many = Array.from({ length: 25_001 }, (_, i) => ({ code: `C${i}`, name: `N${i}` }));
+    const buffer = buildXlsxBuffer(many, ['code', 'name']);
+    await expect(new SiteBulkEngine(m.prisma).prepareUpload(input(buffer))).rejects.toThrow(/Too many rows.*25,000/);
+    expect(m.lookup).not.toHaveBeenCalled();
+    expect(m.$transaction).not.toHaveBeenCalled();
+  }, 60_000);
+
+  it('trailing blank (formatted, empty) rows are ignored — not counted, not rejected', async () => {
+    const m = makePrisma();
+    const res = await run(m, buildXlsxBuffer(
+      [{ code: 'N1', name: 'A', rs_code: 'RS1', beat_name: 'B1' }], SITE_UPLOAD_HEADERS, 500,
+    ));
+    expect(res.totalRows).toBe(1);
+    expect(res).toMatchObject({ created: 1, errorCount: 0 });
   });
 
-  // ── F3 — a blank cell must PRESERVE the existing value on UPDATE ─────────────────
-  it('F3: a blank cell leaves the existing value unchanged on UPDATE (only name written)', async () => {
-    const { prisma, upsert } = makePrisma();
-    const svc = new SitesService(prisma);
-    // code + name present; every optional cell blank.
-    const buffer = buildXlsxBuffer([{ code: 'EXIST', name: 'New Name' }]);
-    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(res.successCount).toBe(1);
-    // UPDATE writes ONLY name — no lat/lng/town/rsCode/rsName/pincode/vendorId/asmUserId/gsbAllowed/
-    // status keys, so a blank cell can never null-out (or flip) an existing value.
-    expect(upsert.mock.calls[0][0].update).toEqual({ name: 'New Name' });
-    // CREATE (first-insert branch) carries the full nullable payload + defaults (gsbAllowed false).
-    expect(upsert.mock.calls[0][0].create).toMatchObject({
-      code: 'EXIST', name: 'New Name', lat: null, lng: null,
-      town: null, rsCode: null, rsName: null, pincode: null,
-      vendorId: null, asmUserId: null, gsbAllowed: false, status: 'ACTIVE',
-    });
-    // `phone` is no longer written by the parser (it is not part of the template).
-    expect(upsert.mock.calls[0][0].create).not.toHaveProperty('phone');
+  it('F3: a blank cell leaves the stored value unchanged on UPDATE (travels as NULL → COALESCE keeps it)', async () => {
+    const m = makePrisma({ existing: [{ id: 'sE', code: 'EXIST' }] });
+    await run(m, buildXlsxBuffer([{ code: 'EXIST', name: 'New Name' }]));
+    const [u] = m.updates();
+    expect(u.name).toBe('New Name');
+    for (const k of UPDATE_COLS.filter((c) => c !== 'id' && c !== 'name')) expect(u[k]).toBeNull();
+    const sql = m.executeRaw.mock.calls[0][0] as Prisma.Sql;
+    expect(sql.text).toContain('"vendorId" = COALESCE(v."vendorId", s."vendorId")');
+    expect(sql.text).toContain('"gsbAllowed" = COALESCE(v."gsbAllowed"::boolean, s."gsbAllowed")');
+    expect(sql.text).toContain('s."clientId" = $'); // tenant-pinned update
   });
 
   it('F3: a NON-empty cell IS written on UPDATE (incl. rsName/pincode/gsbAllowed/asmUserId-from-email)', async () => {
-    const { prisma, upsert } = makePrisma();
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([{
+    const m = makePrisma({ existing: [{ id: 'sE', code: 'EXIST' }] });
+    await run(m, buildXlsxBuffer([{
       code: 'EXIST', name: 'N', lat: 12.9, lng: 77.6, town: 'T',
       rs_code: 'RS', rs_name: 'Distributor X', pincode: '560001',
       vendor_code: 'VC1', asm_email: 'asm@kw.in', gsb_allowed: 'Yes', status: 'INACTIVE',
-    }]);
-    await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(upsert.mock.calls[0][0].update).toMatchObject({
-      name: 'N', lat: 12.9, lng: 77.6, town: 'T',
-      rsCode: 'RS', rsName: 'Distributor X', pincode: '560001',
-      vendorId: 'v1', asmUserId: 'asm1', gsbAllowed: true, status: 'INACTIVE',
+    }]));
+    expect(m.updates()[0]).toMatchObject({
+      name: 'N', lat: '12.9', lng: '77.6', town: 'T', rsCode: 'RS', rsName: 'Distributor X',
+      pincode: '560001', vendorId: 'v1', asmUserId: 'asm1', gsbAllowed: 'true', status: 'INACTIVE',
     });
   });
 
-  // ── F8 — an un-assumed GIFSY_ADMIN cannot ingest tenant data ─────────────────────
-  it('F8: an un-assumed GIFSY_ADMIN is refused (400), no parsing/DB work', async () => {
-    const { prisma, upsert } = makePrisma();
-    const svc = new SitesService(prisma);
-    const gifsy = { sub: 'op1', role: 'GIFSY_ADMIN', clientId: 'gifsy', phone: '9', name: 'Op' } as unknown as JwtPayload;
-    const buffer = buildXlsxBuffer([{ code: 'A1', name: 'Alpha' }]);
-    await expect(
-      svc.bulkUpload(gifsy, { originalname: 'x.xlsx', buffer } as Express.Multer.File),
-    ).rejects.toThrow(/Assume a tenant/i);
-    expect(upsert).not.toHaveBeenCalled();
-  });
-
-  // ── Mandatory RS/Beat on NEW outlets (create rows) ──────────────────────────────
-  it('rejects a NEW-site row missing rs_code or beat_name (no outlet created)', async () => {
-    const { prisma, upsert } = makePrisma({ existingCodes: [] }); // nothing exists → both NEW
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([
-      // NEW1: has rs_code but blank beat_name → rejected
+  it('rejects a NEW row missing rs_code or beat_name', async () => {
+    const m = makePrisma();
+    const res = await run(m, buildXlsxBuffer([
       { code: 'NEW1', name: 'New Outlet', rs_code: 'RS1' },
-      // NEW2: blank rs_code → rejected
       { code: 'NEW2', name: 'New Outlet 2' },
-    ]);
-    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(res.successCount).toBe(0);
-    expect(res.errorCount).toBe(2);
-    expect(upsert).not.toHaveBeenCalled();
-    const remarks = readErrorFile(res.errorFileBase64 as string).slice(1).map((r) => r[r.length - 1]);
+    ]));
+    expect(res).toMatchObject({ created: 0, errorCount: 2 });
+    const remarks = readSheet(res.report, 'Errors').slice(1).map((r) => r.at(-1));
     expect(remarks[0]).toMatch(/beat name is required for a new outlet/i);
     expect(remarks[1]).toMatch(/rs code is required for a new outlet/i);
   });
 
-  it('allows a NEW-site row that carries BOTH rs_code and beat_name', async () => {
-    const { prisma, upsert } = makePrisma({ existingCodes: [] });
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([
-      { code: 'NEW3', name: 'New Outlet 3', rs_code: 'RS1', beat_name: 'Beat 1' },
-    ]);
-    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(res.successCount).toBe(1);
-    expect(res.errorCount).toBe(0);
-    expect(upsert.mock.calls[0][0].create).toMatchObject({ code: 'NEW3', rsCode: 'RS1', beatName: 'Beat 1' });
-  });
-
-  it('allows an UPDATE row (existing code) with BLANK rs/beat (blank-preserve unchanged)', async () => {
-    const { prisma, upsert } = makePrisma({ existingCodes: ['UPD1'] });
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([{ code: 'UPD1', name: 'Updated Name' }]);
-    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(res.successCount).toBe(1);
-    expect(res.errorCount).toBe(0);
-    // Blank rs/beat on an existing outlet are preserved — only name is written on UPDATE.
-    expect(upsert.mock.calls[0][0].update).toEqual({ name: 'Updated Name' });
-  });
-
-  // ── asm_email resolution (replaces the old asm_phone lookup) ─────────────────────
-  it('resolves asm_email → asmUserId for an ASM user in the tenant', async () => {
-    const { prisma, upsert, userFindUnique } = makePrisma({ existingCodes: [] });
-    const svc = new SitesService(prisma);
-    // Mixed case + surrounding space → still resolves (normalizeEmail trims + lower-cases).
-    const buffer = buildXlsxBuffer([
-      { code: 'N1', name: 'Alpha', rs_code: 'RS1', beat_name: 'B1', asm_email: '  ASM@KW.in ' },
-    ]);
-    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(res.successCount).toBe(1);
-    expect(userFindUnique.mock.calls[0][0].where).toEqual({ clientId_email: { clientId: 'c1', email: 'asm@kw.in' } });
-    expect(upsert.mock.calls[0][0].create).toMatchObject({ asmUserId: 'asm1' });
-  });
-
-  it('rejects an asm_email that belongs to a NON-ASM user (per-row error)', async () => {
-    const { prisma } = makePrisma({ existingCodes: [] });
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([
-      { code: 'N1', name: 'Alpha', rs_code: 'RS1', beat_name: 'B1', asm_email: 'field@kw.in' },
-    ]);
-    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(res.successCount).toBe(0);
-    expect(res.errorCount).toBe(1);
-    const remarks = readErrorFile(res.errorFileBase64 as string).slice(1).map((r) => r[r.length - 1]);
+  it('asm_email: normalized lookup resolves an ASM; non-ASM and unknown emails are per-row errors', async () => {
+    const m = makePrisma();
+    const res = await run(m, buildXlsxBuffer([
+      { code: 'N1', name: 'A', rs_code: 'RS1', beat_name: 'B1', asm_email: '  ASM@KW.in ' },
+      { code: 'N2', name: 'B', rs_code: 'RS1', beat_name: 'B1', asm_email: 'field@kw.in' },
+      { code: 'N3', name: 'C', rs_code: 'RS1', beat_name: 'B1', asm_email: 'ghost@kw.in' },
+    ]));
+    expect(m.userFindMany).toHaveBeenCalledTimes(1);
+    expect(m.userFindMany.mock.calls[0][0].where).toEqual({
+      clientId: 'c1', email: { in: ['asm@kw.in', 'field@kw.in', 'ghost@kw.in'] },
+    });
+    expect(m.inserts()[0]).toMatchObject({ code: 'N1', asmUserId: 'asm1' });
+    const remarks = readSheet(res.report, 'Errors').slice(1).map((r) => r.at(-1));
     expect(remarks[0]).toMatch(/belongs to a non-ASM user/i);
+    expect(remarks[1]).toMatch(/ASM email .* not found/i);
   });
 
-  it('rejects an asm_email not found in the tenant (per-row error)', async () => {
-    const { prisma } = makePrisma({ existingCodes: [] });
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([
-      { code: 'N1', name: 'Alpha', rs_code: 'RS1', beat_name: 'B1', asm_email: 'ghost@kw.in' },
-    ]);
-    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(res.successCount).toBe(0);
-    expect(res.errorCount).toBe(1);
-    const remarks = readErrorFile(res.errorFileBase64 as string).slice(1).map((r) => r[r.length - 1]);
-    expect(remarks[0]).toMatch(/ASM email .* not found/i);
+  it('gsb_allowed: Yes/TRUE/1 → true, No/false/0 → false, blank → NULL (default), garbage → error', async () => {
+    const m = makePrisma();
+    const res = await run(m, buildXlsxBuffer([
+      { code: 'G1', name: 'A', rs_code: 'R', beat_name: 'B', gsb_allowed: 'Yes' },
+      { code: 'G2', name: 'B', rs_code: 'R', beat_name: 'B', gsb_allowed: 'TRUE' },
+      { code: 'G3', name: 'C', rs_code: 'R', beat_name: 'B', gsb_allowed: '1' },
+      { code: 'G4', name: 'D', rs_code: 'R', beat_name: 'B', gsb_allowed: 'No' },
+      { code: 'G5', name: 'E', rs_code: 'R', beat_name: 'B', gsb_allowed: '0' },
+      { code: 'G6', name: 'F', rs_code: 'R', beat_name: 'B' },
+      { code: 'G7', name: 'G', rs_code: 'R', beat_name: 'B', gsb_allowed: 'maybe' },
+    ]));
+    expect(m.inserts().map((r) => r.gsbAllowed)).toEqual(['true', 'true', 'true', 'false', 'false', null]);
+    expect(readSheet(res.report, 'Errors')[1].at(-1)).toMatch(/invalid gsb allowed value/i);
   });
 
-  // ── gsb_allowed Yes/No parsing ───────────────────────────────────────────────────
-  it('gsb_allowed: Yes/true/1 → gsbAllowed true on CREATE', async () => {
-    const { prisma, upsert } = makePrisma({ existingCodes: [] });
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([
-      { code: 'G1', name: 'A', rs_code: 'RS1', beat_name: 'B1', gsb_allowed: 'Yes' },
-      { code: 'G2', name: 'B', rs_code: 'RS1', beat_name: 'B1', gsb_allowed: 'TRUE' },
-      { code: 'G3', name: 'C', rs_code: 'RS1', beat_name: 'B1', gsb_allowed: '1' },
-    ]);
-    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(res.successCount).toBe(3);
-    expect(res.errorCount).toBe(0);
-    for (const call of upsert.mock.calls) expect(call[0].create.gsbAllowed).toBe(true);
+  it('asm_id is parsed, written on CREATE, echoed in the Errors sheet; a stray phone column is ignored', async () => {
+    const m = makePrisma();
+    const headers = [...SITE_UPLOAD_HEADERS, 'phone'];
+    const res = await run(m, buildXlsxBuffer([
+      { code: 'N1', name: 'Alpha', rs_code: 'RS1', beat_name: 'B1', asm_id: 'ASM-42', phone: '9876500000' },
+      { name: 'NoCode', asm_id: 'ASM-7' },
+    ], headers));
+    expect(m.inserts()[0]).toMatchObject({ asmIdCode: 'ASM-42' });
+    expect(m.inserts()[0]).not.toHaveProperty('phone');
+    const rows = readSheet(res.report, 'Errors');
+    expect(rows[1][rows[0].indexOf('asm_id')]).toBe('ASM-7');
   });
 
-  it('gsb_allowed: No/false/0/blank → gsbAllowed false on CREATE', async () => {
-    const { prisma, upsert } = makePrisma({ existingCodes: [] });
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([
-      { code: 'G1', name: 'A', rs_code: 'RS1', beat_name: 'B1', gsb_allowed: 'No' },
-      { code: 'G2', name: 'B', rs_code: 'RS1', beat_name: 'B1', gsb_allowed: 'false' },
-      { code: 'G3', name: 'C', rs_code: 'RS1', beat_name: 'B1', gsb_allowed: '0' },
-      { code: 'G4', name: 'D', rs_code: 'RS1', beat_name: 'B1' }, // blank → false
-    ]);
-    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(res.successCount).toBe(4);
-    expect(res.errorCount).toBe(0);
-    for (const call of upsert.mock.calls) expect(call[0].create.gsbAllowed).toBe(false);
+  it('ALL-OR-NOTHING: a DB error mid-save (2nd chunk) rejects the whole commit — the audit is never written', async () => {
+    const m = makePrisma();
+    m.executeRaw
+      .mockResolvedValueOnce(1000)
+      .mockRejectedValueOnce(new Error('connection reset'));
+    const many = Array.from({ length: 1500 }, (_, i) => ({ code: `N${i}`, name: 'x', rs_code: 'R', beat_name: 'B' }));
+    const prepared = await new SiteBulkEngine(m.prisma).prepareUpload(input(buildXlsxBuffer(many)));
+    expect(prepared.created).toBe(1500);
+    await expect(prepared.commit()).rejects.toThrow('connection reset');
+    // Everything ran inside the ONE interactive transaction (so Postgres rolls the first chunk back).
+    expect(m.$transaction).toHaveBeenCalledTimes(1);
+    expect(m.executeRaw).toHaveBeenCalledTimes(2);
+    expect(m.auditCreate).not.toHaveBeenCalled();
   });
 
-  it('gsb_allowed: a garbage value is a per-row error (no outlet upserted)', async () => {
-    const { prisma, upsert } = makePrisma({ existingCodes: [] });
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([
-      { code: 'G1', name: 'A', rs_code: 'RS1', beat_name: 'B1', gsb_allowed: 'maybe' },
-    ]);
-    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(res.successCount).toBe(0);
-    expect(res.errorCount).toBe(1);
-    expect(upsert).not.toHaveBeenCalled();
-    const remarks = readErrorFile(res.errorFileBase64 as string).slice(1).map((r) => r[r.length - 1]);
-    expect(remarks[0]).toMatch(/invalid gsb allowed value/i);
+  it('commit(persistReport) hands the report to the caller INSIDE the transaction and returns the outcome', async () => {
+    const m = makePrisma();
+    const prepared = await new SiteBulkEngine(m.prisma).prepareUpload(
+      input(buildXlsxBuffer([{ code: 'N1', name: 'A', rs_code: 'R', beat_name: 'B' }])));
+    const seen: string[] = [];
+    m.auditCreate.mockImplementationOnce(async () => { seen.push('audit'); return {}; });
+    const outcome = await prepared.commit(async (o) => { seen.push(`report:${o.created}`); });
+    expect(seen).toEqual(['audit', 'report:1']);
+    expect(outcome).toMatchObject({ created: 1, updated: 0, errorCount: 0 });
+    await expect(prepared.commit(async () => { throw new Error('GCS down'); })).rejects.toThrow('GCS down');
   });
 
-  it('gsb_allowed updates on UPDATE only when the cell is non-blank (blank preserves)', async () => {
-    const { prisma, upsert } = makePrisma({ existingCodes: ['U1', 'U2'] });
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([
-      { code: 'U1', name: 'A', gsb_allowed: 'Yes' }, // non-blank → written
-      { code: 'U2', name: 'B' }, // blank → preserved (not written)
-    ]);
-    await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(upsert.mock.calls[0][0].update).toMatchObject({ name: 'A', gsbAllowed: true });
-    expect(upsert.mock.calls[1][0].update).toEqual({ name: 'B' });
-    expect(upsert.mock.calls[1][0].update).not.toHaveProperty('gsbAllowed');
+  it('progress callback fires every 1,000 rows while parsing', async () => {
+    const m = makePrisma();
+    const many = Array.from({ length: 2500 }, (_, i) => ({ code: `N${i}`, name: 'x', rs_code: 'R', beat_name: 'B' }));
+    const progress: number[] = [];
+    await new SiteBulkEngine(m.prisma).prepareUpload(
+      input(buildXlsxBuffer(many), { onProgress: (n) => progress.push(n) }),
+    );
+    expect(progress).toEqual([1000, 2000]);
   });
 
-  // ── Removed columns: a stray phone / asm_phone column is simply ignored ───────────
-  it('ignores stray phone / asm_phone columns (no longer parsed; phone stays unwritten)', async () => {
-    const { prisma, upsert, userFindUnique } = makePrisma({ existingCodes: [] });
-    const svc = new SitesService(prisma);
-    // A file that still carries the OLD phone + asm_phone columns alongside the required ones.
-    const headers = ['code', 'name', 'rs_code', 'beat_name', 'phone', 'asm_phone'];
-    const ws = XLSX.utils.aoa_to_sheet([
-      headers,
-      ['N1', 'Alpha', 'RS1', 'B1', '9876500000', '9811111111'],
-    ]);
+  it('row numbers in the Errors sheet are the REAL sheet rows even with blank rows in between', async () => {
+    const m = makePrisma();
+    const aoa = [['code', 'name'], ['', ''], ['X1', '']]; // header row 1, blank row 2, data row 3
+    const ws = XLSX.utils.aoa_to_sheet(aoa);
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Sites');
-    const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
-
-    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(res.successCount).toBe(1);
-    // phone is NOT written by the parser, and asm_phone is NOT resolved (no user lookup by phone).
-    expect(upsert.mock.calls[0][0].create).not.toHaveProperty('phone');
-    expect(upsert.mock.calls[0][0].create).toMatchObject({ asmUserId: null });
-    expect(userFindUnique).not.toHaveBeenCalled();
-  });
-
-  // ── asm_id — optional non-unique external label (WS-B) ───────────────────────────
-  it('parses asm_id and writes it on CREATE', async () => {
-    const { prisma, upsert } = makePrisma({ existingCodes: [] });
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([
-      { code: 'N1', name: 'Alpha', rs_code: 'RS1', beat_name: 'B1', asm_id: 'ASM-42' },
-    ]);
-    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(res.successCount).toBe(1);
-    expect(upsert.mock.calls[0][0].create).toMatchObject({ asmIdCode: 'ASM-42' });
-  });
-
-  it('asm_id: a non-blank cell IS written on UPDATE; a blank cell PRESERVES the existing value', async () => {
-    const { prisma, upsert } = makePrisma({ existingCodes: ['U1', 'U2'] });
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([
-      { code: 'U1', name: 'A', asm_id: 'ASM-9' }, // non-blank → written
-      { code: 'U2', name: 'B' }, // blank → preserved (not written)
-    ]);
-    await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(upsert.mock.calls[0][0].update).toMatchObject({ name: 'A', asmIdCode: 'ASM-9' });
-    expect(upsert.mock.calls[1][0].update).toEqual({ name: 'B' });
-    expect(upsert.mock.calls[1][0].update).not.toHaveProperty('asmIdCode');
-  });
-
-  it('asm_id: a blank cell on CREATE stores null', async () => {
-    const { prisma, upsert } = makePrisma({ existingCodes: [] });
-    const svc = new SitesService(prisma);
-    const buffer = buildXlsxBuffer([{ code: 'N2', name: 'Alpha', rs_code: 'RS1', beat_name: 'B1' }]);
-    await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(upsert.mock.calls[0][0].create).toMatchObject({ asmIdCode: null });
-  });
-
-  it('asm_id appears in the template + error-file column contract', async () => {
-    const { prisma } = makePrisma({ existingCodes: [] });
-    const svc = new SitesService(prisma);
-    // Template header carries asm_id (auto-derived from SITE_UPLOAD_HEADERS).
-    const tplWb = XLSX.read(svc.buildUploadTemplate(), { type: 'buffer' });
-    const tplHeader = (XLSX.utils.sheet_to_json<string[]>(
-      tplWb.Sheets[tplWb.SheetNames[0]], { header: 1, defval: '', raw: false },
-    ) as string[][])[0];
-    expect(tplHeader).toContain('asm_id');
-    // Error file (a rejected row) echoes asm_id back for in-place fixing.
-    const buffer = buildXlsxBuffer([{ name: 'NoCode', asm_id: 'ASM-7' }]); // missing code → rejected
-    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    const rows = readErrorFile(res.errorFileBase64 as string);
-    const asmIdx = rows[0].indexOf('asm_id');
-    expect(asmIdx).toBeGreaterThan(-1);
-    expect(rows[1][asmIdx]).toBe('ASM-7');
+    XLSX.utils.book_append_sheet(wb, ws, 'S');
+    const res = await run(m, XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer);
+    expect(readSheet(res.report, 'Errors')[1][0]).toBe('3');
   });
 });

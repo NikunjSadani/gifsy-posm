@@ -19,6 +19,7 @@ import type {
   SiteStatus,
   BulkUploadResult,
 } from './types';
+import { startSiteBulkUpload, startSiteBulkDeactivate, type UploadProgress } from './bulk-jobs';
 
 // ── Vendors ──────────────────────────────────────────────────────────────────
 export interface VendorCreate {
@@ -193,31 +194,26 @@ export const sitesApi = {
   deactivate: (id: string) => api.patch<Site>(`/api/sites/${id}/deactivate`, {}),
   /** Reactivate a soft-deleted site. */
   reactivate: (id: string) => api.patch<Site>(`/api/sites/${id}`, { status: 'ACTIVE' }),
-  bulkUpload: (file: File) => bulkUploadSites(file),
-  /** Bulk-deactivate by .xlsx (required column `code`). */
-  bulkDeactivate: (file: File) => bulkDeactivateSites(file),
+  /**
+   * Background job (202 { jobId }) — progress via /api/bulk-jobs/:id. NOT the synchronous
+   * BulkUploadResult shape any more (see lib/admin/bulk-jobs.ts).
+   */
+  bulkUpload: (file: File, onProgress?: UploadProgress) => startSiteBulkUpload(file, onProgress),
+  /** Bulk-deactivate by .xlsx (required column `code`) — background job, same as bulkUpload. */
+  bulkDeactivate: (file: File, onProgress?: UploadProgress) => startSiteBulkDeactivate(file, onProgress),
   /** Auth-gated blank .xlsx template for the bulk-deactivate upload. */
   bulkDeactivateTemplateUrl: '/api/sites/bulk-deactivate/template',
 };
 
 /**
- * Excel bulk-upload — raw multipart POST. The field name MUST be `file` (matches the
- * backend FileInterceptor) and we deliberately do NOT set Content-Type: the browser adds
- * the correct multipart boundary automatically. Returns the same ApiResponse envelope the
- * rest of the client uses so pages branch on `.success` uniformly.
+ * Users Excel bulk-upload — raw multipart POST, SYNCHRONOUS result (BulkUploadResult). The field
+ * name MUST be `file` (matches the backend FileInterceptor) and we deliberately do NOT set
+ * Content-Type: the browser adds the correct multipart boundary automatically. Returns the same
+ * ApiResponse envelope the rest of the client uses so pages branch on `.success` uniformly.
+ * (Outlet bulk upload/deactivate are background jobs — see lib/admin/bulk-jobs.ts.)
  */
-export function bulkUploadSites(file: File): Promise<ApiResponse<BulkUploadResult>> {
-  return bulkUploadFile('/api/sites/bulk-upload', file);
-}
-
-/** Bulk-upload users (same multipart contract as sites). */
 export function bulkUploadUsers(file: File): Promise<ApiResponse<BulkUploadResult>> {
   return bulkUploadFile('/api/users/bulk-upload', file);
-}
-
-/** Bulk-deactivate sites by .xlsx (multipart `file`; required column `code`). */
-export function bulkDeactivateSites(file: File): Promise<ApiResponse<BulkUploadResult>> {
-  return bulkUploadFile('/api/sites/bulk-deactivate', file);
 }
 
 /** Bulk-deactivate users by .xlsx (multipart `file`; required column `email`). */

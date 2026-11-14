@@ -126,6 +126,9 @@ locals {
       REPORTS_FROM_EMAIL = var.reports_from_email
       RBAC_ENFORCEMENT   = "false"
       LOG_LEVEL          = var.log_level
+      # Outlet bulk upload/deactivate worker (Cloud Run Job, created/updated by the deploy workflows,
+      # not by Terraform). Mirrored here so `terraform apply` does not strip what CI sets.
+      BULK_WORKER_JOB = "projects/${var.project_id}/locations/${var.region}/jobs/posm-bulk-worker-${local.env}"
     },
     # (No login-OTP env in any environment — auth is email + password; OTP was removed 2026-10-01.)
   )

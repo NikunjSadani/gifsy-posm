@@ -15,6 +15,8 @@ the IaC usage in [../../terraform/README.md](../../terraform/README.md).
 | Frontend | `next dev` `:3000` | Cloud Run `posm-frontend-staging` | Cloud Run `posm-frontend-prod` |
 | E2E frontend | — | Cloud Run `posm-frontend-e2e` (points at the same API; used by the post-deploy Playwright gate) | — |
 | Migrate | `npx prisma migrate deploy` by hand | Cloud Run Job `posm-migrate-staging` | Cloud Run Job `posm-migrate-prod` |
+| Bulk worker (outlet upload/deactivate) | in-process in the API (`BULK_WORKER_JOB` unset) | Cloud Run Job `posm-bulk-worker-staging` | Cloud Run Job `posm-bulk-worker-prod` |
+| API memory | — | 1 GiB | 1 GiB |
 | Region | — | `asia-south1` | `asia-south1` |
 | URL (Cloud Run) | `http://localhost:3000` | `https://posm-frontend-staging-<hash>.asia-south1.run.app` (read it, §4) | `https://posm-frontend-prod-<hash>.asia-south1.run.app` |
 | URL (edge) | — | raw `*.run.app` (no custom domain) | **`https://kwalityvisibility.gifsy.in`** (live, fronted by the shared `*.gifsy.in` Cloudflare proxy — outside this repo's terraform) |
@@ -56,6 +58,7 @@ and prod**. Both services read the one `posm-<env>-jwt-secret`.
  feature branch ──PR──▶ develop ──push──▶ [test.yml gates] ──green──▶ deploy-staging.yml (AUTO)
                            │                                              │  build 3 images (tag = GIT_SHA)
                            │                                              │  → run Job posm-migrate-staging (--wait)
+                           │                                              │  → deploy Job posm-bulk-worker-staging (same image)
                            │                                              │  → deploy posm-api-staging, posm-frontend-staging, posm-frontend-e2e
                            │                                              │  → route traffic --to-latest, print serving SHA
                            │                                              ▼
@@ -96,6 +99,60 @@ Rules that hold in every step:
   gcloud run jobs execute posm-migrate-<env> --region asia-south1 --project gifsy-posm --wait
   ```
 - Local: `cd api && npx prisma migrate deploy` (run `npx prisma generate` first after any schema change).
+
+## 3a. The bulk-upload worker job (`posm-bulk-worker-<env>`)
+
+Outlet bulk upload / bulk deactivate run as background jobs
+([OUTLET-UPLOAD-BACKGROUND-JOB-PLAN.md](OUTLET-UPLOAD-BACKGROUND-JOB-PLAN.md)). The API stores the file,
+creates a `bulk_jobs` row and starts ONE execution of the Cloud Run Job `posm-bulk-worker-<env>` via the
+Cloud Run Admin API (`jobs.run` with the env override `BULK_JOB_ID`), using its own service account's
+metadata-server token. The API finds the job through `BULK_WORKER_JOB`
+(`projects/gifsy-posm/locations/asia-south1/jobs/posm-bulk-worker-<env>`), set by the deploy workflows
+on the API service (and mirrored in `terraform/locals.tf`). Unset (local/dev) → the job runs
+in-process inside the API.
+
+- **Created/updated by the deploy workflows** (step "Deploy bulk worker job", after the migration, before
+  the API rolls): same image as the API, command `node dist/bulk-worker.js`, 1 task, **0 retries**,
+  **15 min** task timeout, 1 GiB / 1 vCPU. Its service account, Cloud SQL connection, VPC, plain env and
+  secret refs are **copied from the API service on every deploy** — the worker runs as the API SA with
+  the CONFINED `posm_app_<env>` DB role (not the migrate job's elevated user).
+- **IAM (one-time, owner) — a DEPLOY GATE.** The API SA needs `roles/run.jobsExecutorWithOverrides`
+  (start an execution with the `BULK_JOB_ID` override). The deployer SA has `run.developer` only (no
+  `setIamPolicy`), so it cannot grant this itself. The workflow step **"Verify the API may start the
+  bulk worker (IAM gate)"** checks the job's and the project's IAM policy for that SA (also accepting
+  `run.developer` / `run.admin` / owner / editor) and **fails the deploy BEFORE the API and frontend
+  roll** if no grant exists — the old API + old frontend keep serving, consistently. Fix once per env,
+  then re-run the workflow. **Preferred: a PROJECT-level grant** (works before the job exists):
+  ```bash
+  gcloud projects add-iam-policy-binding gifsy-posm \
+    --member serviceAccount:posm-api-staging@gifsy-posm.iam.gserviceaccount.com \
+    --role roles/run.jobsExecutorWithOverrides
+  gcloud projects add-iam-policy-binding gifsy-posm \
+    --member serviceAccount:posm-api-prod@gifsy-posm.iam.gserviceaccount.com \
+    --role roles/run.jobsExecutorWithOverrides
+  ```
+  (Project-level lets each API SA run *any* job in the project — today that is also the migrate jobs;
+  the job-level form below is the tighter alternative.) **If the gate logs "deployer cannot read the
+  project IAM policy"**, it could only see the job policy — then use the job-level grant instead (the
+  job exists after the first, gated, deploy attempt):
+  ```bash
+  gcloud run jobs add-iam-policy-binding posm-bulk-worker-staging --region asia-south1 --project gifsy-posm \
+    --member serviceAccount:posm-api-staging@gifsy-posm.iam.gserviceaccount.com \
+    --role roles/run.jobsExecutorWithOverrides
+  gcloud run jobs add-iam-policy-binding posm-bulk-worker-prod --region asia-south1 --project gifsy-posm \
+    --member serviceAccount:posm-api-prod@gifsy-posm.iam.gserviceaccount.com \
+    --role roles/run.jobsExecutorWithOverrides
+  ```
+  If the binding is ever removed later, uploads fail fast with "Could not start the background upload.
+  No changes were made" (job FAILED; nothing saved).
+- **Storage retention:** the worker deletes each uploaded input file when its job finishes; the bucket
+  lifecycle rule (`terraform/storage.tf`, prefix `bulk-jobs/`) deletes reports (and any orphaned input)
+  after **30 days** — a report download after that is a 404. Needs a `terraform apply` per env.
+- **Inspect:** `gcloud run jobs executions list --job posm-bulk-worker-<env> --region asia-south1
+  --project gifsy-posm`; worker logs are the execution's logs (`bulk job <id>: succeeded|input-error|…`).
+  A worker that crashes marks its job FAILED (best-effort). Backstop on every read: a job still QUEUED
+  after **3 min** → FAILED "The upload could not be started — please retry."; RUNNING after **15 min**
+  → FAILED "The upload timed out — please retry."
 
 ## 4. How to find what is actually serving
 

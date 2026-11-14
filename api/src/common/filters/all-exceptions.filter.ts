@@ -27,6 +27,10 @@ export class AllExceptionsFilter implements ExceptionFilter {
 
     let status = HttpStatus.INTERNAL_SERVER_ERROR;
     let error = 'Internal server error';
+    // Optional machine-readable detail an exception may carry, e.g. the 409 "upload already in
+    // progress" → `data: { jobId }` of the running job. Only emitted when the thrown body sets it,
+    // so every other error keeps the exact `{ success:false, error }` shape.
+    let data: unknown = undefined;
 
     if (exception instanceof HttpException) {
       status = exception.getStatus();
@@ -37,12 +41,13 @@ export class AllExceptionsFilter implements ExceptionFilter {
         // Nest/class-validator shape: { statusCode, message, error }
         const msg = (body as { message?: string | string[]; error?: string }).message;
         error = Array.isArray(msg) ? msg.join(', ') : (msg ?? (body as { error?: string }).error ?? 'Error');
+        if (body && typeof body === 'object' && 'data' in body) data = (body as { data?: unknown }).data;
       }
     } else {
       // Unexpected error — log the real thing, return a safe generic message.
       this.logger.error(exception instanceof Error ? exception.stack : String(exception));
     }
 
-    res.status(status).json({ success: false, error });
+    res.status(status).json(data === undefined ? { success: false, error } : { success: false, error, data });
   }
 }

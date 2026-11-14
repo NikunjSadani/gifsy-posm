@@ -37,6 +37,20 @@ resource "google_storage_bucket" "files" {
     }
   }
 
+  # Outlet bulk-job files (bulk-jobs/<clientId>/<jobId>.xlsx inputs + <jobId>-result.xlsx reports).
+  # The worker deletes each INPUT as soon as its job finishes; this rule removes the REPORTS (and any
+  # input a crashed worker left behind) 30 days after upload. Scoped to the bulk-jobs/ prefix ONLY —
+  # client media is never auto-deleted. (Mirrors BULK_STORAGE_RETENTION_DAYS in the api.)
+  lifecycle_rule {
+    condition {
+      age            = 30
+      matches_prefix = ["bulk-jobs/"]
+    }
+    action {
+      type = "Delete"
+    }
+  }
+
   # Abort stale resumable uploads.
   lifecycle_rule {
     condition {

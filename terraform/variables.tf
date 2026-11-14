@@ -199,9 +199,9 @@ variable "api_cpu" {
 }
 
 variable "api_memory" {
-  description = "api container memory limit."
+  description = "api container memory limit (1Gi since the 2026-11-13 bulk-upload incident; CI deploys pass --memory 1Gi too)."
   type        = string
-  default     = "512Mi"
+  default     = "1Gi"
 }
 
 variable "frontend_cpu" {
