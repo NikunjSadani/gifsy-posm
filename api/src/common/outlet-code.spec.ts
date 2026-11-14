@@ -1,9 +1,53 @@
 import { ConflictException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import {
-  OUTLET_CODE_TAKEN_MESSAGE, findSitesByOutletCodes, mapOutletCodeUniqueError, normalizeOutletCode,
-  outletCodeKey, sameOutletCode,
+  OUTLET_CODE_TAKEN_MESSAGE, findSitesByOutletCodes, findSitesByOutletCodesBulk, mapOutletCodeUniqueError,
+  normalizeOutletCode, outletCodeKey, sameOutletCode,
 } from './outlet-code';
+
+describe('findSitesByOutletCodesBulk — two single-relation scans: no join, no subquery, nothing to mis-plan', () => {
+  // Staging 2026-11-14: `lower("code") IN (SELECT lower(x) FROM unnest($2))` with 17k keys × 17k outlets
+  // stayed ACTIVE 13+ min (~289M lower() calls = a per-row plan). Locally (PG 16.4) the same SQL plans
+  // as a Hash Join, so ANY join/subquery form is at the mercy of the planner's estimates. The bulk
+  // lookup therefore issues only single-table scans and matches in JS.
+  function db(lowered: string[], sites: Array<{ id: string; code: string; k: string }>) {
+    const $queryRaw = jest.fn()
+      .mockResolvedValueOnce(lowered.map((k) => ({ k })))
+      .mockResolvedValueOnce(sites);
+    return { db: { $queryRaw } as never, $queryRaw, text: (n: number) => ($queryRaw.mock.calls[n][0] as Prisma.Sql).text.replace(/\s+/g, ' ') };
+  }
+
+  it('query 1 lowers the DISTINCT trimmed keys with Postgres lower(); query 2 scans the tenant — neither joins', async () => {
+    const d = db(['k1', 'k2'], []);
+    await findSitesByOutletCodesBulk(d.db, [' K1 ', 'k1', 'K2', '', '  '], 'c1');
+    expect(d.$queryRaw).toHaveBeenCalledTimes(2);
+    const [q1, q2] = [d.text(0), d.text(1)];
+    expect(q1).toBe('SELECT DISTINCT lower(x) AS k FROM unnest($1::text[]) AS x');
+    expect((d.$queryRaw.mock.calls[0][0] as Prisma.Sql).values).toEqual([['K1', 'k1', 'K2']]);
+    expect(q2).toBe('SELECT "id", "code", lower("code") AS k FROM "sites" WHERE "clientId" = $1');
+    expect((d.$queryRaw.mock.calls[1][0] as Prisma.Sql).values).toEqual(['c1']);
+    for (const q of [q1, q2]) {
+      expect(q).not.toMatch(/\bJOIN\b|IN \(\s*SELECT|= ANY\(|EXISTS/i);
+    }
+  });
+
+  it('matches on the Postgres-lowered code (same lower() as the CI unique index) and returns the STORED code', async () => {
+    const d = db(['k1', 'man-x'], [
+      { id: 's1', code: 'K1', k: 'k1' },
+      { id: 's2', code: 'Other', k: 'other' },
+      { id: 's3', code: 'MAN-X', k: 'man-x' },
+    ]);
+    expect(await findSitesByOutletCodesBulk(d.db, ['k1', 'Man-x'], 'c1')).toEqual([
+      { id: 's1', code: 'K1' }, { id: 's3', code: 'MAN-X' },
+    ]);
+  });
+
+  it('no usable codes → no query', async () => {
+    const $queryRaw = jest.fn();
+    expect(await findSitesByOutletCodesBulk({ $queryRaw } as never, ['', ' '], 'c1')).toEqual([]);
+    expect($queryRaw).not.toHaveBeenCalled();
+  });
+});
 
 /** A $queryRaw double that records the Prisma.Sql it was handed. */
 function rawDb(rows: Array<{ id: string; code: string }> = []) {

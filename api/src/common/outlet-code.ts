@@ -67,8 +67,19 @@ export async function findSitesByOutletCodes(
 
 /**
  * The bulk (≤ 25,000 codes) form of {@link findSitesByOutletCodes}: the SAME exact
- * `lower("code") = lower(x)` rule, tenant-pinned, but the codes travel as ONE bound text[] array
- * (`unnest`) instead of one bind parameter each — so a 25k-row sheet is one query with two params.
+ * `lower("code") = lower(x)` rule, tenant-pinned — but PLAN-PROOF.
+ *
+ * WHY no join / subquery: on staging (2026-11-14) the former
+ *   `… AND lower("code") IN (SELECT lower(x) FROM unnest($2))`
+ * with 17k keys × 17k outlets stayed ACTIVE 13+ minutes (~289M lower() calls = a per-row plan), while
+ * locally (PG 16.4, 4 MB and 64 kB work_mem, stale and fresh stats) the identical SQL planned as a Hash
+ * Join in < 0.6 s. A join's speed depends on the planner's row estimates, which we cannot control per
+ * environment. So this issues ONLY single-relation scans — linear by construction, whatever the stats:
+ *   1. lower() each DISTINCT trimmed key ONCE, in Postgres (an array scan — no table touched), so the
+ *      fold is byte-identical to the (clientId, lower(code)) unique index;
+ *   2. ONE scan of the tenant's outlets returning (id, code, lower(code));
+ * and matches in JS with a Set. Cost: O(keys + tenant outlets) — e.g. 17k + 17k rows in tens of ms.
+ * Every value is a bound parameter.
  */
 export async function findSitesByOutletCodesBulk(
   db: RawQueryable,
@@ -77,9 +88,16 @@ export async function findSitesByOutletCodesBulk(
 ): Promise<OutletCodeRow[]> {
   const keys = [...new Set(codes.map(normalizeOutletCode).filter(Boolean))];
   if (keys.length === 0) return [];
-  return db.$queryRaw<OutletCodeRow[]>(
-    Prisma.sql`SELECT "id", "code" FROM "sites" WHERE "clientId" = ${clientId} AND lower("code") IN (SELECT lower(x) FROM unnest(${keys}::text[]) AS x)`,
+  const lowered = await db.$queryRaw<Array<{ k: string }>>(
+    Prisma.sql`SELECT DISTINCT lower(x) AS k FROM unnest(${keys}::text[]) AS x`,
   );
+  const wanted = new Set(lowered.map((r) => r.k));
+  const sites = await db.$queryRaw<Array<OutletCodeRow & { k: string }>>(
+    Prisma.sql`SELECT "id", "code", lower("code") AS k FROM "sites" WHERE "clientId" = ${clientId}`,
+  );
+  const out: OutletCodeRow[] = [];
+  for (const s of sites) if (wanted.has(s.k)) out.push({ id: s.id, code: s.code });
+  return out;
 }
 
 /**

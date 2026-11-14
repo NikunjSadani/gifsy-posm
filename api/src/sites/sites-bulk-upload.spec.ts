@@ -49,9 +49,12 @@ function decode(sql: Prisma.Sql, cols: readonly string[], offset: number): Array
 
 function makePrisma(opts: { existing?: Array<{ id: string; code: string }> } = {}) {
   const existing = opts.existing ?? [];
+  // findSitesByOutletCodesBulk's two scans: (1) lower() the key array, (2) the tenant's outlets + lower(code).
   const lookup = jest.fn().mockImplementation((q: Prisma.Sql) => {
-    const keys = ((q.values as unknown[])[1] as string[]).map((c) => c.toLowerCase());
-    return Promise.resolve(existing.filter((s) => keys.includes(s.code.toLowerCase())));
+    if (q.text.includes('unnest')) {
+      return Promise.resolve([...new Set(((q.values as unknown[])[0] as string[]).map((c) => c.toLowerCase()))].map((k) => ({ k })));
+    }
+    return Promise.resolve(existing.map((s) => ({ ...s, k: s.code.toLowerCase() })));
   });
   const vendorFindMany = jest.fn().mockImplementation(({ where }) =>
     Promise.resolve((where.code.in as string[]).includes('VC1') ? [{ id: 'v1', code: 'VC1' }] : []));
@@ -195,9 +198,10 @@ describe('SiteBulkEngine.prepareUpload (outlet bulk upload job)', () => {
   it('a case-variant of an EXISTING code (" upd1 " vs stored "UPD1") UPDATES that outlet by id — never a 2nd outlet', async () => {
     const m = makePrisma({ existing: [{ id: 'sU', code: 'UPD1' }] });
     const res = await run(m, buildXlsxBuffer([{ code: ' upd1 ', name: 'Renamed' }]));
-    // ONE tenant-pinned lookup, codes trimmed + bound as a single array.
-    expect(m.lookup).toHaveBeenCalledTimes(1);
-    expect((m.lookup.mock.calls[0][0] as Prisma.Sql).values).toEqual(['c1', ['upd1']]);
+    // ONE bulk lookup (2 single-table scans): codes trimmed + bound as a single array; tenant-pinned scan.
+    expect(m.lookup).toHaveBeenCalledTimes(2);
+    expect((m.lookup.mock.calls[0][0] as Prisma.Sql).values).toEqual([['upd1']]);
+    expect((m.lookup.mock.calls[1][0] as Prisma.Sql).values).toEqual(['c1']);
     expect(res.updated).toBe(1);
     expect(m.inserts()).toEqual([]);
     expect(m.updates()[0]).toMatchObject({ id: 'sU', name: 'Renamed' });

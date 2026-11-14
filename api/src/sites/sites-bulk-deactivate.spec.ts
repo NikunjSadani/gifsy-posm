@@ -33,9 +33,12 @@ function makePrisma(seed: SiteRow[]) {
     ...s, clientId: 'c1', phone: null, lat: null, lng: null, town: null,
     rsCode: null, vendorId: null, asmUserId: null,
   });
+  // findSitesByOutletCodesBulk's two scans: (1) lower() the key array, (2) the tenant's outlets + lower(code).
   const lookup = jest.fn().mockImplementation((q: Prisma.Sql) => {
-    const keys = ((q.values as unknown[])[1] as string[]).map((c) => c.toLowerCase());
-    return Promise.resolve(seed.filter((s) => keys.includes(s.code.toLowerCase())).map((s) => ({ id: s.id, code: s.code })));
+    if (q.text.includes('unnest')) {
+      return Promise.resolve([...new Set(((q.values as unknown[])[0] as string[]).map((c) => c.toLowerCase()))].map((k) => ({ k })));
+    }
+    return Promise.resolve(seed.map((s) => ({ id: s.id, code: s.code, k: s.code.toLowerCase() })));
   });
   const findMany = jest.fn().mockImplementation(({ where }: any) =>
     Promise.resolve(seed.filter((s) => where.clientId === 'c1' && where.id.in.includes(s.id)).map(full)));
@@ -113,7 +116,8 @@ describe('SiteBulkEngine.prepareDeactivate (outlet bulk deactivate job)', () => 
   it('case-insensitive + trimmed: " shop1 " deactivates the stored "SHOP1"; a case-variant repeat is a duplicate', async () => {
     const m = makePrisma([{ id: 's2', code: 'SHOP1', name: 'Upper', status: 'ACTIVE' }]);
     const res = await run(m, buildXlsxBuffer([' shop1 ', 'SHOP1']));
-    expect((m.lookup.mock.calls[0][0] as Prisma.Sql).values).toEqual(['c1', ['shop1', 'SHOP1']]);
+    expect((m.lookup.mock.calls[0][0] as Prisma.Sql).values).toEqual([['shop1', 'SHOP1']]);
+    expect((m.lookup.mock.calls[1][0] as Prisma.Sql).values).toEqual(['c1']);
     expect(m.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', id: { in: ['s2'] } });
     expect(res).toMatchObject({ updated: 1, errorCount: 1 });
     expect(readSheet(res.report, 'Deactivated')[1]).toEqual(['SHOP1', 'Upper', 'Deactivated']);
