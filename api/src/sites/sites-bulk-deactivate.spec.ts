@@ -156,6 +156,27 @@ describe('SiteBulkEngine.prepareDeactivate (outlet bulk deactivate job)', () => 
     expect(m.auditCreate).not.toHaveBeenCalled();
   });
 
+  it('17,000 codes (single-column, SheetJS-written, COMPRESSED — the staging hang shape) → prepare + commit FINISH, all deactivated', async () => {
+    const seed: SiteRow[] = Array.from({ length: 17_000 }, (_, i) => ({ id: `s${i}`, code: `OUT${i}`, name: `N${i}`, status: 'ACTIVE' as const }));
+    const m = makePrisma(seed);
+    const ws = XLSX.utils.aoa_to_sheet([['code'], ...seed.map((s) => [s.code])]);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Outlets');
+    const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx', compression: true }) as Buffer;
+
+    const t0 = Date.now();
+    let timer: NodeJS.Timeout | undefined;
+    const res = await Promise.race([
+      run(m, buffer),
+      new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error('deactivate did not finish in 150 s')), 150_000); }),
+    ]).finally(() => clearTimeout(timer));
+    expect(res).toMatchObject({ totalRows: 17_000, updated: 17_000, skipped: 0, errorCount: 0 });
+    expect(m.txQueryRaw).toHaveBeenCalledTimes(17); // 17 set-based UPDATE chunks of 1,000
+    expect(m.executeRaw).toHaveBeenCalledTimes(17); // 17 audit inserts
+    expect(m.findMany).toHaveBeenCalledTimes(4); // 5,000-id load chunks
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(0); // (timing printed by the engine's phase log)
+  }, 240_000);
+
   it('25,001 codes → BulkInputError before any DB work', async () => {
     const m = makePrisma([]);
     const many = Array.from({ length: 25_001 }, (_, i) => `C${i}`);

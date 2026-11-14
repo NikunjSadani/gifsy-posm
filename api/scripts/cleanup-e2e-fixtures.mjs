@@ -17,6 +17,7 @@ const del = async (label, fn) => {
 
 async function main() {
   await del('sessions', () => prisma.userSession.deleteMany({ where: { user: { clientId: cid, email: { notIn: KEEP } } } }));
+  await del('bulkJobs', () => prisma.bulkJob.deleteMany({ where: { clientId: cid } })); // outlet upload/deactivate jobs
   await del('sites', () => prisma.site.deleteMany({ where: { clientId: cid } })); // cascades recces/installs/posms
   await del('imageHashes', () => prisma.imageHash.deleteMany({ where: { clientId: cid } }));
   await del('asmReminders', () => prisma.asmReminderLog.deleteMany({ where: { clientId: cid } }));

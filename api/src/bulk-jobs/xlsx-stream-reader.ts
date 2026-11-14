@@ -1,17 +1,22 @@
-import * as ExcelJS from 'exceljs';
-import { Readable } from 'node:stream';
+import { BulkInputError } from './xlsx-errors';
+import { entryTextChunks, readEntryText, readZipDirectory, ZipEntry } from './xlsx-zip';
 
-/**
- * A USER-FACING problem with the uploaded file (bad columns, too many rows, unreadable workbook).
- * The POST maps it to a 400; the worker records it as the job's FAILED message (exit 0 — nothing is
- * wrong with the infrastructure). Anything that is NOT a BulkInputError is an infrastructure error.
- */
-export class BulkInputError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'BulkInputError';
-  }
-}
+export { BulkInputError };
+
+// ExcelJS internals (exceljs is a declared dependency; no `exports` map, so deep paths resolve). We use
+// ONLY its XML tokeniser + worksheet row builder — never its unzipper-based WorkbookReader (see
+// xlsx-zip.ts for why). Typed locally: these modules ship no .d.ts.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const parseSax: (chunks: AsyncIterable<string>) => AsyncIterable<Array<{ eventType: string; value: any }>> = require('exceljs/lib/utils/parse-sax');
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const WorksheetReader: new (args: {
+  workbook: unknown; id: number; iterator: AsyncIterable<string>; options: Record<string, string>;
+}) => AsyncIterable<{ number: number; values: unknown[] }> = require('exceljs/lib/stream/xlsx/worksheet-reader');
+
+/** Unpacked-size caps (zip-bomb guards): small XML parts, shared strings, the worksheet stream. */
+const MAX_PART_BYTES = 8 * 1024 * 1024;
+const MAX_SHARED_STRINGS_BYTES = 256 * 1024 * 1024;
+const MAX_SHEET_BYTES = 768 * 1024 * 1024;
 
 /** One non-blank data row: its REAL spreadsheet row number + the wanted cells (lower-cased header → text). */
 export interface SheetDataRow {
@@ -72,9 +77,87 @@ export function cellText(v: unknown): string {
   return String(v);
 }
 
+/** `<Relationship Id=… Target=… Type=…/>` entries of a .rels part (attribute order varies). */
+function parseRels(xml: string): Array<{ id: string; target: string; type: string }> {
+  const out: Array<{ id: string; target: string; type: string }> = [];
+  for (const m of xml.matchAll(/<(?:\w+:)?Relationship\b([^>]*)\/?>/g)) {
+    const attr = (n: string) => new RegExp(`\\b${n}="([^"]*)"`).exec(m[1])?.[1] ?? '';
+    out.push({ id: attr('Id'), target: attr('Target'), type: attr('Type') });
+  }
+  return out;
+}
+
+/** Resolve a rels Target (relative to xl/, or absolute "/xl/…") to a zip entry name. */
+function resolveTarget(target: string): string {
+  if (target.startsWith('/')) return target.replace(/^\/+/, '');
+  const parts = `xl/${target}`.split('/');
+  const out: string[] = [];
+  for (const p of parts) {
+    if (p === '..') out.pop();
+    else if (p !== '.' && p !== '') out.push(p);
+  }
+  return out.join('/');
+}
+
 /**
- * STREAM the FIRST worksheet of an .xlsx (ExcelJS WorkbookReader — never materialises the workbook,
- * styles/hyperlinks ignored) into header + non-blank data rows.
+ * Locate the FIRST worksheet (workbook order, as Excel / SheetJS `SheetNames[0]`) and the shared
+ * strings part. Falls back to the lowest-numbered `xl/worksheets/sheetN.xml` if the workbook parts
+ * are missing or unusual.
+ */
+function locateParts(buf: Buffer, entries: Map<string, ZipEntry>): { sheet: ZipEntry | undefined; sst: ZipEntry | undefined } {
+  let sheetName: string | undefined;
+  let sstName: string | undefined;
+  const wb = entries.get('xl/workbook.xml');
+  const wbRels = entries.get('xl/_rels/workbook.xml.rels');
+  if (wb && wbRels) {
+    const rels = parseRels(readEntryText(buf, wbRels, MAX_PART_BYTES));
+    const firstSheet = /<(?:\w+:)?sheet\b[^>]*\br:id="([^"]+)"/.exec(readEntryText(buf, wb, MAX_PART_BYTES));
+    const rel = firstSheet ? rels.find((r) => r.id === firstSheet[1]) : undefined;
+    if (rel) sheetName = resolveTarget(rel.target);
+    const sstRel = rels.find((r) => /\/sharedStrings$/.test(r.type));
+    if (sstRel) sstName = resolveTarget(sstRel.target);
+  }
+  let sheet = sheetName ? entries.get(sheetName) : undefined;
+  if (!sheet) {
+    sheet = [...entries.values()]
+      .filter((e) => /^xl\/worksheets\/sheet\d+\.xml$/.test(e.name))
+      .sort((a, b) => Number(/\d+/.exec(a.name.slice(14))![0]) - Number(/\d+/.exec(b.name.slice(14))![0]))[0];
+  }
+  return { sheet, sst: entries.get(sstName ?? 'xl/sharedStrings.xml') };
+}
+
+/**
+ * The shared-strings table: one string per `<si>`, the concatenation of its `<t>` runs (rich text
+ * flattened, phonetic `<rPh>` runs excluded — what Excel displays). Streamed through ExcelJS's tokeniser.
+ */
+async function readSharedStrings(buf: Buffer, e: ZipEntry): Promise<string[]> {
+  const out: string[] = [];
+  let cur: string | null = null;
+  let inT = false;
+  let inPhonetic = false;
+  for await (const events of parseSax(entryTextChunks(buf, e, MAX_SHARED_STRINGS_BYTES))) {
+    for (const { eventType, value } of events) {
+      if (eventType === 'opentag') {
+        if (value.name === 'si') cur = '';
+        else if (value.name === 't') inT = true;
+        else if (value.name === 'rPh') inPhonetic = true;
+      } else if (eventType === 'text') {
+        if (inT && !inPhonetic && cur !== null) cur += value;
+      } else if (eventType === 'closetag') {
+        if (value.name === 't') inT = false;
+        else if (value.name === 'rPh') inPhonetic = false;
+        else if (value.name === 'si') { out.push(cur ?? ''); cur = null; }
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * STREAM the FIRST worksheet of an .xlsx into header + non-blank data rows. The zip is read from its
+ * central directory and inflated with Node's zlib (xlsx-zip.ts — NOT unzipper, which hung on staging);
+ * the sheet XML is tokenised + turned into rows by ExcelJS's WorksheetReader. Never materialises the
+ * workbook; styles/hyperlinks ignored.
  *
  *  - Header = the first non-blank row; names trimmed + lower-cased (matched case-insensitively, as
  *    before); for a duplicated header the FIRST column wins (SheetJS renamed the rest `x_1`).
@@ -92,23 +175,25 @@ export async function readFirstSheet(buffer: Buffer, opts: ReadSheetOptions): Pr
   let sawSheet = false;
 
   try {
-    const reader = new ExcelJS.stream.xlsx.WorkbookReader(Readable.from([buffer]), {
-      worksheets: 'emit',
-      sharedStrings: 'cache',
-      hyperlinks: 'ignore',
-      styles: 'ignore',
-      entries: 'ignore',
-    });
-    // ExcelJS 4.4 bug: when a worksheet entry comes BEFORE xl/workbook.xml in the zip (SheetJS-written
-    // files, and other generators, order entries that way) `_parseWorksheet` dereferences the not-yet-
-    // parsed `this.model.sheets` and throws. Seeding an empty model makes that lookup a no-op (only the
-    // sheet's display name is lost); workbook.xml, when reached, overwrites it.
-    (reader as unknown as { model?: unknown }).model = { sheets: [] };
-    for await (const sheet of reader) {
+    const entries = readZipDirectory(buffer);
+    const { sheet: sheetEntry, sst } = locateParts(buffer, entries);
+    if (sheetEntry) {
       sawSheet = true;
+      const workbook = {
+        sharedStrings: sst ? await readSharedStrings(buffer, sst) : [],
+        // Styles are ignored (like SheetJS cellDates:false): no number is ever turned into a Date.
+        styles: { getStyleModel: () => undefined },
+        properties: {},
+      };
+      const sheet = new WorksheetReader({
+        workbook,
+        id: 1,
+        iterator: entryTextChunks(buffer, sheetEntry, MAX_SHEET_BYTES),
+        options: { worksheets: 'emit', hyperlinks: 'ignore', styles: 'ignore', sharedStrings: 'cache' },
+      });
       for await (const row of sheet) {
-        const values = (row as unknown as { values: unknown[] }).values ?? [];
-        const rowNumber = (row as unknown as { number: number }).number;
+        const values = row.values ?? [];
+        const rowNumber = row.number;
         // values is 1-based and sparse.
         let blank = true;
         const texts = new Map<number, string>();
@@ -149,7 +234,6 @@ export async function readFirstSheet(buffer: Buffer, opts: ReadSheetOptions): Pr
         }
         if (opts.onProgress && dataRowCount % every === 0) opts.onProgress(dataRowCount);
       }
-      break; // FIRST worksheet only
     }
   } catch (e) {
     if (e instanceof BulkInputError) throw e;

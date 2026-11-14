@@ -253,6 +253,18 @@ describe('SiteBulkEngine.prepareUpload (outlet bulk upload job)', () => {
     expect(m.$transaction).not.toHaveBeenCalled();
   }, 60_000);
 
+  it('25,000 new rows (the cap, compressed) → all inserted in 25 set-based chunks', async () => {
+    const m = makePrisma();
+    const aoa = [['code', 'name', 'rs_code', 'beat_name'],
+      ...Array.from({ length: 25_000 }, (_, i) => [`N${i}`, `Outlet ${i}`, 'RS1', 'B1'])];
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'Sites');
+    const res = await run(m, XLSX.write(wb, { type: 'buffer', bookType: 'xlsx', compression: true }) as Buffer);
+    expect(res).toMatchObject({ totalRows: 25_000, created: 25_000, errorCount: 0 });
+    expect(m.executeRaw).toHaveBeenCalledTimes(25);
+    expect(m.inserts()).toHaveLength(25_000);
+  }, 240_000);
+
   it('trailing blank (formatted, empty) rows are ignored — not counted, not rejected', async () => {
     const m = makePrisma();
     const res = await run(m, buildXlsxBuffer(

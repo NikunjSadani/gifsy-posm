@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { Prisma, Site, SiteStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { normalizeEmail } from '../common/password';
@@ -101,11 +101,28 @@ function chunks<T>(arr: T[], size = BULK_CHUNK_ROWS): T[][] {
  */
 @Injectable()
 export class SiteBulkEngine {
+  private readonly logger = new Logger(SiteBulkEngine.name);
+
   constructor(private readonly prisma: PrismaService) {}
+
+  /**
+   * Phase logger — one line per phase with the step and cumulative time, so a slow/hung job is
+   * diagnosable from Cloud Logging (the worker's stdout) without a debugger.
+   */
+  private phases(jobId: string, kind: 'upload' | 'deactivate') {
+    const start = Date.now();
+    let last = start;
+    return (what: string) => {
+      const now = Date.now();
+      this.logger.log(`bulk job ${jobId} [${kind}] ${what} (+${now - last} ms, ${now - start} ms total)`);
+      last = now;
+    };
+  }
 
   // ── Bulk upload ────────────────────────────────────────────────────────────────
   async prepareUpload(input: BulkEngineInput): Promise<PreparedBulk> {
     const { clientId } = input;
+    const phase = this.phases(input.jobId, 'upload');
     const sheet = await readFirstSheet(input.buffer, {
       requiredHeaders: SITE_UPLOAD_REQUIRED_HEADERS,
       columns: SITE_UPLOAD_HEADERS,
@@ -113,6 +130,7 @@ export class SiteBulkEngine {
       onProgress: input.onProgress,
       progressEvery: BULK_CHUNK_ROWS,
     });
+    phase(`parsed ${sheet.dataRowCount} rows`);
     const get = (cells: Record<string, string>, key: string) => (cells[key] ?? '').trim();
 
     // Which codes already exist in the tenant (case-insensitive, trimmed)? A new outlet MUST carry
@@ -142,6 +160,7 @@ export class SiteBulkEngine {
       })
       : [];
     const userByEmail = new Map(users.map((u) => [u.email as string, u]));
+    phase(`resolved ${existing.length} existing outlets, ${vendors.length} vendors, ${users.length} users`);
 
     const ok: UploadRow[] = [];
     const errorRows: unknown[][] = [];
@@ -267,6 +286,7 @@ export class SiteBulkEngine {
 
     const creates = ok.filter((r) => r.existingId === null);
     const updates = ok.filter((r) => r.existingId !== null);
+    phase(`validated: ${creates.length} to create, ${updates.length} to update, ${errorRows.length} rejected`);
     const report = buildReportXlsx([
       { name: 'Errors', headers: SITE_ERROR_HEADERS, rows: errorRows },
       {
@@ -275,6 +295,7 @@ export class SiteBulkEngine {
         rows: ok.map((r) => [r.code, r.name, r.existingId !== null ? 'Updated' : 'Created']),
       },
     ]);
+    phase(`report built (${report.length} bytes)`);
 
     const planned: BulkOutcome = {
       created: creates.length,
@@ -289,8 +310,17 @@ export class SiteBulkEngine {
       // Upload: every INSERT either lands or the transaction fails (unique index), and every UPDATE
       // targets an outlet resolved in this tenant (outlets are never hard-deleted), so plan = outcome.
       commit: (persistReport) => this.prisma.$transaction(async (tx) => {
-        for (const c of chunks(creates)) await this.insertSites(tx, clientId, c);
-        for (const c of chunks(updates)) await this.updateSites(tx, clientId, c);
+        phase('committing (transaction open)');
+        let n = 0;
+        for (const c of chunks(creates)) {
+          await this.insertSites(tx, clientId, c);
+          phase(`inserted ${(n += c.length)}/${creates.length}`);
+        }
+        n = 0;
+        for (const c of chunks(updates)) {
+          await this.updateSites(tx, clientId, c);
+          phase(`updated ${(n += c.length)}/${updates.length}`);
+        }
         await tx.auditLog.create({
           data: {
             action: 'IMPORT',
@@ -308,7 +338,11 @@ export class SiteBulkEngine {
             },
           },
         });
-        if (persistReport) await persistReport(planned);
+        if (persistReport) {
+          await persistReport(planned);
+          phase('report saved');
+        }
+        phase('committing…');
         return planned;
       }, { timeout: BULK_TX_TIMEOUT_MS, maxWait: 30_000 }),
     };
@@ -389,6 +423,7 @@ export class SiteBulkEngine {
    */
   async prepareDeactivate(input: BulkEngineInput): Promise<PreparedBulk> {
     const { clientId } = input;
+    const phase = this.phases(input.jobId, 'deactivate');
     const sheet = await readFirstSheet(input.buffer, {
       requiredHeaders: SITE_DEACTIVATE_REQUIRED_HEADERS,
       columns: SITE_DEACTIVATE_REQUIRED_HEADERS,
@@ -396,13 +431,16 @@ export class SiteBulkEngine {
       onProgress: input.onProgress,
       progressEvery: BULK_CHUNK_ROWS,
     });
+    phase(`parsed ${sheet.dataRowCount} rows`);
     const codeOf = (cells: Record<string, string>) => (cells.code ?? '').trim();
 
     const ids = (await findSitesByOutletCodesBulk(this.prisma, sheet.rows.map((r) => codeOf(r.cells)), clientId))
       .map((r) => r.id);
+    phase(`matched ${ids.length} outlet codes`);
     const sites: Site[] = [];
     for (const c of chunks(ids, 5000)) {
       sites.push(...await this.prisma.site.findMany({ where: { clientId, id: { in: c } } }));
+      phase(`loaded ${sites.length}/${ids.length} outlets`);
     }
     const siteByCode = new Map(sites.map((s) => [outletCodeKey(s.code), s]));
 
@@ -444,12 +482,19 @@ export class SiteBulkEngine {
       };
     };
 
+    phase(`validated: ${resolved.length} resolved (${toDeactivate.length} active), ${errorRows.length} rejected`);
+    const plan = outcomeFor(new Set(toDeactivate.map((s) => s.id)));
+    phase(`report built (${plan.report.length} bytes)`);
+
     return {
       totalRows: sheet.dataRowCount,
-      ...outcomeFor(new Set(toDeactivate.map((s) => s.id))), // the plan
+      ...plan,
       commit: (persistReport) => this.prisma.$transaction(async (tx) => {
+        phase('committing (transaction open)');
         const flipped = new Set<string>();
+        let n = 0;
         for (const c of chunks(toDeactivate)) {
+          n += c.length;
           const done = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
             UPDATE "sites" SET "status" = 'INACTIVE'::"SiteStatus", "updatedAt" = ${ts}
             WHERE "clientId" = ${clientId} AND "status" = 'ACTIVE'::"SiteStatus"
@@ -458,6 +503,7 @@ export class SiteBulkEngine {
           const doneIds = new Set(done.map((r) => r.id));
           for (const id of doneIds) flipped.add(id);
           const audited = c.filter((s) => doneIds.has(s.id));
+          phase(`deactivated chunk ${n}/${toDeactivate.length} (${doneIds.size} flipped)`);
           if (audited.length === 0) continue;
           await tx.$executeRaw(Prisma.sql`
             INSERT INTO "audit_logs" ("id","actorId","action","entityType","entityId","oldValues",
@@ -489,7 +535,12 @@ export class SiteBulkEngine {
           },
         });
         const outcome = outcomeFor(flipped);
-        if (persistReport) await persistReport(outcome);
+        phase(`final report built (${outcome.updated} deactivated, ${outcome.skipped} already inactive)`);
+        if (persistReport) {
+          await persistReport(outcome);
+          phase('report saved');
+        }
+        phase('committing…');
         return outcome;
       }, { timeout: BULK_TX_TIMEOUT_MS, maxWait: 30_000 }),
     };

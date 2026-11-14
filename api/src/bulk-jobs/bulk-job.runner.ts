@@ -69,12 +69,17 @@ export class BulkJobRunner {
         .catch(() => undefined);
     };
 
+    // One log line per phase (the engine adds its own parse/resolve/commit lines) so a slow or hung
+    // job is diagnosable from Cloud Logging alone.
+    const log = (what: string) => this.logger.log(`bulk job ${id} [${job.kind}]: ${what}`);
+    log(`claimed (tenant ${job.clientId}, file "${job.fileName}")`);
     try {
       const file = await this.storage.downloadBytes(job.fileKey, BULK_MULTER_LIMIT_BYTES);
       if (!file) {
         await this.fail(id, BULK_FILE_MISSING_MESSAGE);
         return 'infra-error';
       }
+      log(`file downloaded (${file.bytes.length} bytes)`);
       const input = {
         jobId: id, clientId: job.clientId, actorId: job.createdById, fileName: job.fileName,
         buffer: file.bytes, onProgress,
@@ -82,12 +87,16 @@ export class BulkJobRunner {
       const prepared: PreparedBulk = job.kind === 'SITE_UPLOAD'
         ? await this.engine.prepareUpload(input)
         : await this.engine.prepareDeactivate(input);
+      log(`prepared ${prepared.totalRows} rows (planned: ${prepared.created} create, ${prepared.updated} update/deactivate, ${prepared.skipped} skip, ${prepared.errorCount} rejected) — committing`);
 
       const resultKey = bulkResultKey(job.clientId, id);
       // The report is uploaded INSIDE the save transaction from the FINAL outcome (what the database
       // actually did), so a committed save always has its report and a failed upload rolls it back.
-      const outcome = await prepared.commit((final) =>
-        this.storage.uploadFile(final.report, resultKey, XLSX_MIME).then(() => undefined));
+      const outcome = await prepared.commit(async (final) => {
+        await this.storage.uploadFile(final.report, resultKey, XLSX_MIME);
+        log(`report saved (${final.report.length} bytes → ${resultKey})`);
+      });
+      log(`committed (${outcome.created} created, ${outcome.updated} updated/deactivated, ${outcome.skipped} skipped, ${outcome.errorCount} rejected)`);
       await progressChain;
 
       // NOT status-guarded: the data is committed, so this truth must win even if a reader marked
@@ -107,6 +116,7 @@ export class BulkJobRunner {
           finishedAt: new Date(),
         },
       });
+      log('SUCCEEDED');
       return 'succeeded';
     } catch (e) {
       await progressChain;

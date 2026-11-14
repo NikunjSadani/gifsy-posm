@@ -422,7 +422,9 @@ bulk-deactivate. Rules that matter:
   `bulk-jobs/<clientId>/<jobId>.xlsx`, creates a `BulkJob` (QUEUED) and returns 202 `{ jobId }`. The
   worker — Cloud Run Job `posm-bulk-worker-<env>` (`node dist/bulk-worker.js`, started per job via the
   Cloud Run Admin API with `BULK_JOB_ID`; **in-process** when `BULK_WORKER_JOB` is unset, i.e. local) —
-  streams the sheet (ExcelJS, blank rows skipped, stops at row 25,001), resolves existing codes / vendors
+  streams the sheet (zip read from its central directory + Node zlib — NOT ExcelJS's unzipper-based
+  WorkbookReader, which hung on staging after the last row of a 17k-row compressed sheet — with ExcelJS's
+  XML tokeniser; blank rows skipped, stops at row 25,001; one log line per phase), resolves existing codes / vendors
   / ASMs with one batched query each, applies the same row rules and messages as before, and saves in
   ONE transaction: new outlets via `INSERT … SELECT FROM unnest(arrays)` with app-generated cuids
   (`common/cuid.ts`, Prisma's cuid-v1 format), existing ones via `UPDATE … FROM unnest(arrays)` where a
