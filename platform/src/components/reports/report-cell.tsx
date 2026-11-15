@@ -17,6 +17,7 @@ import { MapPin } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { MarkupOverlay } from '@/components/ui/markup-overlay';
 import { parseMarkup } from '@/lib/markup';
+import { useImageRetry } from '@/lib/use-image-retry';
 import { reportMediaSrc, gpsMapsUrl, type Cell, type CellTone } from '@/lib/reports/outlet-execution';
 
 /** Chip styling per tone. A tone outside the known set falls back to neutral. */
@@ -44,6 +45,13 @@ export function StatusChip({ label, tone }: { label: string; tone: CellTone }) {
 
 function EmptyDash() {
   return <span className="text-gray-300">—</span>;
+}
+
+/** Lazy thumbnail with ONE delayed retry on error (transient 429 / cold start) — see useImageRetry. */
+function ThumbImg({ src, alt, className }: { src: string; alt: string; className: string }) {
+  const img = useImageRetry(src);
+  // eslint-disable-next-line @next/next/no-img-element -- auth-gated dynamic media stream, not an optimizable static asset
+  return <img src={img.src} alt={alt} loading="lazy" className={className} onError={img.onError} />;
 }
 
 export function ReportCell({
@@ -94,13 +102,11 @@ export function ReportCell({
               // overlay's 0..1 coords align to the image content box — the capture/review contract.
               // Recce photos are 4:3, so at w-14 the thumbnail stays within the row height.
               <span className="relative block w-14">
-                {/* eslint-disable-next-line @next/next/no-img-element -- auth-gated dynamic media stream */}
-                <img src={src} alt={alt} loading="lazy" className="block h-auto w-full bg-gray-100" />
+                <ThumbImg src={src} alt={alt} className="block h-auto w-full bg-gray-100" />
                 <MarkupOverlay markup={cell.markup} />
               </span>
             ) : (
-              /* eslint-disable-next-line @next/next/no-img-element -- auth-gated dynamic media stream, not an optimizable static asset */
-              <img src={src} alt={alt} loading="lazy" className="block h-11 w-11 object-cover bg-gray-100" />
+              <ThumbImg src={src} alt={alt} className="block h-11 w-11 object-cover bg-gray-100" />
             )}
           </button>
           {hasGeo && (

@@ -62,6 +62,8 @@ export interface QualityFlags {
   siteToRecceMeters?: number | null;
   siteToInstallMeters?: number | null;
   recceToInstallMeters?: number | null;
+  /** Before/after aHash Hamming distance (bits of 256); < 5 ⇒ beforeAfterDiffOk false. */
+  beforeAfterHamming?: number | null;
   [key: string]: unknown;
 }
 
@@ -98,7 +100,11 @@ export interface CompareRow {
   /** true = inside fence · false = outside fence · null = not verified. */
   geoFenceOk: boolean | null;
   distanceFromRecce: number | null;
-  /** true = differs from recce (ok) · false = identical (blocked at submit) · null = not verifiable. */
+  /**
+   * true = differs from recce (ok) · false = NEAR-IDENTICAL to the recce photo (a reviewer
+   * similarity flag — never blocks the submit) · null = not verifiable. The measured fingerprint
+   * distance rides in `qualityFlags.beforeAfterHamming` (bits of 256; null when unverifiable).
+   */
   beforeAfterDiffOk: boolean | null;
   qualityFlags: QualityFlags | null;
 }
@@ -326,10 +332,30 @@ export function activeQualityFlags(flags: QualityFlags | null | undefined): stri
   return FLAG_LABELS.filter((f) => flags[f.key] === true).map((f) => f.label);
 }
 
-/** Whether a compare row carries any auditor-relevant warning (flags, outside/unverified geo, no-diff). */
+/** Below this many differing aHash bits (of 256) the install photo counts as near-identical (API floor). */
+export const BEFORE_AFTER_MIN_HAMMING = 5;
+
+/**
+ * The ONE before/after similarity verdict, shared by the per-element badge (before-after.tsx) and the
+ * queue's "N to check" count ({@link hasIntegrityWarning}) so the two can never disagree:
+ *   - 'similar'    — a MEASURED fingerprint distance (`qualityFlags.beforeAfterHamming`) below the floor;
+ *   - 'unverified' — the check could not run (`beforeAfterDiffOk` null);
+ *   - 'ok'         — anything else, INCLUDING a legacy `beforeAfterDiffOk: false` with no measured
+ *                    distance (an older check we can no longer substantiate → no badge, not counted).
+ */
+export function beforeAfterSimilarity(
+  row: Pick<CompareRow, 'beforeAfterDiffOk' | 'qualityFlags'>,
+): 'similar' | 'unverified' | 'ok' {
+  const h = row.qualityFlags?.beforeAfterHamming;
+  if (typeof h === 'number' && Number.isFinite(h)) return h < BEFORE_AFTER_MIN_HAMMING ? 'similar' : 'ok';
+  if (row.beforeAfterDiffOk == null) return 'unverified';
+  return 'ok';
+}
+
+/** Whether a compare row carries any auditor-relevant warning (flags, outside/unverified geo, similar/unverified photo). */
 export function hasIntegrityWarning(row: Pick<CompareRow, 'geoFenceOk' | 'beforeAfterDiffOk' | 'qualityFlags'>): boolean {
   if (geoStatus(row.geoFenceOk) !== 'inside') return true;
-  if (row.beforeAfterDiffOk !== true) return true;
+  if (beforeAfterSimilarity(row) !== 'ok') return true;
   return activeQualityFlags(row.qualityFlags).length > 0;
 }
 

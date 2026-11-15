@@ -5,6 +5,7 @@ import helmet                     from 'helmet';
 import { json, urlencoded }       from 'express';
 import { Logger as PinoLogger }   from 'nestjs-pino';
 import { AppModule }              from './app.module';
+import { configuredProxySecret }  from './common/throttle/client-ip';
 
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
@@ -18,6 +19,15 @@ async function bootstrap() {
     const missing = ['DATABASE_URL', 'JWT_SECRET'].filter((k) => !process.env[k]?.trim());
     if (missing.length) {
       throw new Error(`Missing required environment variable(s) in production: ${missing.join(', ')}`);
+    }
+    // NOT fatal: without the frontend↔API shared secret the API simply never trusts the forwarded
+    // client-IP header (common/throttle/client-ip.ts) → per-IP throttles key on the frontend's address
+    // (shared by every user), exactly the pre-fix behaviour. Warn once so it's visible in the logs.
+    if (!configuredProxySecret()) {
+      logger.warn(
+        'PROXY_SHARED_SECRET is not set — the forwarded client IP is ignored; per-IP rate limits ' +
+          'key on the frontend address (shared by all users). Bind posm-<env>-proxy-shared-secret.',
+      );
     }
   }
 
@@ -33,6 +43,10 @@ async function bootstrap() {
   // proxy (local), so a client-supplied X-Forwarded-For can never spoof its IP to evade throttling.
   // ⚠️ A wrong value makes the throttle either spoofable (too high) or coarse (too low) — set it
   // deliberately at deploy time; see DEPLOY-ENV-VARS.md.
+  // NOTE: browser traffic reaches the API via the Next frontend, so `req.ip` is the frontend's
+  // address either way; the REAL client IP arrives in a secret-authenticated header instead
+  // (common/throttle/client-ip.ts). Leave this unset in cloud — the API is publicly reachable, so a
+  // trusted X-Forwarded-For would be spoofable by any direct caller.
   const trustProxyHops = Number(process.env.TRUST_PROXY_HOPS ?? 0);
   if (Number.isFinite(trustProxyHops) && trustProxyHops > 0) {
     (app.getHttpAdapter().getInstance() as { set: (k: string, v: unknown) => void }).set(

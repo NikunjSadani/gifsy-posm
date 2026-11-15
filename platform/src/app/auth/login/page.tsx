@@ -13,6 +13,8 @@ import Image from 'next/image';
 import { useRouter, useSearchParams } from 'next/navigation';
 import toast from 'react-hot-toast';
 import { getRoleHome } from '@/lib/auth-client';
+import { unavailableMessage } from '@/lib/api-client';
+import { safeNextPath } from '@/lib/safe-next';
 import { loginAction } from '@/lib/field/login-action';
 import { CLIENT_ID } from '@/lib/field/config';
 import { InstallButton } from '@/components/pwa/install-button';
@@ -28,12 +30,31 @@ function LoginInner() {
   // re-rendered the disabled button, which would fire two login requests.
   const submittingRef = useRef(false);
 
-  // Surface a session-expiry bounce (proxy redirects here with ?expired=1).
+  // Busy bounce only: the page the proxy was trying to open (`next`, validated same-origin relative path —
+  // never an open redirect). Captured ONCE at mount, so it survives the param-stripping replace below.
+  const [tryAgainHref] = useState<string | null>(() =>
+    searchParams.get('busy') ? safeNextPath(searchParams.get('next')) : null,
+  );
+
+  // Surface a proxy bounce: ?expired=1 = the refresh was REJECTED (session over); ?busy=429 / ?busy=1 =
+  // the refresh was only temporarily unavailable (rate limited / 5xx-network) — the session cookies are
+  // intact, so the user can simply go back shortly rather than having been logged out. Only a 429 says
+  // "too many requests"; anything else gets the neutral busy-or-unreachable copy (or the offline line
+  // when the browser has no network). Then strip the params so a reload doesn't repeat the notice.
   useEffect(() => {
-    if (searchParams.get('expired')) {
+    const busy = searchParams.get('busy');
+    const expired = searchParams.get('expired');
+    if (!busy && !expired) return;
+    if (busy) {
+      toast(unavailableMessage(busy === '429' ? 429 : null), {
+        id: 'session-busy',
+        duration: 6000,
+      });
+    } else {
       toast('Your session expired. Please sign in again.', { icon: '🔒' });
     }
-  }, [searchParams]);
+    router.replace('/auth/login');
+  }, [searchParams, router]);
 
   const canSubmit = email.trim().length > 0 && password.length > 0;
 
@@ -96,6 +117,17 @@ function LoginInner() {
           <h1 className="text-2xl font-bold text-gray-900">Welcome</h1>
           <p className="text-gray-500 mt-1 text-sm">Sign in to continue</p>
         </div>
+
+        {tryAgainHref && (
+          // The session is still alive (the refresh was only busy) — offer the page they were opening.
+          // A full navigation (not a router push) so the proxy re-attempts the silent refresh.
+          <p className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+            You may still be signed in.{' '}
+            <a href={tryAgainHref} className="font-semibold underline">
+              Try again
+            </a>
+          </p>
+        )}
 
         <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6 fade-in">
           <label htmlFor="email" className="block text-sm font-medium text-gray-700 mb-2">

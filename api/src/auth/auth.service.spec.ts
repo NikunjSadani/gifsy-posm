@@ -341,6 +341,51 @@ describe('AuthService', () => {
       expect(mockPrisma.auditLog.create).not.toHaveBeenCalled();
     });
 
+    // ── refresh AFTER a single-session LOGOUT is NOT theft ─────────────────────────
+    // logoutSession revokes with revokedAt === expiresAt (same instant); a rotation only sets revokedAt
+    // (expiresAt stays ~7d out). A logged-out token replayed later (stale tab, a request that raced the
+    // logout) must get a plain 401 — no sessionsInvalidBefore stamp, no all-device revoke, no
+    // refresh_token_reuse security event — just a low-severity SESSION audit entry.
+    it('logged-out token (revokedAt === expiresAt) replayed >grace → plain 401, NO lineage kill, low-severity audit', async () => {
+      const at = new Date(Date.now() - 7_000);
+      mockPrisma.userSession.findUnique.mockResolvedValue(liveSession({ revokedAt: at, expiresAt: new Date(at) }));
+      mockPrisma.userSession.findFirst.mockResolvedValue(null); // no live successor (would be "true reuse")
+      mockPrisma.auditLog.create.mockResolvedValue({});
+
+      await expect(service.refreshToken('rt')).rejects.toThrow('Session expired');
+
+      expect(mockPrisma.user.update).not.toHaveBeenCalled();            // no sessionsInvalidBefore stamp
+      expect(mockPrisma.userSession.updateMany).not.toHaveBeenCalled(); // no all-device revoke
+      expect(mockPrisma.userSession.create).not.toHaveBeenCalled();
+      expect(mockPrisma.auditLog.create).toHaveBeenCalledTimes(1);
+      const audit = mockPrisma.auditLog.create.mock.calls[0][0].data;
+      expect(audit).toMatchObject({ action: 'LOGOUT', entityType: 'SESSION', entityId: 'u1', actorId: 'u1' });
+      expect(audit.metadata.event).toBe('refresh_after_logout');
+      expect(audit.metadata.sessionId).toBe('sess_x');
+    });
+
+    it('logged-out token: a failed audit write still answers a plain 401', async () => {
+      const at = new Date(Date.now() - 7_000);
+      mockPrisma.userSession.findUnique.mockResolvedValue(liveSession({ revokedAt: at, expiresAt: new Date(at) }));
+      mockPrisma.userSession.findFirst.mockResolvedValue(null);
+      mockPrisma.auditLog.create.mockRejectedValueOnce(new Error('audit db down'));
+      await expect(service.refreshToken('rt')).rejects.toThrow('Session expired');
+      expect(mockPrisma.user.update).not.toHaveBeenCalled();
+      expect(mockPrisma.userSession.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('a ROTATED token (revokedAt set, expiresAt still in the future) replayed >grace keeps the theft response', async () => {
+      // Same as "true reuse" above, stated against the logout marker: expiresAt !== revokedAt.
+      mockPrisma.userSession.findUnique.mockResolvedValue(liveSession({ revokedAt: new Date(Date.now() - 7_000) }));
+      mockPrisma.userSession.findFirst.mockResolvedValue(null);
+      mockPrisma.user.update.mockResolvedValue({});
+      mockPrisma.userSession.updateMany.mockResolvedValue({ count: 1 });
+      mockPrisma.auditLog.create.mockResolvedValue({});
+      await expect(service.refreshToken('rt')).rejects.toThrow('Session expired');
+      expect(mockPrisma.user.update).toHaveBeenCalledTimes(1);
+      expect(mockPrisma.auditLog.create.mock.calls[0][0].data.metadata.event).toBe('refresh_token_reuse');
+    });
+
     // ── post-mint re-read: logout-all landing DURING the refresh revokes the successor ──
     it('post-mint re-read: a logout-all stamp post-dating the predecessor revokes the just-minted successor → 401', async () => {
       mockPrisma.userSession.findUnique.mockResolvedValue(liveSession()); // read BEFORE the stamp: clean
@@ -407,6 +452,101 @@ describe('AuthService', () => {
       const audit = mockPrisma.auditLog.create.mock.calls[0][0].data;
       expect(audit).toMatchObject({ action: 'LOGOUT', actorId: 'me1' });
       expect(audit.metadata).toMatchObject({ event: 'logout_all_sessions', revoked: 3 });
+    });
+  });
+
+  // ── logoutSession — single-session server-side logout ─────────────────────────
+  describe('logoutSession', () => {
+    // A tiny stateful user_sessions table so logout → refresh interplay is exercised for real.
+    type Row = ReturnType<typeof liveSession>;
+    let rows: Row[];
+    const user = liveSession().user;
+    const matches = (r: Row, where: Record<string, any>) =>
+      Object.entries(where).every(([k, v]) => (r as any)[k] === v);
+
+    beforeEach(() => {
+      rows = [
+        liveSession({ id: 'sess_a', refreshTokenHash: sha256('rt-a') }),
+        liveSession({ id: 'sess_b', refreshTokenHash: sha256('rt-b') }), // another device, same user
+      ];
+      mockPrisma.userSession.findUnique.mockImplementation(async ({ where }: any) => {
+        const r = rows.find((x) => x.refreshTokenHash === where.refreshTokenHash);
+        return r ? { ...r, user } : null;
+      });
+      mockPrisma.userSession.updateMany.mockImplementation(async ({ where, data }: any) => {
+        const hit = rows.filter((r) => matches(r, where));
+        hit.forEach((r) => Object.assign(r, data));
+        return { count: hit.length };
+      });
+      mockPrisma.userSession.create.mockImplementation(async ({ data }: any) => {
+        const r = liveSession({ id: `sess_${rows.length}`, ...data, revokedAt: null });
+        rows.push(r);
+        return r;
+      });
+      mockPrisma.userSession.findFirst.mockResolvedValue(null);
+      mockPrisma.user.findUnique.mockResolvedValue({ sessionsInvalidBefore: null });
+      mockPrisma.auditLog.create.mockResolvedValue({});
+    });
+
+    it('revokes ONLY the session of the presented refresh token (keyed on its hash)', async () => {
+      await expect(service.logoutSession('rt-a')).resolves.toBeUndefined();
+      expect(rows.find((r) => r.id === 'sess_a')!.revokedAt).toBeInstanceOf(Date);
+      expect(rows.find((r) => r.id === 'sess_b')!.revokedAt).toBeNull();
+      // never the logout-all authority
+      expect(mockPrisma.user.update).not.toHaveBeenCalled();
+      expect(mockPrisma.userSession.updateMany).toHaveBeenCalledWith({
+        where: { refreshTokenHash: sha256('rt-a'), revokedAt: null },
+        data:  { revokedAt: expect.any(Date), expiresAt: expect.any(Date) },
+      });
+    });
+
+    it('the logged-out refresh token then fails refresh (401); the other device still refreshes', async () => {
+      await service.logoutSession('rt-a');
+      await expect(service.refreshToken('rt-a')).rejects.toMatchObject({ status: 401 });
+      const res = await service.refreshToken('rt-b');
+      expect(res.accessToken).toBe('mock.jwt.token');
+    });
+
+    it('writes revokedAt === expiresAt (the logout marker), so replaying the logged-out token LATER is a plain 401 — no logout-everywhere', async () => {
+      await service.logoutSession('rt-a');
+      const a = rows.find((r) => r.id === 'sess_a')!;
+      expect((a.expiresAt as Date).getTime()).toBe((a.revokedAt as unknown as Date).getTime());
+      // Age the logout past the rotation grace, as a stale tab replaying it minutes later would.
+      const old = new Date(Date.now() - 60_000);
+      Object.assign(a, { revokedAt: old, expiresAt: new Date(old) });
+      mockPrisma.userSession.updateMany.mockClear();
+      mockPrisma.auditLog.create.mockClear();
+
+      await expect(service.refreshToken('rt-a')).rejects.toMatchObject({ status: 401 });
+
+      expect(mockPrisma.user.update).not.toHaveBeenCalled();
+      expect(mockPrisma.userSession.updateMany).not.toHaveBeenCalled();
+      expect(rows.find((r) => r.id === 'sess_b')!.revokedAt).toBeNull(); // other device untouched
+      expect(mockPrisma.auditLog.create.mock.calls[0][0].data.metadata.event).toBe('refresh_after_logout');
+    });
+
+    it('is idempotent: a second logout (already revoked) resolves the same way and writes nothing more', async () => {
+      await service.logoutSession('rt-a');
+      const firstRevokedAt = rows[0].revokedAt;
+      mockPrisma.userSession.updateMany.mockClear();
+      mockPrisma.auditLog.create.mockClear();
+      await expect(service.logoutSession('rt-a')).resolves.toBeUndefined();
+      expect(rows[0].revokedAt).toBe(firstRevokedAt);
+      expect(mockPrisma.auditLog.create).not.toHaveBeenCalled();
+    });
+
+    it('an unknown / garbage token resolves the same way (never leaks whether it existed)', async () => {
+      await expect(service.logoutSession('garbage')).resolves.toBeUndefined();
+      expect(rows.every((r) => r.revokedAt === null)).toBe(true);
+    });
+
+    it('audits the single-session logout best-effort (an audit failure never fails the logout)', async () => {
+      mockPrisma.auditLog.create.mockRejectedValueOnce(new Error('audit down'));
+      await expect(service.logoutSession('rt-a')).resolves.toBeUndefined();
+      expect(mockPrisma.auditLog.create.mock.calls[0][0].data).toMatchObject({
+        action: 'LOGOUT', entityType: 'SESSION', entityId: 'u1', actorId: 'u1',
+        metadata: { event: 'logout_session', sessionId: 'sess_a' },
+      });
     });
   });
 

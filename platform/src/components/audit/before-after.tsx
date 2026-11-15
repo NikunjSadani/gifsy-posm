@@ -13,6 +13,7 @@ import { GeoBadge } from './geo-badge';
 import { DistancePill } from './distance-pill';
 import {
   activeQualityFlags,
+  beforeAfterSimilarity,
   formatLatLng,
   type CompareRow,
 } from '@/lib/audit/api';
@@ -47,7 +48,10 @@ export function BeforeAfter({
 }) {
   const dims = dimensionsLabel(row.dimensions);
   const flags = activeQualityFlags(row.qualityFlags);
-  const noDiff = row.beforeAfterDiffOk !== true; // false = identical, null = not verifiable
+  // The shared verdict (also drives the queue's "N to check"): 'similar' only for a MEASURED hamming
+  // below the floor — a legacy `false` with no measured distance shows no badge.
+  const similarity = beforeAfterSimilarity(row);
+  const noDiff = similarity !== 'ok';
   const recceCoords = row.reccePhoto?.geo
     ? formatLatLng(row.reccePhoto.geo.lat, row.reccePhoto.geo.lng)
     : null;
@@ -128,10 +132,24 @@ export function BeforeAfter({
           something to flag, so a clean element has no empty strip. */}
       {(noDiff || flags.length > 0) && (
         <div className="flex flex-wrap items-center gap-2 px-4 py-3 border-t border-gray-100">
-          {noDiff && (
+          {similarity === 'similar' && (
+            /* Near-identical similarity HINT (aHash < 5 of 256 bits apart). Never blocked the submit;
+               honest copy: an automatic hint for the reviewer, not proof of reuse. */
+            <span
+              data-testid="similar-to-recce-badge"
+              className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800"
+            >
+              <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+              Looks very similar to the recce photo
+              <span className="font-normal text-amber-700">
+                · automatic similarity hint, not proof of reuse — compare both photos
+              </span>
+            </span>
+          )}
+          {similarity === 'unverified' && (
             <span className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-700">
-              <AlertTriangle className="h-3 w-3" />
-              {row.beforeAfterDiffOk === false ? 'Identical to recce' : 'Before/after not verified'}
+              <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+              Before/after not verified
             </span>
           )}
           {flags.map((f) => (

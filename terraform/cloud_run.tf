@@ -133,6 +133,10 @@ resource "google_cloud_run_v2_service" "api" {
       client,
       client_version,
       template[0].containers[0].image, # CI owns the image
+      # Traffic is owned out-of-band (CI `update-traffic --to-latest`; rollback `--to-revisions`,
+      # DEPLOY-RUNBOOK §4). Never let a `terraform apply` re-route it — e.g. un-pin a rolled-back
+      # prod revision. Consequence: a `traffic {}` block added here later would be IGNORED.
+      traffic,
     ]
 
     precondition {
@@ -221,6 +225,7 @@ resource "google_cloud_run_v2_service" "frontend" {
       client,
       client_version,
       template[0].containers[0].image, # CI owns the image
+      traffic,                         # CI/rollback own traffic — see the api service above
     ]
   }
 
@@ -306,6 +311,7 @@ resource "google_cloud_run_v2_service" "frontend_e2e" {
       client,
       client_version,
       template[0].containers[0].image, # CI owns the image
+      traffic,                         # CI owns traffic (deploy-staging `--to-latest`)
     ]
   }
 

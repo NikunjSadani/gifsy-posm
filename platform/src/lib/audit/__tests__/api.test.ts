@@ -9,6 +9,7 @@ import {
   reasonLabel,
   activeQualityFlags,
   hasIntegrityWarning,
+  beforeAfterSimilarity,
   REJECT_REASONS,
   type QualityFlags,
 } from '@/lib/audit/api';
@@ -115,9 +116,28 @@ describe('hasIntegrityWarning', () => {
     expect(hasIntegrityWarning({ geoFenceOk: false, beforeAfterDiffOk: true, qualityFlags: {} })).toBe(true);
     expect(hasIntegrityWarning({ geoFenceOk: null, beforeAfterDiffOk: true, qualityFlags: {} })).toBe(true);
   });
-  it('warns when before/after is not confirmed different', () => {
+  it('warns when before/after is not verifiable, or MEASURED near-identical (hamming < 5)', () => {
     expect(hasIntegrityWarning({ geoFenceOk: true, beforeAfterDiffOk: null, qualityFlags: {} })).toBe(true);
-    expect(hasIntegrityWarning({ geoFenceOk: true, beforeAfterDiffOk: false, qualityFlags: {} })).toBe(true);
+    expect(
+      hasIntegrityWarning({ geoFenceOk: true, beforeAfterDiffOk: false, qualityFlags: { beforeAfterHamming: 3 } }),
+    ).toBe(true);
+  });
+  it('a legacy false with NO measured hamming is not a warning (matches the badge: none shown)', () => {
+    expect(hasIntegrityWarning({ geoFenceOk: true, beforeAfterDiffOk: false, qualityFlags: {} })).toBe(false);
+    expect(hasIntegrityWarning({ geoFenceOk: true, beforeAfterDiffOk: false, qualityFlags: null })).toBe(false);
+    // A measured distance ≥ 5 is never "similar", whatever the stored boolean says.
+    expect(
+      hasIntegrityWarning({ geoFenceOk: true, beforeAfterDiffOk: false, qualityFlags: { beforeAfterHamming: 12 } }),
+    ).toBe(false);
+  });
+  it('beforeAfterSimilarity: similar only for a numeric hamming < 5; unverified for null; ok otherwise', () => {
+    expect(beforeAfterSimilarity({ beforeAfterDiffOk: false, qualityFlags: { beforeAfterHamming: 0 } })).toBe('similar');
+    expect(beforeAfterSimilarity({ beforeAfterDiffOk: false, qualityFlags: { beforeAfterHamming: 4 } })).toBe('similar');
+    expect(beforeAfterSimilarity({ beforeAfterDiffOk: true, qualityFlags: { beforeAfterHamming: 5 } })).toBe('ok');
+    expect(beforeAfterSimilarity({ beforeAfterDiffOk: false, qualityFlags: null })).toBe('ok');
+    expect(beforeAfterSimilarity({ beforeAfterDiffOk: false, qualityFlags: { beforeAfterHamming: Number.NaN } })).toBe('ok');
+    expect(beforeAfterSimilarity({ beforeAfterDiffOk: null, qualityFlags: { beforeAfterHamming: null } })).toBe('unverified');
+    expect(beforeAfterSimilarity({ beforeAfterDiffOk: true, qualityFlags: null })).toBe('ok');
   });
   it('warns when any soft flag is raised', () => {
     expect(

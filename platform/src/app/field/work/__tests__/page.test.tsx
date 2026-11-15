@@ -21,12 +21,17 @@ vi.mock('next/link', () => ({
   ),
 }));
 
-// A device filter is present by default; `saved.value = null` exercises the redirect-when-none gate.
-const { saved } = vi.hoisted(() => ({
+// A device filter is present by default; `saved.value = null` exercises the no-RS (All RS) mode.
+const { saved, clearFilter } = vi.hoisted(() => ({
   saved: { value: { rsCode: 'RS1', beatNames: [] as string[] } as null | { rsCode: string; beatNames: string[] } },
+  clearFilter: vi.fn(),
 }));
 vi.mock('@/lib/field/outlet-filter', () => ({
   getOutletFilter: () => saved.value,
+  clearOutletFilter: () => {
+    clearFilter();
+    saved.value = null;
+  },
   beatSummary: () => 'All beats',
 }));
 
@@ -124,15 +129,67 @@ describe('MyWorkPage — rejected re-capture surfacing', () => {
 
 // Lint-fix regression (react-hooks/set-state-in-effect): the device filter is now read via lazy
 // initial state, and the spinner/clear-error step moved from the fetch into the Retry handler.
-describe('MyWorkPage — filter gate + Retry', () => {
-  it('no saved device filter → redirects to /field/sites and never loads work', async () => {
+describe('MyWorkPage — RS is OPTIONAL (owner 2026-11-15) + Retry', () => {
+  it('no saved device filter → NO redirect; loads ALL the exec\'s own work in ONE unfiltered drain, chip reads "All RS"', async () => {
     saved.value = null;
+    const MANUAL_WAITING = row({ id: 'man-w', status: 'SUBMITTED', recceMode: 'MANUAL', hoReviewStatus: 'PENDING',
+      site: { id: 'site-mw', code: 'CMW', name: 'Manual Waiting Outlet', town: null } });
+    const APP_READY = row({ id: 'app-ok', status: 'APPROVED', recceMode: 'APP', hoReviewStatus: 'APPROVED', installStatus: null,
+      site: { id: 'site-ok', code: 'COK', name: 'Ready Outlet In RS9', town: null } });
+    apiGet.mockImplementation(() =>
+      Promise.resolve({ success: true, data: { recces: [MANUAL_WAITING, APP_READY], total: 2, page: 1, limit: 200 } }));
     await act(async () => {
       render(<MyWorkPage />);
     });
-    expect(replace).toHaveBeenCalledWith('/field/sites');
-    expect(apiGet).not.toHaveBeenCalled();
-    expect(screen.getByLabelText('Loading')).toBeInTheDocument();
+    expect(await screen.findByText('Ready Outlet In RS9')).toBeInTheDocument();
+    expect(screen.getByText('Manual Waiting Outlet')).toBeInTheDocument();
+    expect(replace).not.toHaveBeenCalled();
+    // ONE recce drain with no RS / beat / mode filter — the API vendor + submitter scopes it.
+    const urls = apiGet.mock.calls.map((c) => c[0] as string);
+    expect(urls).toHaveLength(1);
+    expect(urls[0]).toMatch(/^\/api\/recce\?/);
+    expect(urls[0]).not.toMatch(/rsCode|beatNames|recceMode/);
+    expect(screen.getByTestId('work-filter-chip')).toHaveTextContent('All RS');
+    expect(screen.getByRole('link', { name: /Filter by RS/ })).toHaveAttribute('href', '/field/sites');
+  });
+
+  it('distance sort uses the outlet geotag ON the recce rows — no sites request (never drains the fleet)', async () => {
+    saved.value = null;
+    apiGet.mockImplementation(() => Promise.resolve({ success: true, data: { recces: [
+      row({ id: 'a', status: 'SUBMITTED', recceMode: 'MANUAL', site: { id: 's-a', code: 'CA', name: 'Outlet A', town: null, lat: 19.0, lng: 72.8 } }),
+    ], total: 1, page: 1, limit: 200 } }));
+    await act(async () => {
+      render(<MyWorkPage />);
+    });
+    expect(await screen.findByText('Outlet A')).toBeInTheDocument();
+    expect(apiGet.mock.calls.some((c) => String(c[0]).includes('/api/sites'))).toBe(false);
+  });
+
+  it('with an RS saved: chip shows it; "Clear" drops the filter and reloads ALL work', async () => {
+    await act(async () => {
+      render(<MyWorkPage />);
+    });
+    const chip = await screen.findByTestId('work-filter-chip');
+    expect(chip).toHaveTextContent('RS1');
+    expect(apiGet.mock.calls.some((c) => String(c[0]).includes('rsCode=RS1'))).toBe(true);
+    apiGet.mockClear();
+    await act(async () => {
+      screen.getByRole('button', { name: 'Clear RS filter' }).click();
+    });
+    expect(clearFilter).toHaveBeenCalled();
+    expect(await screen.findByText('All RS')).toBeInTheDocument();
+    const urls = apiGet.mock.calls.map((c) => c[0] as string);
+    expect(urls).toHaveLength(1);
+    expect(urls[0]).not.toMatch(/rsCode/);
+  });
+
+  it('an RS-filtered empty result says so and offers to clear (not "No work yet")', async () => {
+    apiGet.mockImplementation(() => Promise.resolve({ success: true, data: { recces: [], total: 0, page: 1, limit: 200 } }));
+    await act(async () => {
+      render(<MyWorkPage />);
+    });
+    expect(await screen.findByText('No work in this RS')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Show all RS' })).toBeInTheDocument();
   });
 
   it('Retry shows the spinner again (error cleared), then the reloaded work', async () => {

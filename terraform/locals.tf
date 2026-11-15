@@ -63,6 +63,7 @@ locals {
     "migrate-database-url", # ELEVATED migrate-user URL — read ONLY by the migrate job's SA
     "db-password",          # the runtime (posm_app) role password — for roles.sql + rotation without reading the URL
     "jwt-secret",
+    "proxy-shared-secret", # frontend→API proof for the forwarded real client IP (x-posm-proxy-secret)
     "msg91-auth-key",
     "msg91-otp-template-id",
     "msg91-smtp-pass",
@@ -72,12 +73,13 @@ locals {
   # owner replaces out-of-band by adding a new version (Cloud Run reads `latest`).
   # (Names and values are kept in separate locals: a for_each may not iterate a collection
   # that carries sensitive values, so the resource iterates the names and looks values up.)
-  secret_managed_names = toset(["database-url", "migrate-database-url", "db-password", "jwt-secret"])
+  secret_managed_names = toset(["database-url", "migrate-database-url", "db-password", "jwt-secret", "proxy-shared-secret"])
   secret_managed_values = {
     "database-url"         = local.database_url
     "migrate-database-url" = local.migrate_database_url
     "db-password"          = random_password.runtime.result
     "jwt-secret"           = random_password.jwt.result
+    "proxy-shared-secret"  = random_password.proxy_shared.result
   }
   secret_placeholder_names = setsubtract(local.secret_names, local.secret_managed_names)
   secret_placeholder_value = "REPLACE_ME_OUT_OF_BAND"
@@ -86,13 +88,15 @@ locals {
   api_secret_env = {
     DATABASE_URL          = "database-url"
     JWT_SECRET            = "jwt-secret"
+    PROXY_SHARED_SECRET   = "proxy-shared-secret" # MUST be the same secret as the frontend's (client-ip trust)
     MSG91_AUTH_KEY        = "msg91-auth-key"
     MSG91_OTP_TEMPLATE_ID = "msg91-otp-template-id"
     MSG91_SMTP_PASS       = "msg91-smtp-pass"
     MSG91_SMTP_USER       = "msg91-smtp-user"
   }
   frontend_secret_env = {
-    JWT_SECRET = "jwt-secret" # MUST be the same secret as the api's — the frontend proxy verifies tokens
+    JWT_SECRET          = "jwt-secret"          # MUST be the same secret as the api's — the frontend proxy verifies tokens
+    PROXY_SHARED_SECRET = "proxy-shared-secret" # MUST be the same secret as the api's — proves the forwarded client IP
   }
   migrate_secret_env = {
     DATABASE_URL = "migrate-database-url" # the migrate job runs as the ELEVATED user

@@ -84,7 +84,12 @@ export async function logout(): Promise<void> {
     /* even if the cookie-clear call fails, still clear local state + redirect */
   }
   if (typeof window !== 'undefined') {
-    localStorage.removeItem(USER_KEY);
+    try {
+      localStorage.removeItem(USER_KEY);
+      localStorage.removeItem('token'); // legacy key — never a real token now, but never leave it behind
+    } catch {
+      /* storage blocked — still leave for the login page */
+    }
     // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- intentional hard reload on logout: resets all in-memory client state so nothing from the old session survives
     window.location.href = '/auth/login';
   }

@@ -526,7 +526,10 @@ describe('ApprovalService.waterfall — scoped counts', () => {
       hoReviewStatus: 'APPROVED',
       installation: null,
     });
-    expect(fns.installation.count.mock.calls[1][0].where).toMatchObject({ status: 'AUDIT_APPROVED' });
+    // audited = the SHARED outcome rule (AUDIT_APPROVED or an HO-overruled audit reject).
+    expect(fns.installation.count.mock.calls[1][0].where).toMatchObject({
+      AND: [{ OR: [{ status: 'AUDIT_APPROVED' }, { status: 'AUDIT_REJECTED', hoReviewStatus: 'APPROVED' }] }],
+    });
   });
 
   it('reports ASM-approved (approved) and HO-approved (hoApproved) as DISTINCT counts', async () => {
@@ -717,7 +720,7 @@ describe('ApprovalService.records — scoped per-tile drill-down', () => {
     const res = await svc.records(user({ role: 'ASM', sub: 'asm-7', clientId: 'c1' }), { stage: RecordsStage.INSTALLED });
     const installWhere = { clientId: 'c1', site: { asmUserId: 'asm-7' } };
     expect(fns.installation.findMany.mock.calls[0][0].where).toEqual(installWhere);
-    expect(res.items[0]).toMatchObject({ id: 'i1', outletCode: 'A1', outletName: 'Site A1', town: 'Pune', recceId: null, status: 'SUBMITTED', statusLabel: 'Submitted' });
+    expect(res.items[0]).toMatchObject({ id: 'i1', outletCode: 'A1', outletName: 'Site A1', town: 'Pune', recceId: null, status: 'SUBMITTED', statusLabel: 'Submitted', statusTone: 'info' });
     // Installed element lines = ReccePosm rows with a linked InstallPosm whose installation is in scope.
     expect(fns.reccePosm.groupBy.mock.calls[0][0].where).toEqual({ installPosm: { installation: installWhere } });
   });
@@ -812,6 +815,7 @@ describe('ApprovalService.records — scoped per-tile drill-down', () => {
       elementSummary: 'Glow Sign Board',
       dimensions: '4 × 3 ft',
       statusLabel: 'ASM approved', // APPROVED + HO PENDING → mid-pipeline (matches the report)
+      statusTone: 'approved',
     });
   });
 });
@@ -894,7 +898,10 @@ describe('ApprovalService — recceMode funnel toggle (waterfall + records)', ()
     expect(rc[3]).toEqual({ ...pin, status: 'APPROVED', hoReviewStatus: 'APPROVED', installation: null, recceMode: 'APP' });
     const ic = fns.installation.count.mock.calls.map((c: any[]) => c[0].where);
     expect(ic[0]).toEqual({ ...pin, recce: { recceMode: 'APP' } });
-    expect(ic[1]).toEqual({ ...pin, recce: { recceMode: 'APP' }, status: 'AUDIT_APPROVED' });
+    expect(ic[1]).toEqual({
+      ...pin, recce: { recceMode: 'APP' },
+      AND: [{ OR: [{ status: 'AUDIT_APPROVED' }, { status: 'AUDIT_REJECTED', hoReviewStatus: 'APPROVED' }] }],
+    });
     // Distinct-outlet coverage (% tiles inside the Recce / Installed cards) is narrowed too.
     expect(fns.recce.findMany.mock.calls[0][0].where).toEqual({ ...pin, recceMode: 'APP' });
     expect(fns.installation.findMany.mock.calls[0][0].where).toEqual({ ...pin, recce: { recceMode: 'APP' } });

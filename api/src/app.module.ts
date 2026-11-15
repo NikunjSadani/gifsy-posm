@@ -5,6 +5,7 @@ import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
 import { ScheduleModule }           from '@nestjs/schedule';
 import { LoggerModule }             from 'nestjs-pino';
 import { buildLoggerParams }        from './common/logging/logger.config';
+import { buildThrottlerOptions }    from './common/throttle/throttle-identity';
 
 import { AppController }  from './app.controller';
 import { AppService }     from './app.service';
@@ -61,17 +62,14 @@ import { SettingsModule }     from './settings/settings.module';
     LoggerModule.forRootAsync({ useFactory: buildLoggerParams }),
     // Background-jobs scaffold — domain cron jobs (report digests) are added per-wave.
     ScheduleModule.forRoot(),
-    // Rate limiting — applied globally; OTP endpoints tighten it on the controller.
-    ThrottlerModule.forRoot({
-      throttlers: [{
-        name:  'default',
-        ttl:   60_000,  // 1 minute window (ms)
-        limit: 60,
-      }],
-      // Skip rate limiting ONLY on an explicit non-prod runtime (local dev + CI). FAIL-CLOSED: an
-      // unset/misspelled NODE_ENV keeps throttling ON (never silently disables the brute-force bound).
-      skipIf: () => process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test',
-    }),
+    // Rate limiting — applied globally and keyed PER PERSON: per USER for a verified access token
+    // (300/min), login per email, refresh per token. Per-IP limits (anonymous 600/min, login 1,000/min,
+    // refresh 3,000/min; env-configurable) are only a flood backstop — on prod the IP is a shared
+    // Cloudflare address. See
+    // common/throttle/throttle-identity.ts. Skipped ONLY on an explicit dev/test NODE_ENV (fail-closed:
+    // an unset/misspelled NODE_ENV keeps throttling ON). Storage = BoundedThrottlerStorage (keys deleted
+    // once lapsed, 200k-key cap, no per-hit timers) via the options' `storage`.
+    ThrottlerModule.forRoot(buildThrottlerOptions()),
     PrismaModule,
     StorageModule,
     TenantModule,
@@ -111,7 +109,8 @@ import { SettingsModule }     from './settings/settings.module';
     // Standard response envelope { success, data } / { success, error }.
     { provide: APP_INTERCEPTOR, useClass: TransformInterceptor },
     { provide: APP_FILTER,      useClass: AllExceptionsFilter },
-    // Rate limiter applied before auth so bots can't enumerate tokens.
+    // Rate limiter applied before auth so bots can't enumerate tokens. It verifies the bearer token's
+    // signature itself (bucket key only — never authorization), so a forged token gets the IP bucket.
     { provide: APP_GUARD, useClass: ThrottlerGuard },
     // JWT auth globally — use @Public() to opt out.
     { provide: APP_GUARD, useClass: JwtAuthGuard },

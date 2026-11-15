@@ -515,7 +515,9 @@ export class RecceService {
         skip,
         take: limit,
         include: {
-          site: { select: { id: true, code: true, name: true, town: true } },
+          // lat/lng: the outlet geotag, so the field My Work distance sort needs NO second sites
+          // request (it used to drain the RS's whole outlet list just for coordinates).
+          site: { select: { id: true, code: true, name: true, town: true, lat: true, lng: true } },
           posms: { orderBy: { slotNo: 'asc' }, select: { id: true, slotNo: true } },
           // The recce's installation (to-one), if any — so the field My Work screen can DROP a recce
           // that's already been submitted for installation instead of still offering "Start
@@ -539,7 +541,8 @@ export class RecceService {
       // Work screen uses it to drop the recce from "Ready to install".
       installStatus: r.installation?.status ?? null,
       version: r.version,
-      site: r.site,
+      // Decimal geotag → plain numbers (null when the outlet has none, e.g. a manual outlet).
+      site: { ...r.site, lat: this.dec(r.site.lat), lng: this.dec(r.site.lng) },
       posmCount: r.posms.length,
       geoFenceOk: r.geoFenceOk,
       distanceMeters: this.dec(r.distanceMeters),

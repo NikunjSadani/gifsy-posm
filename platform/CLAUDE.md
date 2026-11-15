@@ -51,10 +51,33 @@ same-origin so there is **no CORS** for the app. `NEXT_PUBLIC_API_URL` defaults 
   cookie with `jose`, **role-gates page routes** via `ROLE_ROUTES`, strips any inbound
   `Authorization` and **injects `Authorization: Bearer <cookie>` + `x-user-*` headers for `/api/*`**,
   and **silently refreshes** an expired access token on full-page navigation using the refresh cookie.
-  Public paths: `/auth/login`, `/api/auth/login`, `/version`, `/_next`, `/favicon.ico`.
-- On an `/api` 401 the client `SessionExpiryGuard` silently refreshes and retries, else bounces to
-  `/auth/login`. `JWT_SECRET` in `platform/` **must equal the API's** (the proxy verifies the cookie
-  with it).
+  Public paths (exact or `p/…`, never a bare prefix): `/auth/login`, `/api/auth/login`,
+  `/api/auth/logout`, `/version`, `/_next`, `/favicon.ico`. Inbound `Authorization`, `x-user-*` and
+  `x-vendor-id` are stripped from EVERY request; `x-vendor-id` is only ever set for vendor users.
+- On an `/api` 401 the client `SessionExpiryGuard` silently refreshes (single-flight per page,
+  serialised across tabs via Web Locks) and retries, else bounces to `/auth/login?expired=1`. A refresh
+  that is only **temporarily unavailable** (408 / 429 / other non-auth 4xx / 5xx / network) never logs
+  out: the guard waits Retry-After (≤5 s), retries once, then shows a toast ("too many requests" only
+  for a 429, else "The service is busy or unreachable — please try again shortly.") and keeps a
+  page-level 10–60 s cooldown (Retry-After) during which further 401s are returned as-is with no new
+  refresh. The proxy keeps the cookies and lets a page navigation through, role-gated by the
+  expired-but-genuine JWT (only with no genuine token does it send it to `/auth/login?busy=429` or
+  `?busy=1`, plus `&next=<path>`; the login page strips the params after its toast and offers "Try
+  again" only to a validated same-origin relative `next` — `lib/safe-next.ts`; offline
+  (`navigator.onLine === false`) shows "You're offline — check your connection and try again." instead),
+  sets a short httpOnly `refresh_backoff` cookie (10–60 s; cleared on logout and on a successful
+  login/refresh) during which navigations skip the refresh call, and never refreshes on a prefetch (⚠️ Next 16 strips `next-router-prefetch` from proxy
+  request headers, so `<Link>` prefetches are bounded only by that backoff). This works because the
+  **`token` cookie lives as long as the refresh cookie** (`ACCESS_COOKIE_MAX_AGE`, 7 d) while the JWT
+  inside still expires (~60 m) and is verified with `exp` by the proxy and the API — cookie presence
+  never means "logged in"; never treat it so. Only a **rejected** refresh (400/401/403) ends the
+  session. A **Server Action** (`POST` + `next-action` header) is NEVER refreshed, redirected or given a
+  Set-Cookie by the proxy (Bearer only for a valid token the route's role allows, else no-auth
+  pass-through) — the action (`refreshSession` / `logoutAction`) owns the session.
+  **Logout** (`logoutAction`) revokes THIS session server-side via `POST /v1/auth/logout` with
+  the refresh cookie (3 s timeout; other devices stay signed in) and ALWAYS clears the cookies +
+  `localStorage`, even if that call fails. `JWT_SECRET` in `platform/` **must equal the API's** (the
+  proxy verifies the cookie with it).
 
 ## Role → portal map (`ROLE_ROUTES` in `src/proxy.ts`)
 

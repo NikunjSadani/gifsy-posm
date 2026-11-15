@@ -25,6 +25,25 @@ export function authHeader(): Record<string, string> {
   return {};
 }
 
+/** Shown for any HTTP 429 (the API's rate limit). */
+export const TOO_MANY_REQUESTS_MESSAGE = 'Too many requests right now — please wait a minute and try again.';
+
+/** Shown when the session refresh is temporarily unavailable for any reason OTHER than a 429. */
+export const SERVICE_BUSY_MESSAGE = 'The service is busy or unreachable — please try again shortly.';
+
+/** Shown instead of the busy copy when the browser reports it has no network (`navigator.onLine === false`). */
+export const OFFLINE_MESSAGE = "You're offline — check your connection and try again.";
+
+/**
+ * The copy for an unavailable refresh: offline first (`navigator.onLine === false` — only a definite
+ * "no network" counts; `true` is not proof of reachability, so it falls through), then the specific
+ * rate-limit text only for a 429, else neutral.
+ */
+export function unavailableMessage(status: number | null | undefined): string {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return OFFLINE_MESSAGE;
+  return status === 429 ? TOO_MANY_REQUESTS_MESSAGE : SERVICE_BUSY_MESSAGE;
+}
+
 async function request<T>(url: string, init: RequestInit = {}): Promise<ApiResponse<T>> {
   const method = init.method ?? 'GET';
   const hasBody = ['POST', 'PUT', 'PATCH'].includes(method);
@@ -56,6 +75,11 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<ApiRespo
       if (res.status === 403) {
         return { success: false, error: body?.error ?? "You don't have permission to do that", status: 403 };
       }
+      // Rate-limited: never surface the raw "ThrottlerException: Too Many Requests" — one friendly,
+      // actionable line for every api.* consumer, whatever the body says.
+      if (res.status === 429) {
+        return { success: false, error: TOO_MANY_REQUESTS_MESSAGE, status: 429 };
+      }
       return { success: false, error: body?.error ?? res.statusText, status: res.status };
     }
     // A bodyless 2xx (204 / empty) is a success with no payload.
@@ -67,7 +91,9 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<ApiRespo
 }
 
 export const api = {
-  get:   <T>(url: string)                => request<T>(url),
+  // `signal` (optional) lets a caller abort a superseded GET; an aborted call resolves to a failure.
+  get:   <T>(url: string, opts?: { signal?: AbortSignal }) =>
+    request<T>(url, opts?.signal ? { signal: opts.signal } : {}),
   post:  <T>(url: string, body: unknown) => request<T>(url, { method: 'POST',   body: JSON.stringify(body) }),
   put:   <T>(url: string, body: unknown) => request<T>(url, { method: 'PUT',    body: JSON.stringify(body) }),
   patch: <T>(url: string, body: unknown) => request<T>(url, { method: 'PATCH',  body: JSON.stringify(body) }),

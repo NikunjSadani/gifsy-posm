@@ -123,23 +123,58 @@ export type FurthestStage =
   | 'INSTALLED'
   | 'AUDITED';
 
+/**
+ * One plotted outlet, DECODED from the compact wire tuple. Only what the map needs to place +
+ * colour a pin; the outlet's name / code / town / vendor / status are fetched on tap
+ * (`fetchGeoSite`), never shipped for every outlet.
+ */
 export interface GeoPoint {
   siteId: string;
-  code: string;
-  name: string;
-  town: string | null;
-  lat: number | null;
-  lng: number | null;
-  vendorId: string | null;
+  lat: number;
+  lng: number;
   furthestStage: FurthestStage;
-  latestStatus: string | null;
+}
+
+/** The wire tuple: `[siteId, lat, lng, stageIndex]` (stageIndex indexes `GeoWire.stages`). */
+export type GeoWireTuple = [siteId: string, lat: number, lng: number, stageIndex: number];
+
+/** GET /api/analytics/geo raw payload (compact; decoded by `decodeGeo`). */
+export interface GeoWire {
+  /** index → stage name (STAGE_ORDER vocabulary). */
+  stages: string[];
+  points: GeoWireTuple[];
+  /** Outlets in scope (may exceed `points.length` when `truncated`). */
+  total: number;
+  /** True only when the backend capped the set (GEO_POINT_CAP). */
+  truncated: boolean;
 }
 
 export interface GeoResult {
   points: GeoPoint[];
-  /** True when the backend capped the point set (GEO_CAP) — surface a "refine filters" notice. */
+  /** Outlets in scope server-side (≥ points.length). */
+  total: number;
+  /** True when the backend capped the point set (GEO_POINT_CAP) — surface an honest notice. */
   truncated: boolean;
 }
+
+/** Server-side cap on the map's point payload (mirrors the API). */
+export const GEO_POINT_CAP = 50_000;
+
+/** GET /api/analytics/geo/site/:id — one outlet's details, fetched when its pin is tapped. */
+export interface GeoSiteDetail {
+  siteId: string;
+  code: string;
+  name: string;
+  town: string | null;
+  vendorName: string | null;
+  furthestStage: FurthestStage;
+  latestStatus: string | null;
+  /** Human-readable status for display (e.g. "Audit rejected → HO approved"); falls back to latestStatus. */
+  latestStatusLabel: string | null;
+}
+
+/** What the map hands its `onSelect` drill-in: the tapped outlet's details + its position. */
+export type GeoSelection = GeoSiteDetail & { lat: number; lng: number };
 
 /** GET /api/analytics/records?stage=recce|install&status=&page=&limit= */
 export interface AnalyticsRecord {
@@ -511,9 +546,64 @@ export function fetchVendorScorecards(): Promise<ApiResponse<VendorScorecardsRes
   return api.get<VendorScorecardsResult>('/api/analytics/vendor-scorecards');
 }
 
-/** GET geo points for the map, coloured by furthest stage, for the given stage lens. */
-export function fetchGeo(stage: AnalyticsStage): Promise<ApiResponse<GeoResult>> {
-  return api.get<GeoResult>(`/api/analytics/geo?stage=${encodeURIComponent(stage)}`);
+function isFurthestStage(s: unknown): s is FurthestStage {
+  return typeof s === 'string' && Object.prototype.hasOwnProperty.call(STAGE_COLORS, s);
+}
+
+/**
+ * Decode the compact geo payload into typed points. A tuple with a non-finite / out-of-range
+ * coordinate or a blank id is dropped (it can't be plotted); an unknown or out-of-range stage
+ * index falls back to NONE (grey), matching `stageColor`'s fallback. Pure.
+ */
+export function decodeGeo(wire: GeoWire): GeoResult {
+  const stages = Array.isArray(wire?.stages) ? wire.stages : [];
+  const raw = Array.isArray(wire?.points) ? wire.points : [];
+  const points: GeoPoint[] = [];
+  for (const t of raw) {
+    if (!Array.isArray(t)) continue;
+    const [siteId, lat, lng, idx] = t;
+    if (typeof siteId !== 'string' || !siteId) continue;
+    if (typeof lat !== 'number' || typeof lng !== 'number') continue;
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) continue;
+    const name = typeof idx === 'number' ? stages[idx] : undefined;
+    points.push({ siteId, lat, lng, furthestStage: isFurthestStage(name) ? name : 'NONE' });
+  }
+  const total = typeof wire?.total === 'number' && Number.isFinite(wire.total) ? Math.max(wire.total, points.length) : points.length;
+  return { points, total, truncated: wire?.truncated === true };
+}
+
+/**
+ * The honest "capped" notice, or null. Shown only when the backend flagged the set as truncated
+ * AND it really holds fewer outlets than are in scope — e.g. "Showing 50,000 of 61,204 outlets".
+ */
+export function geoTruncationNote(shown: number, total: number, truncated: boolean | undefined): string | null {
+  if (!truncated || total <= shown) return null;
+  return `Showing ${shown.toLocaleString('en-US')} of ${total.toLocaleString('en-US')} outlets`;
+}
+
+/** GET geo points for the map (compact payload, decoded), coloured by furthest stage. */
+export async function fetchGeo(stage: AnalyticsStage): Promise<ApiResponse<GeoResult>> {
+  const res = await api.get<GeoWire>(`/api/analytics/geo?stage=${encodeURIComponent(stage)}`);
+  if (!res.success) return res;
+  return { success: true, data: decodeGeo(res.data) };
+}
+
+/** GET one outlet's details for a tapped map pin (role-scoped server-side). */
+export async function fetchGeoSite(siteId: string): Promise<ApiResponse<GeoSiteDetail>> {
+  const res = await api.get<GeoSiteDetail>(`/api/analytics/geo/site/${encodeURIComponent(siteId)}`);
+  if (!res.success) return res;
+  const d = res.data;
+  return {
+    success: true,
+    data: {
+      ...d,
+      town: d.town ?? null,
+      vendorName: d.vendorName ?? null,
+      latestStatus: d.latestStatus ?? null,
+      latestStatusLabel: d.latestStatusLabel ?? d.latestStatus ?? null,
+      furthestStage: isFurthestStage(d.furthestStage) ? d.furthestStage : 'NONE',
+    },
+  };
 }
 
 /**

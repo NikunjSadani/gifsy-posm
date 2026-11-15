@@ -22,12 +22,16 @@ import {
   recceLifecycleLabel,
   installLifecycleLabel,
   siteStatusLabel,
+  recceStatusTone,
+  installStatusTone,
+  SITE_STATUS_TONE,
 } from '../common/drilldown-record';
 import { ListRecceQueueDto } from './dto/list-recce-queue.dto';
 import { RejectRecceDto } from './dto/reject-recce.dto';
 import { BulkApproveDto } from './dto/bulk-approve.dto';
 import { RecordsQueryDto, RecordsStage } from './dto/records-query.dto';
 import { RecceModeFilter, withRecceMode, withInstallRecceMode } from '../common/recce-mode-filter';
+import { installAuditedWhere } from '../common/install-outcome';
 
 /**
  * The per-tile drill-down row is the ONE shared enriched shape ({@link DrilldownRecordItem}) so
@@ -462,7 +466,8 @@ export class ApprovalService {
         // HO-approved / installable: ASM-approved AND signed off by HO.
         this.prisma.recce.count({ where: { ...recceWhere, status: 'APPROVED', hoReviewStatus: 'APPROVED' } }),
         this.prisma.installation.count({ where: installWhere }),
-        this.prisma.installation.count({ where: { ...installWhere, status: 'AUDIT_APPROVED' } }),
+        // Audited via the SHARED outcome rule (AUDIT_APPROVED or an HO-overruled audit reject).
+        this.prisma.installation.count({ where: { ...installWhere, ...installAuditedWhere() } }),
         // Pending-install: HO-approved recces whose site has no installation yet (installable but
         // still outstanding). The ASM site-territory pin is MERGED into the site filter, never
         // overwritten, so an ASM still sees only their own outlets.
@@ -616,6 +621,8 @@ export class ApprovalService {
   private static readonly INSTALL_DRILL_SELECT = {
     id: true,
     status: true,
+    // Read for the label only: an HO-overruled audit reject reads "Audit rejected → HO approved".
+    hoReviewStatus: true,
     capturedAt: true,
     // The "Recce Date" column must carry the RECCE's capture date even on install-stage rows, so pull
     // it from the installation→recce relation (Installation.recceId is unique → exactly one recce).
@@ -651,6 +658,7 @@ export class ApprovalService {
       elementSummary: null,
       dimensions: null,
       statusLabel: siteStatusLabel(s.status),
+      statusTone: SITE_STATUS_TONE,
     };
   }
 
@@ -674,7 +682,8 @@ export class ApprovalService {
       vendorName: i.site.vendor?.name ?? null,
       elementSummary,
       dimensions,
-      statusLabel: installLifecycleLabel(i.status),
+      statusLabel: installLifecycleLabel(i.status, i.hoReviewStatus),
+      statusTone: installStatusTone(i.status, i.hoReviewStatus),
     };
   }
 
@@ -700,6 +709,7 @@ export class ApprovalService {
       elementSummary,
       dimensions,
       statusLabel: recceLifecycleLabel(r.status, r.hoReviewStatus),
+      statusTone: recceStatusTone(r.status, r.hoReviewStatus),
     };
   }
 

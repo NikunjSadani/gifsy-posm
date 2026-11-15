@@ -1,0 +1,61 @@
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { render, screen, fireEvent, act } from '@testing-library/react';
+import { MediaImage } from '../media-image';
+import { IMAGE_RETRY_DELAY_MS } from '@/lib/use-image-retry';
+import type { MediaRef } from '@/lib/audit/api';
+
+const photo: MediaRef = { key: 'k1', viewPath: '/v1/media/view?key=k1', geo: null };
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('MediaImage (auditor photo tile)', () => {
+  it('renders the proxied /api src', () => {
+    render(<MediaImage photo={photo} alt="Before" />);
+    const img = screen.getByRole('img', { name: 'Before' }) as HTMLImageElement;
+    expect(img.getAttribute('src')).toBe('/api/media/view?key=k1');
+  });
+
+  it('retries a failed photo ONCE after a short delay, then shows the honest unavailable state', () => {
+    vi.useFakeTimers();
+    render(<MediaImage photo={photo} alt="Before" />);
+    const img = () => screen.getByRole('img', { name: 'Before' }) as HTMLImageElement;
+
+    fireEvent.error(img());
+    // not immediately (a 429 burst would just fail again) and not yet "unavailable"
+    expect(img().getAttribute('src')).toBe('/api/media/view?key=k1');
+    expect(screen.queryByText('Photo could not be loaded')).not.toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(IMAGE_RETRY_DELAY_MS);
+    });
+    expect(img().getAttribute('src')).toBe('/api/media/view?key=k1&retry=1');
+
+    // the second failure is final — no loop
+    fireEvent.error(img());
+    expect(screen.getByRole('img', { name: 'Before — could not be loaded' })).toBeInTheDocument();
+    expect(screen.getByText('Photo could not be loaded')).toBeInTheDocument();
+  });
+
+  it('a retry that loads shows the photo, and enlarge opens the canonical src', () => {
+    vi.useFakeTimers();
+    const onEnlarge = vi.fn();
+    render(<MediaImage photo={photo} alt="Before" onEnlarge={onEnlarge} />);
+    const img = () => screen.getByRole('img', { name: 'Before' }) as HTMLImageElement;
+
+    fireEvent.error(img());
+    act(() => {
+      vi.advanceTimersByTime(IMAGE_RETRY_DELAY_MS);
+    });
+    fireEvent.load(img());
+    expect(screen.queryByText('Photo could not be loaded')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Enlarge Before' }));
+    expect(onEnlarge).toHaveBeenCalledWith('/api/media/view?key=k1', 'Before', undefined);
+  });
+
+  it('no photo → the "No photo" placeholder (hook still called unconditionally)', () => {
+    render(<MediaImage photo={null} alt="After" />);
+    expect(screen.getByRole('img', { name: 'After — no photo' })).toBeInTheDocument();
+  });
+});

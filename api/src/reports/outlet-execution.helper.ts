@@ -21,6 +21,9 @@
  * Column ORDER is the order of {@link CURATED_COLUMNS}; the FE reads that array for the header.
  */
 
+// The ONE install-outcome predicate (pure function; its module's Prisma import is only for the where forms).
+import { isInstallHoOverruled } from '../common/install-outcome';
+
 // ── Column + cell contract (authoritative — the FE builds to this verbatim) ────────────────────
 
 /** The display group a column belongs to (drives the FE's grouped header). */
@@ -479,22 +482,35 @@ export function installStatusCell(inst: RepInstallation | null | undefined): Cel
     : statusCell('Not installed', 'pending');
 }
 
+/** Audit Status label for an audit reject that HO overruled (final approved — common/install-outcome). */
+export const AUDIT_OVERRULED_LABEL = 'Rejected (overruled by HO)';
+
 /**
  * The Audit Status label (owner's vocabulary): "" when there is no installation; Pending (SUBMITTED,
- * awaiting audit); Audit Completed (AUDIT_APPROVED); Rejected (AUDIT_REJECTED).
+ * awaiting audit); Audit Completed (AUDIT_APPROVED); Rejected (AUDIT_REJECTED). The column stays the RAW
+ * auditor outcome (owner: separate audit + HO columns), but an audit reject HO overruled reads
+ * "Rejected (overruled by HO)" so a row the Audited tile counts never shows a bare "Rejected".
  */
 export function auditStatusLabel(inst: RepInstallation | null | undefined): string {
   if (!inst) return '';
   if (inst.status === 'AUDIT_APPROVED') return 'Audit Completed';
+  if (isInstallHoOverruled(inst)) return AUDIT_OVERRULED_LABEL;
   if (inst.status === 'AUDIT_REJECTED') return 'Rejected';
   return 'Pending'; // SUBMITTED
 }
 
-/** The Audit Status chip (empty when no installation). */
+/** The Audit Status chip (empty when no installation). An HO-overruled reject is neutral, never red. */
 export function auditStatusCell(inst: RepInstallation | null | undefined): Cell {
   if (!inst) return empty();
   const v = auditStatusLabel(inst);
-  const tone: StatusTone = v === 'Audit Completed' ? 'approved' : v === 'Rejected' ? 'rejected' : 'pending';
+  const tone: StatusTone =
+    v === 'Audit Completed'
+      ? 'approved'
+      : v === AUDIT_OVERRULED_LABEL
+        ? 'neutral'
+        : v === 'Rejected'
+          ? 'rejected'
+          : 'pending';
   return statusCell(v, tone);
 }
 
@@ -518,8 +534,9 @@ function reasonText(code: string | null | undefined, free: string | null | undef
 }
 
 /**
- * The "Remarks" column — every ACTIVE rejection reason across the stages, each tagged with its stage,
- * joined by "; ". e.g. "Audit: Wrong POSM". Empty when nothing is currently rejected.
+ * The "Remarks" column — every rejection reason across the stages, each tagged with its stage,
+ * joined by "; ". e.g. "Audit: Wrong POSM"; an audit reject HO overruled reads
+ * "Audit (overruled by HO): Wrong POSM". Empty when nothing was rejected.
  */
 export function remarksLabel(
   recce: RepRecce | null,
@@ -542,7 +559,8 @@ export function remarksLabel(
   if (installation) {
     if (installation.status === 'AUDIT_REJECTED') {
       const r = reasonText(installation.rejectionReasonCode, installation.rejectionReason);
-      if (r) parts.push(`Audit: ${r}`);
+      // An HO overrule keeps the auditor's reason for the record but marks it as no longer active.
+      if (r) parts.push(isInstallHoOverruled(installation) ? `Audit (overruled by HO): ${r}` : `Audit: ${r}`);
     }
     if (installation.hoReviewStatus === 'REJECTED') {
       const r = reasonText(null, installation.hoRejectionReason);

@@ -5,6 +5,8 @@ import {
   aHashFromGrid,
   hammingDistance,
   beforeAfterDiffers,
+  beforeAfterHamming,
+  beforeAfterDiffOkFromHamming,
   laplacianVariance,
   varianceOfLaplacian,
   isBlurry,
@@ -267,14 +269,29 @@ describe('image-integrity.helper (real pixel-domain analysis)', () => {
     });
   });
 
-  describe('B9 before≠after threshold (256-bit fingerprint)', () => {
-    it('is recalibrated proportionally to 32 (12.5% of 256 bits)', () => {
-      expect(BEFORE_AFTER_MIN_HAMMING).toBe(32);
+  describe('before≠after similarity-hint threshold (256-bit fingerprint, owner 2026-11-15)', () => {
+    it('flags only near-identical photos: floor lowered 32 → 5 bits', () => {
+      expect(BEFORE_AFTER_MIN_HAMMING).toBe(5);
     });
 
-    it('still catches an identical (re-used) photo as too-similar', async () => {
+    it('beforeAfterDiffOkFromHamming: 0–4 → false (flag); 5 / 22 / 40 → true; null → null', () => {
+      for (const h of [0, 1, 2, 3, 4]) expect(beforeAfterDiffOkFromHamming(h)).toBe(false);
+      for (const h of [5, 22, 40]) expect(beforeAfterDiffOkFromHamming(h)).toBe(true);
+      expect(beforeAfterDiffOkFromHamming(null)).toBeNull();
+      expect(beforeAfterDiffOkFromHamming(undefined)).toBeNull();
+      expect(beforeAfterDiffOkFromHamming(Number.NaN)).toBeNull();
+    });
+
+    it('beforeAfterHamming measures 0 on identical images and null when unverifiable', async () => {
       const img = await pngChecker(64, 64, 8);
-      // Identical → hamming 0 → below the 32-bit floor → beforeAfterDiffOk false.
+      await expect(beforeAfterHamming(img, Buffer.from(img))).resolves.toBe(0);
+      await expect(beforeAfterHamming(notAnImage, img)).resolves.toBeNull();
+      await expect(beforeAfterHamming(img, null)).resolves.toBeNull();
+    });
+
+    it('still flags an identical (re-used) photo as near-identical', async () => {
+      const img = await pngChecker(64, 64, 8);
+      // Identical → hamming 0 → below the 5-bit floor → beforeAfterDiffOk false (a FLAG, not a block).
       await expect(beforeAfterDiffers(img, Buffer.from(img))).resolves.toBe(false);
     });
 

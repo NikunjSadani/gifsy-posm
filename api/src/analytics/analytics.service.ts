@@ -1,4 +1,4 @@
-import { ForbiddenException, Injectable, StreamableFile } from '@nestjs/common';
+import { ForbiddenException, Injectable, NotFoundException, StreamableFile } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
@@ -19,8 +19,19 @@ import {
   installFunnelStage,
   funnelBadge,
   funnelStageToGeo,
+  recceStatusTone,
+  installStatusTone,
+  SITE_STATUS_TONE,
 } from '../common/drilldown-record';
 import { GeoQueryDto } from './dto/geo-query.dto';
+import { type GeoRow, geoPayload, geoSql } from './geo-stage';
+import {
+  installApprovedAt,
+  installAuditedWhere,
+  installRejectedWhere,
+  isInstallAudited,
+  isInstallRejected,
+} from '../common/install-outcome';
 import { RecordsQueryDto } from './dto/records-query.dto';
 import { DrilldownMetric, DrilldownQueryDto } from './dto/drilldown-query.dto';
 import { ReportsService } from '../reports/reports.service';
@@ -102,8 +113,19 @@ export class AnalyticsService {
    * move into SQL (a view / raw aggregate).
    */
   private static readonly ROW_CAP = 20_000;
-  /** Geo/heatmap hard cap (contract): report truncation past this many points. */
-  private static readonly GEO_CAP = 5_000;
+  /**
+   * Geo map hard cap (contract): `truncated` past this many points. The payload is compact
+   * `[siteId, lat, lng, stageIndex]` (~40 B/point) and the stage is computed in SQL, so 50k is cheap.
+   */
+  static readonly GEO_CAP = 50_000;
+  /** Fields the turnaround average reads (outcome + both end-of-clock stamps + recce start). */
+  private static readonly TURNAROUND_SELECT = {
+    status: true,
+    hoReviewStatus: true,
+    auditedAt: true,
+    hoReviewedAt: true,
+    recce: { select: { receivedAt: true } },
+  } as const;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -224,8 +246,10 @@ export class AnalyticsService {
       this.prisma.recce.count({ where: { ...s.recce, geoFenceOk: true } }),
       this.prisma.recce.count({ where: { ...s.recce, geoFenceOk: { not: null } } }),
       this.prisma.installation.count({ where: s.install }),
-      this.prisma.installation.count({ where: { ...s.install, status: 'AUDIT_APPROVED' } }),
-      this.prisma.installation.count({ where: { ...s.install, status: 'AUDIT_REJECTED' } }),
+      // Audited / rejected via the SHARED outcome rule (common/install-outcome): an HO-overruled
+      // audit reject counts as audited and NOT rejected; HO-pending / upheld stays rejected.
+      this.prisma.installation.count({ where: { ...s.install, ...installAuditedWhere() } }),
+      this.prisma.installation.count({ where: { ...s.install, ...installRejectedWhere() } }),
       this.prisma.installation.count({ where: { ...s.install, status: 'SUBMITTED' } }),
       this.prisma.manualTask.count({ where: { ...s.manualTask, status: 'OPEN' } }),
       this.prisma.manualTaskSubmission.count({ where: { ...s.manualSub, status: 'SUBMITTED' } }),
@@ -283,7 +307,7 @@ export class AnalyticsService {
           : this.prisma.recce.count({ where: { ...r, status: 'APPROVED', approvedById: { not: null } } }),
         this.prisma.recce.count({ where: { ...r, status: 'APPROVED', hoReviewStatus: 'APPROVED' } }),
         this.prisma.installation.count({ where: i }),
-        this.prisma.installation.count({ where: { ...i, status: 'AUDIT_APPROVED' } }),
+        this.prisma.installation.count({ where: { ...i, ...installAuditedWhere() } }),
       ]);
       waterfall = {
         totalSites, // D2: the outlet universe is the same in every mode
@@ -381,20 +405,21 @@ export class AnalyticsService {
   }
 
   /**
-   * Mean(auditedAt − recce.receivedAt) in days over AUDIT_APPROVED installs in scope, computed
-   * in JS over a BOUNDED, scoped fetch (see the ROW_CAP / Wave-4 note). Returns null when no
-   * qualifying row carries both timestamps.
+   * Mean(approvedAt − recce.receivedAt) in days over AUDITED installs in scope (shared outcome rule:
+   * AUDIT_APPROVED or HO-overruled), computed in JS over a BOUNDED, scoped fetch (see the ROW_CAP /
+   * Wave-4 note). `approvedAt` = `installApprovedAt`: the audit time, or for an HO overrule the HO
+   * decision time (`hoReviewedAt`) — when it actually became approved. Null when no row has both stamps.
    */
   private async avgTurnaround(installWhere: Prisma.InstallationWhereInput): Promise<number | null> {
     const rows = await this.prisma.installation.findMany({
-      where: { ...installWhere, status: 'AUDIT_APPROVED' },
-      select: { auditedAt: true, recce: { select: { receivedAt: true } } },
+      where: { ...installWhere, ...installAuditedWhere() },
+      select: AnalyticsService.TURNAROUND_SELECT,
       take: AnalyticsService.ROW_CAP,
     });
     let sum = 0;
     let n = 0;
     for (const r of rows) {
-      const audited = r.auditedAt;
+      const audited = installApprovedAt(r);
       const received = r.recce?.receivedAt;
       if (!audited || !received) continue;
       sum += (audited.getTime() - received.getTime()) / 86_400_000;
@@ -482,20 +507,18 @@ export class AnalyticsService {
         where: { ...s.recce, status: 'APPROVED', hoReviewStatus: 'APPROVED' },
         _count: { _all: true },
       }),
+      // Grouped by status AND hoReviewStatus so the shared outcome rule (HO overrule → audited, not
+      // rejected) can be applied per group.
       this.prisma.installation.groupBy({
-        by: ['siteId', 'status'],
+        by: ['siteId', 'status', 'hoReviewStatus'],
         where: s.install,
         _count: { _all: true },
       }),
-      // avgTurnaround only: bounded, DETERMINISTIC (orderBy) fetch of the far-smaller
-      // AUDIT_APPROVED set (Wave-4 note: an average, not a count — no funnel contradiction).
+      // avgTurnaround only: bounded, DETERMINISTIC (orderBy) fetch of the far-smaller AUDITED set
+      // (shared outcome rule; Wave-4 note: an average, not a count — no funnel contradiction).
       this.prisma.installation.findMany({
-        where: { ...s.install, status: 'AUDIT_APPROVED' },
-        select: {
-          auditedAt: true,
-          recce: { select: { receivedAt: true } },
-          site: { select: { vendorId: true } },
-        },
+        where: { ...s.install, ...installAuditedWhere() },
+        select: { ...AnalyticsService.TURNAROUND_SELECT, site: { select: { vendorId: true } } },
         orderBy: { id: 'asc' },
         take: AnalyticsService.ROW_CAP,
       }),
@@ -552,22 +575,24 @@ export class AnalyticsService {
       b.geoDecided += n;
       if (g.geoFenceOk === true) b.geoTrue += n;
     }
-    // Install counts by status.
+    // Install counts by outcome (shared rule: an HO-overruled audit reject is audited, not rejected).
     for (const g of installByStatus) {
       const b = bucket(siteToVendor.get(g.siteId));
       if (!b) continue;
       const n = g._count._all;
       b.installed += n;
-      if (g.status === 'AUDIT_APPROVED') b.audited += n;
-      else if (g.status === 'AUDIT_REJECTED') b.rejectedInstall += n;
+      if (isInstallAudited(g)) b.audited += n;
+      else if (isInstallRejected(g)) b.rejectedInstall += n;
     }
-    // Turnaround average (bounded set, bucketed by the install's site vendorId).
+    // Turnaround average (bounded set, bucketed by the install's site vendorId); the clock stops at
+    // installApprovedAt (audit time, or the HO decision time for an overrule) — same as summary.
     for (const i of turnaroundRows) {
       const b = bucket(i.site?.vendorId);
       if (!b) continue;
       const received = i.recce?.receivedAt;
-      if (i.auditedAt && received) {
-        b.turnaroundSum += (i.auditedAt.getTime() - received.getTime()) / 86_400_000;
+      const approvedAt = installApprovedAt(i);
+      if (approvedAt && received) {
+        b.turnaroundSum += (approvedAt.getTime() - received.getTime()) / 86_400_000;
         b.turnaroundN += 1;
       }
     }
@@ -601,45 +626,44 @@ export class AnalyticsService {
   // ── Geo / heatmap ───────────────────────────────────────────────────────────────
 
   /**
-   * Map points for scoped sites with coordinates. `stage=recce` (default) → all scoped sites
-   * with coords (coverage incl. un-recced gaps → furthestStage NONE); `stage=install` → only
-   * scoped sites carrying an installation. Capped at GEO_CAP; `truncated` flags the cap.
+   * Map points for scoped sites with coordinates, as `{ stages, points: [siteId, lat, lng, stageIndex][],
+   * total, truncated }` (`stages[stageIndex]` = the 6-value furthest stage). `stage=recce` (default) →
+   * all scoped sites with coords (coverage incl. un-recced gaps → NONE); `stage=install` → only scoped
+   * sites carrying an installation. `total` = all matches; capped at GEO_CAP (`truncated` past it).
    */
   async geo(user: JwtPayload, q: GeoQueryDto) {
-    const s = this.resolveScope(user);
+    const s = this.resolveScope(user); // throws (fail-closed) for a vendor with no vendorId
     const stage = q.stage ?? 'recce';
+    // ONE aggregate: each scoped site's furthest map stage is computed IN Postgres (see geo-stage.ts —
+    // the same rule table as the JS ladder, parity-tested). Scope = resolveScope().site exactly.
+    const rows = await this.prisma.$queryRaw<GeoRow[]>(geoSql(s, stage, AnalyticsService.GEO_CAP + 1));
+    return geoPayload(rows, AnalyticsService.GEO_CAP);
+  }
 
-    const where: Prisma.SiteWhereInput = {
-      ...s.site,
-      lat: { not: null },
-      lng: { not: null },
-    };
-    if (stage === 'install') where.installs = { some: {} };
-
-    const sites = await this.prisma.site.findMany({
-      where,
+  /**
+   * One map pin's tooltip/drill-in detail, fetched on click (names/codes are NOT shipped per point).
+   * Same scope as {@link geo} (`resolveScope().site`); an out-of-scope / unknown id → 404 (never a
+   * leak of existence). `furthestStage` + `latestStatus` use the exact pre-SQL JS derivation on this
+   * one site, so the tooltip agrees with the pin colour (SQL ≡ JS by the parity tests).
+   */
+  async geoSite(user: JwtPayload, siteId: string) {
+    const s = this.resolveScope(user);
+    const site = await this.prisma.site.findFirst({
+      where: { ...s.site, id: siteId },
       select: {
-        id: true, code: true, name: true, town: true, lat: true, lng: true, vendorId: true,
-        // A site can now carry MANY recces (1 app + N manual), so this is N rows, not 0-or-1. The
-        // furthest-stage reducer below folds across all of them (no [0] single-recce assumption).
+        id: true, code: true, name: true, town: true,
+        vendor: { select: { name: true } },
+        // A site carries MANY recces (1 app + N manual) and MANY installs; the fold covers all of them.
         recces: { select: { status: true, hoReviewStatus: true } },
-        // A site can now carry MANY installs too (one per installed recce — app and/or manual). The
-        // furthest-stage reducer below folds across all of them (AUDITED if ANY is audit-approved).
-        installs: { select: { status: true }, orderBy: { receivedAt: 'desc' } },
+        installs: { select: { status: true, hoReviewStatus: true }, orderBy: { receivedAt: 'desc' } },
       },
-      take: AnalyticsService.GEO_CAP + 1, // +1 to detect truncation
-      orderBy: { code: 'asc' },
     });
+    if (!site) throw new NotFoundException('Outlet not found');
 
-    const truncated = sites.length > AnalyticsService.GEO_CAP;
-    const page = truncated ? sites.slice(0, AnalyticsService.GEO_CAP) : sites;
-
-    // The GEO heatmap colours each outlet by the single FURTHEST execution-funnel stage it has
-    // reached (coverage view), via `siteFunnelStage`, collapsed to the 6-value heatmap vocabulary.
-    // (The "Total outlets" drill-down BADGE instead shows the LATEST recce's stage — a current-state
-    // view — so the map and that badge intentionally answer different questions while sharing the one
-    // per-recce ladder.) The geo install select is lean `status`-only; the fold tolerates a missing
-    // hoReviewStatus, so a rejected install still reads INSTALLED here, as before.
+    // Furthest execution-funnel stage (coverage view) collapsed to the 6-value map vocabulary — the
+    // install's hoReviewStatus is read (as the map's SQL rank does), so an HO-overruled audit reject
+    // reads AUDITED, matching the install drill-down badge. `latestStatus` stays the RAW install
+    // status. (The "Total outlets" drill-down BADGE instead shows the LATEST recce's stage.)
     const recceStatusForStage: Partial<Record<ReturnType<typeof siteFunnelStage>, string>> = {
       HO_APPROVED: 'APPROVED',
       ASM_APPROVED: 'APPROVED',
@@ -647,31 +671,28 @@ export class AnalyticsService {
       HO_REVIEW_PENDING: 'SUBMITTED',
       RECCE_REJECTED: 'REJECTED',
     };
-
-    const points = page.map((site) => {
-      const stage = siteFunnelStage(site.recces, site.installs);
-      const furthestStage = funnelStageToGeo(stage);
-      // A representative raw status for the map tooltip: the install's own status when installed,
-      // else the furthest recce rung mapped back to a raw recce status (NONE when nothing captured).
-      const hasAudited = site.installs.some((i) => i.status === 'AUDIT_APPROVED');
-      const latestStatus =
-        (hasAudited ? 'AUDIT_APPROVED' : site.installs[0]?.status) ??
-        recceStatusForStage[stage] ??
-        'NONE';
-      return {
-        siteId: site.id,
-        code: site.code,
-        name: site.name,
-        town: site.town,
-        lat: this.dec(site.lat),
-        lng: this.dec(site.lng),
-        vendorId: site.vendorId,
-        furthestStage,
-        latestStatus,
-      };
-    });
-
-    return { points, truncated };
+    const stage = siteFunnelStage(site.recces, site.installs);
+    // The representative install for the tooltip: an AUDIT_APPROVED one if any, else an HO-overruled
+    // (audited by the shared rule) one, else the latest install. `latestStatus` stays its RAW status
+    // (back-compat); `latestStatusLabel` is the readable form — "Audit rejected → HO approved" for an
+    // overrule. No install → the furthest recce rung as a raw recce status (NONE when nothing captured).
+    const inst =
+      site.installs.find((i) => i.status === 'AUDIT_APPROVED') ??
+      site.installs.find((i) => isInstallAudited(i)) ??
+      site.installs[0];
+    const latestStatus = inst?.status ?? recceStatusForStage[stage] ?? 'NONE';
+    // Recce-only outlets reuse the drill-down badge wording (Recce pending / ASM approval pending / …).
+    const latestStatusLabel = inst ? installLifecycleLabel(inst.status, inst.hoReviewStatus) : funnelBadge(stage).funnelStage;
+    return {
+      siteId: site.id,
+      code: site.code,
+      name: site.name,
+      town: site.town,
+      vendorName: site.vendor?.name ?? null,
+      furthestStage: funnelStageToGeo(stage),
+      latestStatus,
+      latestStatusLabel,
+    };
   }
 
   // ── Records (drill-down to evidence) ─────────────────────────────────────────────
@@ -937,6 +958,7 @@ export class AnalyticsService {
       elementSummary: null,
       dimensions: null,
       statusLabel: siteStatusLabel(r.status),
+      statusTone: SITE_STATUS_TONE,
       funnelStage,
       funnelTone,
     };
@@ -964,7 +986,8 @@ export class AnalyticsService {
       vendorName: i.site.vendor?.name ?? null,
       elementSummary,
       dimensions,
-      statusLabel: installLifecycleLabel(i.status),
+      statusLabel: installLifecycleLabel(i.status, i.hoReviewStatus),
+      statusTone: installStatusTone(i.status, i.hoReviewStatus),
       funnelStage,
       funnelTone,
     };
@@ -994,6 +1017,7 @@ export class AnalyticsService {
       elementSummary,
       dimensions,
       statusLabel: recceLifecycleLabel(r.status, r.hoReviewStatus),
+      statusTone: recceStatusTone(r.status, r.hoReviewStatus),
       funnelStage,
       funnelTone,
     };
@@ -1026,10 +1050,9 @@ export class AnalyticsService {
     // The funnel All / App / Manual toggle (`recceMode`, default ALL) narrows every record metric
     // below — installs by their recce's mode, recces by their own — AFTER the scope + vendor narrowing
     // (AND only, never widens). TOTAL_OUTLETS above ignores it (D2). ALL → the where is unchanged.
-    const installStatus = this.installMetricStatus(q.metric);
-    if (installStatus !== undefined) {
-      const where: Prisma.InstallationWhereInput = { ...s.install };
-      if (installStatus) where.status = installStatus;
+    const installOutcome = this.installMetricWhere(q.metric);
+    if (installOutcome !== undefined) {
+      const where: Prisma.InstallationWhereInput = { ...s.install, ...installOutcome };
       if (drillVendorId) {
         where.site = { ...(where.site as Prisma.SiteWhereInput | undefined), vendorId: drillVendorId };
       }
@@ -1110,22 +1133,21 @@ export class AnalyticsService {
   }
 
   /**
-   * For an installation-based metric, the InstallationStatus to pin (or `''` for no status
-   * filter). Returns `undefined` when the metric is NOT installation-based, so the caller can
-   * fall through to the recce lane. Mirrors the summary's install counts EXACTLY.
+   * For an installation-based metric, the outcome predicate to AND onto the scoped where (`{}` for
+   * no filter). Returns `undefined` when the metric is NOT installation-based, so the caller can
+   * fall through to the recce lane. Mirrors the summary's install counts EXACTLY (same shared
+   * outcome rule — an HO-overruled audit reject is AUDITED, not REJECTED).
    */
-  private installMetricStatus(
-    metric: DrilldownMetric,
-  ): Prisma.InstallationWhereInput['status'] | '' | undefined {
+  private installMetricWhere(metric: DrilldownMetric): Prisma.InstallationWhereInput | undefined {
     switch (metric) {
       case DrilldownMetric.INSTALLED:
-        return ''; // all scoped installations (summary `installed`)
+        return {}; // all scoped installations (summary `installed`)
       case DrilldownMetric.AUDITED:
-        return 'AUDIT_APPROVED'; // summary `audited`
+        return installAuditedWhere(); // summary `audited`
       case DrilldownMetric.PENDING_INSTALL_AUDIT:
-        return 'SUBMITTED'; // summary `pendingInstallAudit`
+        return { status: 'SUBMITTED' }; // summary `pendingInstallAudit`
       case DrilldownMetric.REJECTED_INSTALL:
-        return 'AUDIT_REJECTED'; // summary `rejectedInstall`
+        return installRejectedWhere(); // summary `rejectedInstall`
       default:
         return undefined;
     }
@@ -1266,11 +1288,6 @@ export class AnalyticsService {
   private pct(num: number, den: number): number | null {
     if (den <= 0) return null;
     return Math.round((num / den) * 1000) / 10;
-  }
-
-  /** Prisma.Decimal | null → number | null for the JSON response. */
-  private dec(v: Prisma.Decimal | null): number | null {
-    return v != null ? Number(v) : null;
   }
 
   /**

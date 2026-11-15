@@ -9,10 +9,15 @@ import { Public, Roles } from '../common/decorators/roles.decorator';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 
-// Login rate-limit per IP — a coarse brute-force bound. Defaults to a STRICT 10/min. A test-only
-// environment (staging, no real users) may relax it via AUTH_LOGIN_THROTTLE_LIMIT so the burst-heavy
-// E2E smoke suite can run green; PROD leaves it unset → stays 10. ⚠️ NEVER set this on a real-user env.
-const LOGIN_THROTTLE_LIMIT = Math.max(1, Number(process.env.AUTH_LOGIN_THROTTLE_LIMIT) || 10);
+import {
+  LOGIN_THROTTLE_LIMIT, LoginRoute, loginTracker, THROTTLE_TTL_MS,
+  REFRESH_THROTTLE_LIMIT, RefreshRoute, refreshTracker,
+} from '../common/throttle/throttle-identity';
+
+// Login rate-limit — keyed PER PERSON on the normalised submitted email (no IP in the key), STRICT
+// 10/min by default (AUTH_LOGIN_THROTTLE_LIMIT may relax it on a test-only env — ⚠️ NEVER on a
+// real-user env), plus a high per-IP FLOOD BACKSTOP across all emails (@LoginRoute → the `loginIp`
+// throttler, AUTH_LOGIN_IP_LIMIT, default 1,000/min). See throttle-identity.ts.
 
 @Controller('auth')
 export class AuthController {
@@ -20,23 +25,50 @@ export class AuthController {
 
   /**
    * Email + password login → rolling-session tokens (replaced phone + OTP, 2026-10-01).
-   * Rate-limited per IP (default 10/min, env-overridable on a test env) as a coarse brute-force
-   * bound; the service also locks an account after repeated failures.
+   * Rate-limited per email (default 10/min, env-overridable on a test env) as a brute-force bound,
+   * with a high per-IP flood backstop across emails; the service also locks an account after repeated
+   * failures (5 wrong passwords → 15 minutes, uniform 401).
    */
   @Public()
-  @Throttle({ default: { limit: LOGIN_THROTTLE_LIMIT, ttl: 60_000 } })
+  @LoginRoute()
+  @Throttle({ default: { limit: LOGIN_THROTTLE_LIMIT, ttl: THROTTLE_TTL_MS, getTracker: loginTracker } })
   @Post('login')
   @HttpCode(HttpStatus.OK)
   async login(@Body() dto: LoginDto) {
     return this.authService.login(dto.clientId, dto.email, dto.password);
   }
 
-  /** Refresh access token */
+  /**
+   * Refresh access token. Two limits: per SHA-256 of the presented refresh token (no IP) 30/min, and a
+   * high per-IP flood backstop across all tokens (@RefreshRoute → the `refreshIp` throttler,
+   * AUTH_REFRESH_IP_LIMIT, default 3,000/min). Refresh tokens ROTATE on every success, so the per-token
+   * bucket is weak (it only stops hammering with one token) and the backstop is just flood protection.
+   * Reps behind one address never share a refresh bucket. See throttle-identity.ts.
+   */
   @Public()
+  @RefreshRoute()
+  @Throttle({ default: { limit: REFRESH_THROTTLE_LIMIT, ttl: THROTTLE_TTL_MS, getTracker: refreshTracker } })
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
   async refresh(@Body() dto: RefreshTokenDto) {
     return this.authService.refreshToken(dto.refreshToken);
+  }
+
+  /**
+   * POST /v1/auth/logout — single-session server-side logout. Revokes ONLY the session of the refresh
+   * token in the body (other devices stay signed in). Anonymous (@Public — authenticates by the refresh
+   * token, so it works with an expired access token). Always 204, whether or not the token existed or
+   * was already revoked (idempotent, never leaks existence). Rate-limited exactly like refresh: per
+   * refresh-token hash (30/min) + the per-IP flood backstop (@RefreshRoute → `refreshIp`); its buckets
+   * are per route, so logging out never eats the refresh budget.
+   */
+  @Public()
+  @RefreshRoute()
+  @Throttle({ default: { limit: REFRESH_THROTTLE_LIMIT, ttl: THROTTLE_TTL_MS, getTracker: refreshTracker } })
+  @Post('logout')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  async logout(@Body() dto: RefreshTokenDto): Promise<void> {
+    await this.authService.logoutSession(dto.refreshToken);
   }
 
   /** Verify token is valid and return current user info */

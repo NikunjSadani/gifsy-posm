@@ -62,6 +62,31 @@ export const SITE_DEACTIVATE_ERROR_HEADERS = ['row_number', 'code', 'error_remar
 export const SITE_DEACTIVATE_SUCCESS_HEADERS = ['code', 'name', 'action'] as const;
 
 /**
+ * Nearby query (`GET /v1/sites?near=<lat>,<lng>&radiusKm=<r>`) — the field Nearby map loads ONLY
+ * the outlets around the rep (one request) instead of draining the whole fleet page by page.
+ * Default radius 2 km (owner 2026-11-15; the map's radius chips offer 1 / 2 / 5 / 10 km); bounds
+ * 0.1–25 km; at most 500 rows returned (nearest first) with `truncated: true` when more outlets fall
+ * inside the radius. Each row carries the work flags the map's tabs need (recceToDo, readyToInstall).
+ */
+export const NEARBY_DEFAULT_RADIUS_KM = 2;
+export const NEARBY_MIN_RADIUS_KM = 0.1;
+export const NEARBY_MAX_RADIUS_KM = 25;
+export const NEARBY_MAX_RESULTS = 500;
+/**
+ * Most CANDIDATE rows (id + lat + lng only) one nearby box read may pull from the DB. A 25 km box in a
+ * dense area — or an un-assumed platform-wide admin — could otherwise read tens of thousands of rows.
+ * When a read hits it, the circle is shrunk (area halved, up to NEARBY_CANDIDATE_SHRINK_STEPS times) so
+ * the nearest outlets stay exact, and the response says `candidatesCapped` / `truncated`.
+ */
+export const NEARBY_MAX_CANDIDATES = 20_000;
+export const NEARBY_CANDIDATE_SHRINK_STEPS = 4;
+/**
+ * Upper bound on the caller's OWN ready-to-install / re-capture recces read for the nearby priority
+ * set (submitter-scoped, so normally tiny) — defence-in-depth so that read is never unbounded.
+ */
+export const NEARBY_MAX_OWN_WORK = 5_000;
+
+/**
  * Header row of the base64 rejection report returned by a bulk upload. Mirrors the
  * source columns (so a user can fix in place) plus `row_number` and `error_remarks`.
  */

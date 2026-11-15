@@ -245,6 +245,8 @@ model Site {
   @@index([clientId, vendorId])
   @@index([clientId, asmUserId])
   @@index([clientId, town])
+  // Nearby query (GET /sites?near=…): the lat/lng bounding-box prefilter range-scans this per tenant.
+  @@index([clientId, lat, lng])
   @@map("sites")
 }
 
@@ -479,6 +481,9 @@ model Installation {
   @@index([clientId, status])
   @@index([clientId, hoReviewStatus])
   @@index([clientId, reclassifyStatus])
+  // Per-outlet lookups (map pin detail's `site.installs`, the site→installs cascade): there was NO
+  // siteId index at all (recceId is unique, but nothing led with siteId).
+  @@index([siteId])
   @@map("installations")
 }
 
@@ -492,7 +497,7 @@ model InstallPosm {
   captureLng         Decimal? @db.Decimal(11, 8)
   geoFenceOk         Boolean?
   distanceFromRecce  Decimal? @db.Decimal(10, 2) // recce↔install distance (auditor input)
-  beforeAfterDiffOk  Boolean? // perceptual-diff: install ≠ recce
+  beforeAfterDiffOk  Boolean? // perceptual-diff: false = near-identical to recce (aHash < 5/256 bits) → reviewer FLAG, never a block; distance in qualityFlags.beforeAfterHamming
   qualityFlags       Json? // {blur, lowLight, overexposed, glare, blank, lowAccuracy}
   // Auditor-proposed new element type (reclassify), staged here until install-HO approves. The original
   // ReccePosm.posmTypeId is untouched until commit; on HO approve it is written to ReccePosm and this clears. Null = no proposal.

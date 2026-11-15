@@ -15,6 +15,9 @@ import {
   installFunnelStage,
   funnelBadge,
   funnelStageToGeo,
+  installStatusTone,
+  recceStatusTone,
+  SITE_STATUS_TONE,
   type DrilldownRecordItem,
 } from './drilldown-record';
 
@@ -101,8 +104,42 @@ describe('drilldown-record — execution-funnel ladder', () => {
     expect(installFunnelStage('AUDIT_REJECTED', 'APPROVED')).toBe('AUDITED');
     // Auditor rejected AND HO upheld → the terminal fail.
     expect(installFunnelStage('AUDIT_REJECTED', 'REJECTED')).toBe('INSTALL_REJECTED');
-    // Audit-rejected but HO still pending → in-flight, not terminal.
-    expect(installFunnelStage('AUDIT_REJECTED', 'PENDING')).toBe('INSTALLED');
+    // Audit-rejected, HO still pending → a REJECTED rung (counts under the Rejected tile), never
+    // "Audit pending" (the audit already happened).
+    expect(installFunnelStage('AUDIT_REJECTED', 'PENDING')).toBe('INSTALL_AUDIT_REJECTED_HO_PENDING');
+    expect(funnelBadge('INSTALL_AUDIT_REJECTED_HO_PENDING')).toEqual({
+      funnelStage: 'Audit rejected — HO review pending',
+      funnelTone: 'pending',
+    });
+    // Legacy reject never escalated to HO (NONE) / a lean select (no hoReviewStatus) → "Audit rejected".
+    expect(installFunnelStage('AUDIT_REJECTED', 'NONE')).toBe('INSTALL_AUDIT_REJECTED');
+    expect(installFunnelStage('AUDIT_REJECTED', undefined)).toBe('INSTALL_AUDIT_REJECTED');
+    expect(funnelBadge('INSTALL_AUDIT_REJECTED')).toEqual({ funnelStage: 'Audit rejected', funnelTone: 'rejected' });
+  });
+
+  it('the audit-rejected rungs keep the geo map documented choice: map bucket INSTALLED, site fold INSTALLED', () => {
+    expect(funnelStageToGeo('INSTALL_AUDIT_REJECTED_HO_PENDING')).toBe('INSTALLED');
+    expect(funnelStageToGeo('INSTALL_AUDIT_REJECTED')).toBe('INSTALLED');
+    // A site whose only install is an un-overruled audit reject (HO pending / NONE) still folds to
+    // INSTALLED (a live install — HO may still overrule), exactly as before.
+    expect(siteFunnelStage([], [{ status: 'AUDIT_REJECTED', hoReviewStatus: 'PENDING' }])).toBe('INSTALLED');
+    expect(siteFunnelStage([], [{ status: 'AUDIT_REJECTED', hoReviewStatus: 'NONE' }])).toBe('INSTALLED');
+  });
+
+  it('structured status tone (drives the status chip; no substring matching on the FE)', () => {
+    // The HO overrule label contains "rejected" but is FINAL APPROVED → approved tone.
+    expect(installStatusTone('AUDIT_REJECTED', 'APPROVED')).toBe('approved');
+    expect(installStatusTone('AUDIT_REJECTED', 'PENDING')).toBe('rejected');
+    expect(installStatusTone('AUDIT_REJECTED', 'REJECTED')).toBe('rejected');
+    expect(installStatusTone('AUDIT_APPROVED', 'NONE')).toBe('approved');
+    expect(installStatusTone('SUBMITTED', 'NONE')).toBe('info');
+    expect(installStatusTone(null, null)).toBe('neutral');
+    expect(recceStatusTone(null, null)).toBe('neutral');
+    expect(recceStatusTone('REJECTED', 'REJECTED')).toBe('rejected');
+    expect(recceStatusTone('APPROVED', 'APPROVED')).toBe('approved');
+    expect(recceStatusTone('APPROVED', 'PENDING')).toBe('approved');
+    expect(recceStatusTone('SUBMITTED', 'NONE')).toBe('info');
+    expect(SITE_STATUS_TONE).toBe('neutral');
   });
 
   describe('latestRecceFunnelStage — the LATEST recce stage for the outlet badge', () => {

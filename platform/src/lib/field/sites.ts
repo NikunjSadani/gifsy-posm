@@ -93,8 +93,15 @@ export function fetchSites(filters: SiteFilters = {}) {
   return api.get<SiteListResult>(`/api/sites?${qs}`);
 }
 
-/** Page size used when draining every matching outlet (the backend list cap). */
+/** Page size used when draining every matching outlet (the backend list cap — `limit` max 200). */
 export const SITES_PAGE_SIZE = 200;
+
+/**
+ * Most pages {@link fetchAllSites} will drain (= 5,000 outlets). An RS/Beat-filtered set is far
+ * below this; the cap stops a mis-filtered call from firing dozens of sequential requests (the
+ * storm that 429'd the Nearby map on a 13k-outlet tenant) — it errors instead, asking to narrow.
+ */
+export const FETCH_ALL_MAX_PAGES = 25;
 
 /**
  * Fetch EVERY matching outlet across pages, not just the first window.
@@ -106,14 +113,18 @@ export const SITES_PAGE_SIZE = 200;
  * returns the merged list. A failure on any page short-circuits to that page's error so the
  * caller surfaces it rather than sorting a partial set. (`page`/`limit` on the incoming filters
  * are ignored — this owns pagination.)
+ *
+ * `rsCode` is REQUIRED (type-level): draining the whole unfiltered fleet is exactly the request
+ * storm this must never do — a map of "outlets around me" uses {@link fetchNearbySites} instead.
+ * Bounded at {@link FETCH_ALL_MAX_PAGES} pages.
  */
 export async function fetchAllSites(
-  filters: Omit<SiteFilters, 'page' | 'limit'> = {},
+  filters: Omit<SiteFilters, 'page' | 'limit' | 'rsCode'> & { rsCode: string },
 ): Promise<ApiResponse<{ sites: Site[]; total: number }>> {
   const all: Site[] = [];
   let page = 1;
-  // Hard cap on iterations so a misbehaving/looping backend can never spin forever.
-  for (let guard = 0; guard < 1000; guard += 1) {
+  // Hard cap on iterations so a misbehaving/looping backend — or a huge set — can never storm.
+  for (let guard = 0; guard < FETCH_ALL_MAX_PAGES; guard += 1) {
     const res = await fetchSites({ ...filters, page, limit: SITES_PAGE_SIZE });
     if (!res.success) return res;
     const batch = res.data.sites ?? [];
@@ -128,6 +139,85 @@ export async function fetchAllSites(
   // Cap hit before a short page — surface an error rather than returning a partial set as "complete"
   // (which would be globally sorted as if it were the whole fleet).
   return { success: false, error: 'Too many outlets to load at once — narrow the RS/Beat filter and try again.' };
+}
+
+// ── Nearby (the field Nearby map) ─────────────────────────────────────────────
+
+/** Radius choices on the Nearby map (km) — the chips. */
+export const NEARBY_RADIUS_OPTIONS_KM = [1, 2, 5, 10] as const;
+export type NearbyRadiusKm = (typeof NEARBY_RADIUS_OPTIONS_KM)[number];
+/** Default radius (owner 2026-11-15) — also the API's default. */
+export const NEARBY_DEFAULT_RADIUS_KM: NearbyRadiusKm = 2;
+const NEARBY_RADIUS_STORAGE_KEY = 'posm.nearby.radiusKm';
+
+/** The rep's last radius choice on this device (falls back to the default; storage may be blocked). */
+export function loadNearbyRadiusKm(): NearbyRadiusKm {
+  try {
+    const raw = Number(window.localStorage.getItem(NEARBY_RADIUS_STORAGE_KEY));
+    return (NEARBY_RADIUS_OPTIONS_KM as readonly number[]).includes(raw) ? (raw as NearbyRadiusKm) : NEARBY_DEFAULT_RADIUS_KM;
+  } catch {
+    return NEARBY_DEFAULT_RADIUS_KM;
+  }
+}
+
+/** Remember the radius choice on this device (best-effort; a blocked storage is ignored). */
+export function saveNearbyRadiusKm(km: NearbyRadiusKm): void {
+  try {
+    window.localStorage.setItem(NEARBY_RADIUS_STORAGE_KEY, String(km));
+  } catch {
+    /* private mode / blocked storage — the choice just isn't remembered */
+  }
+}
+
+/** A nearby row: a Site + its distance and the work flags the map's tabs filter on. */
+export interface NearbySite extends Site {
+  /** Metres from the query point (server haversine, rounded). */
+  distanceMeters: number;
+  /** Still owes an app recce (the /field/sites "Recce to do" rule). */
+  recceToDo: boolean;
+  /** The rep's own recce here is ASM + HO approved and not installed (My Work "Ready to install"). */
+  readyToInstall: boolean;
+}
+
+/** Per-tab totals inside the radius, computed server-side BEFORE the row cap. */
+export interface NearbyCounts {
+  all: number;
+  recceToDo: number;
+  readyToInstall: number;
+}
+
+/** `GET /v1/sites?near=…` payload. */
+export interface NearbySiteResult {
+  /**
+   * Nearest `limit` outlets overall ∪ nearest `limit` "Recce to do" ∪ ALL the rep's own ready-to-install
+   * / re-capture outlets inside the radius — nearest first.
+   */
+  sites: NearbySite[];
+  /** Outlets inside the radius (may exceed `sites.length` when truncated). */
+  total: number;
+  /** True when a tab shows fewer outlets than its count, or the server's candidate cap was hit. */
+  truncated: boolean;
+  radiusKm: number;
+  limit: number;
+  /** Per-tab totals (pre-cap). Optional so an older API payload still renders. */
+  counts?: NearbyCounts;
+  /** The rep's ready-to-install outlets NOT on this map (beyond the radius or without a geotag). */
+  readyToInstallOutside?: number;
+  /** The server hit its candidate-row cap — the counts are lower bounds. */
+  candidatesCapped?: boolean;
+}
+
+/**
+ * ONE request: the caller's (vendor-scoped) outlets within `radiusKm` of `at`, nearest first, capped
+ * server-side (500 per tab) with `truncated`. Replaces draining the whole fleet for the Nearby map.
+ * `signal` aborts a superseded request.
+ */
+export function fetchNearbySites(at: LatLng, radiusKm: number, opts?: { signal?: AbortSignal }) {
+  const params = new URLSearchParams();
+  // 6 decimals ≈ 0.1 m — plenty, and keeps the URL short / cache-friendly.
+  params.set('near', `${at.lat.toFixed(6)},${at.lng.toFixed(6)}`);
+  params.set('radiusKm', String(radiusKm));
+  return api.get<NearbySiteResult>(`/api/sites?${params.toString()}`, opts);
 }
 
 /**

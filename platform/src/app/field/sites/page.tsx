@@ -174,7 +174,8 @@ export default function SitesPage() {
 
   // Only fetch outlets once an RS is chosen. Beat filtering stays SERVER-SIDE (repeated
   // `beatNames` params) so it remains correct under pagination — never client-side filtering.
-  const filters: SiteFilters | null = useMemo(
+  // rsCode is REQUIRED (non-null) — fetchAllSites refuses an unfiltered fleet drain at the type level.
+  const filters: (SiteFilters & { rsCode: string }) | null = useMemo(
     () =>
       rsCode
         ? {

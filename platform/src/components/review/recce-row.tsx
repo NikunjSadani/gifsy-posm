@@ -6,6 +6,22 @@ import type { RecceQueueItem } from '@/lib/review/api';
 import { mediaSrc, recceFlags, photoCount } from '@/lib/review/api';
 import { formatRelativeTime } from '@/lib/utils';
 import { cn } from '@/lib/utils';
+import { useImageRetry } from '@/lib/use-image-retry';
+
+/** Decorative queue thumbnail with ONE delayed retry on error (see useImageRetry). */
+function QueueThumb({ src }: { src: string }) {
+  const img = useImageRetry(src);
+  return (
+    // eslint-disable-next-line @next/next/no-img-element
+    <img
+      src={img.src}
+      alt=""
+      className="h-12 w-12 rounded-lg object-cover border-2 border-white bg-gray-100"
+      loading="lazy"
+      onError={img.onError}
+    />
+  );
+}
 
 /**
  * One row in the ASM approval queue. A leading checkbox drives bulk-approve selection; the rest
@@ -49,16 +65,7 @@ export function RecceRow({
             <ImageOff className="h-5 w-5" />
           </div>
         ) : (
-          photos.map((p) => (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              key={p.id}
-              src={mediaSrc(p.photo!.key)}
-              alt=""
-              className="h-12 w-12 rounded-lg object-cover border-2 border-white bg-gray-100"
-              loading="lazy"
-            />
-          ))
+          photos.map((p) => <QueueThumb key={p.id} src={mediaSrc(p.photo!.key)} />)
         )}
       </div>
 

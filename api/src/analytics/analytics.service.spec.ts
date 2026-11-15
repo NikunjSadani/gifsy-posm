@@ -1,4 +1,4 @@
-import { ForbiddenException, StreamableFile } from '@nestjs/common';
+import { ForbiddenException, NotFoundException, StreamableFile } from '@nestjs/common';
 import { Readable } from 'node:stream';
 import { validate } from 'class-validator';
 import { plainToInstance } from 'class-transformer';
@@ -34,9 +34,11 @@ const reportsMock = { outletExecutionXlsxStream: reportsStream } as unknown as i
  */
 function makePrisma() {
   const fns: Record<string, any> = {
+    $queryRaw: jest.fn().mockResolvedValue([]),
     site: {
       count: jest.fn().mockResolvedValue(0),
       findMany: jest.fn().mockResolvedValue([]),
+      findFirst: jest.fn().mockResolvedValue(null),
       groupBy: jest.fn().mockResolvedValue([]),
     },
     recce: {
@@ -57,6 +59,11 @@ function makePrisma() {
   };
   return { prisma: fns as unknown as PrismaService, fns };
 }
+
+/** The shared install-outcome predicates (common/install-outcome) as they appear in a Prisma where. */
+// AND-wrapped so a consumer's spread can never overwrite (or be overwritten by) a scope OR / status key.
+const AUDITED_W = { AND: [{ OR: [{ status: 'AUDIT_APPROVED' }, { status: 'AUDIT_REJECTED', hoReviewStatus: 'APPROVED' }] }] };
+const REJECTED_W = { AND: [{ status: 'AUDIT_REJECTED', hoReviewStatus: { not: 'APPROVED' } }] };
 
 const user = (over: Partial<JwtPayload>): JwtPayload => ({
   sub: 'u1', role: 'CLIENT_ADMIN', clientId: 'c1', phone: '9800000000', name: 'T', ...over,
@@ -175,10 +182,15 @@ describe('AnalyticsService.summary — KPI math + 0-guards', () => {
     // avgTurnaround: one AUDIT_APPROVED row, 2-day turnaround.
     const received = new Date('2026-01-01T00:00:00Z');
     const audited = new Date('2026-01-03T00:00:00Z');
-    fns.installation.findMany.mockResolvedValue([{ auditedAt: audited, recce: { receivedAt: received } }]);
+    fns.installation.findMany.mockResolvedValue([{ status: 'AUDIT_APPROVED', hoReviewStatus: 'NONE', auditedAt: audited, recce: { receivedAt: received } }]);
 
     const svc = new AnalyticsService(prisma, reportsMock);
     const res = await svc.summary(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }));
+
+    // audited / rejected counts use the SHARED outcome rule (HO overrule → audited, not rejected).
+    expect(fns.installation.count.mock.calls[1][0].where).toEqual({ clientId: 'c1', ...AUDITED_W });
+    expect(fns.installation.count.mock.calls[2][0].where).toEqual({ clientId: 'c1', ...REJECTED_W });
+    expect(fns.installation.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', ...AUDITED_W });
 
     // approved = ASM-approved (6); hoApproved = installable (4), a strict subset.
     expect(res.waterfall).toEqual({ totalSites: 10, recced: 8, approved: 6, hoApproved: 4, installed: 5, audited: 3 });
@@ -206,6 +218,19 @@ describe('AnalyticsService.summary — KPI math + 0-guards', () => {
     // geoTrue 9 / geoDecided 10 = 90
     expect(res.kpis.geoFencePassRatePct).toBe(90);
     expect(res.kpis.avgTurnaroundDays).toBe(2);
+  });
+
+  it('avg turnaround: an HO-overruled install stops the clock at the HO decision (hoReviewedAt), not the audit reject', async () => {
+    const { prisma, fns } = makePrisma();
+    const received = new Date('2026-01-01T00:00:00Z');
+    fns.installation.findMany.mockResolvedValue([
+      // auditor approved after 2 days
+      { status: 'AUDIT_APPROVED', hoReviewStatus: 'NONE', auditedAt: new Date('2026-01-03T00:00:00Z'), hoReviewedAt: null, recce: { receivedAt: received } },
+      // audit-rejected on day 1, HO overruled on day 4 → 4 days
+      { status: 'AUDIT_REJECTED', hoReviewStatus: 'APPROVED', auditedAt: new Date('2026-01-02T00:00:00Z'), hoReviewedAt: new Date('2026-01-05T00:00:00Z'), recce: { receivedAt: received } },
+    ]);
+    const res = await new AnalyticsService(prisma, reportsMock).summary(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }));
+    expect(res.kpis.avgTurnaroundDays).toBe(3); // (2 + 4) / 2
   });
 });
 
@@ -429,6 +454,33 @@ describe('AnalyticsService.vendorScorecards — scoping', () => {
     expect(row.recceApprovalRatePct).toBe(83.3); // approved 25k / decided (25k+5k=30k) → 83.3
   });
 
+  it('installs by outcome rule: HO-overruled → audited (not rejected); HO pending / upheld → rejected; turnaround ends at hoReviewedAt', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.site.groupBy.mockResolvedValue([{ vendorId: 'v-1', _count: { _all: 1 } }]);
+    fns.site.findMany.mockResolvedValue([{ id: 's1', vendorId: 'v-1' }]);
+    fns.vendor.findMany.mockResolvedValue([{ id: 'v-1', code: 'VC1', name: 'Vendor One' }]);
+    fns.installation.groupBy.mockResolvedValue([
+      { siteId: 's1', status: 'AUDIT_APPROVED', hoReviewStatus: 'NONE', _count: { _all: 2 } },
+      { siteId: 's1', status: 'AUDIT_REJECTED', hoReviewStatus: 'APPROVED', _count: { _all: 3 } }, // overruled
+      { siteId: 's1', status: 'AUDIT_REJECTED', hoReviewStatus: 'PENDING', _count: { _all: 4 } },  // awaiting HO
+      { siteId: 's1', status: 'AUDIT_REJECTED', hoReviewStatus: 'REJECTED', _count: { _all: 5 } }, // upheld
+      { siteId: 's1', status: 'SUBMITTED', hoReviewStatus: 'NONE', _count: { _all: 1 } },
+    ]);
+    const received = new Date('2026-01-01T00:00:00Z');
+    fns.installation.findMany.mockResolvedValue([
+      { status: 'AUDIT_REJECTED', hoReviewStatus: 'APPROVED', auditedAt: new Date('2026-01-02T00:00:00Z'),
+        hoReviewedAt: new Date('2026-01-07T00:00:00Z'), recce: { receivedAt: received }, site: { vendorId: 'v-1' } },
+    ]);
+    const res = await new AnalyticsService(prisma, reportsMock).vendorScorecards(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }));
+    const row = res.items[0];
+    expect(row.installed).toBe(15);
+    expect(row.audited).toBe(5); // 2 approved + 3 overruled
+    expect(row.rejectedCount).toBe(9); // 4 pending + 5 upheld (no rejected recces)
+    expect(row.avgTurnaroundDays).toBe(6); // ends at hoReviewedAt (Jan 7), not auditedAt
+    expect(fns.installation.groupBy.mock.calls[0][0].by).toEqual(['siteId', 'status', 'hoReviewStatus']);
+    expect(fns.installation.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', ...AUDITED_W });
+  });
+
   it('ASM-approved counts approvedById, NOT a recceMode proxy: a manual + a resubmitted-then-HO-approved APP recce are NOT ASM-approved', async () => {
     const { prisma, fns } = makePrisma();
     fns.site.groupBy.mockResolvedValue([{ vendorId: 'v-1', _count: { _all: 2 } }]);
@@ -469,55 +521,108 @@ describe('AnalyticsService.vendorScorecards — scoping', () => {
   });
 });
 
-describe('AnalyticsService.geo — scoping + truncation + furthestStage', () => {
-  it('VENDOR_HO: site query pinned to fleet + non-null coords; install stage adds installs.some', async () => {
+describe('AnalyticsService.geo — ONE scoped SQL aggregate, compact payload, 50k cap', () => {
+  const sqlOf = (fns: Record<string, any>) => fns.$queryRaw.mock.calls[0][0];
+
+  it('VENDOR_HO: one $queryRaw pinned to tenant + fleet, coords not null; install stage INNER-joins installs; no findMany', async () => {
     const { prisma, fns } = makePrisma();
-    const svc = new AnalyticsService(prisma, reportsMock);
-    await svc.geo(user({ role: 'VENDOR_HO', clientId: 'c1', vendorId: 'v-7' }), { stage: 'install' });
-    const where = fns.site.findMany.mock.calls[0][0].where;
-    expect(where).toMatchObject({ clientId: 'c1', vendorId: 'v-7', lat: { not: null }, lng: { not: null }, installs: { some: {} } });
+    await new AnalyticsService(prisma, reportsMock).geo(user({ role: 'VENDOR_HO', clientId: 'c1', vendorId: 'v-7' }), { stage: 'install' });
+    expect(fns.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(fns.site.findMany).not.toHaveBeenCalled();
+    const q = sqlOf(fns);
+    expect(q.sql).toContain('WHERE "clientId" = ? AND "vendorId" = ? AND "lat" IS NOT NULL AND "lng" IS NOT NULL');
+    expect(q.sql).toMatch(/\nJOIN ir ON/);
+    expect(q.values).toEqual(['c1', 'v-7', AnalyticsService.GEO_CAP + 1]);
   });
 
-  it('derives furthestStage/latestStatus and flags truncation past the 5000 cap', async () => {
+  it('ASM: territory-pinned (asmUserId = sub); recce stage LEFT-joins installs', async () => {
     const { prisma, fns } = makePrisma();
-    const many = Array.from({ length: 5001 }, (_, i) => ({
-      id: `s${i}`, code: `C${i}`, name: `N${i}`, town: 't', lat: 12.9, lng: 77.6, vendorId: 'v-1',
-      recces: [{ status: 'APPROVED' }], installs: [{ status: 'AUDIT_APPROVED' }],
-    }));
-    fns.site.findMany.mockResolvedValue(many);
-    const svc = new AnalyticsService(prisma, reportsMock);
-    const res = await svc.geo(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), {});
+    await new AnalyticsService(prisma, reportsMock).geo(user({ role: 'ASM', clientId: 'c1', sub: 'asm-9' }), {});
+    const q = sqlOf(fns);
+    expect(q.sql).toContain('WHERE "clientId" = ? AND "asmUserId" = ? AND');
+    expect(q.sql).toMatch(/LEFT JOIN ir ON/);
+    expect(q.values).toEqual(['c1', 'asm-9', AnalyticsService.GEO_CAP + 1]);
+  });
 
+  it('CLIENT_ADMIN: tenant only; a VENDOR_HO with no vendorId fails closed before any query', async () => {
+    const { prisma, fns } = makePrisma();
+    const svc = new AnalyticsService(prisma, reportsMock);
+    await svc.geo(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), {});
+    expect(sqlOf(fns).values).toEqual(['c1', AnalyticsService.GEO_CAP + 1]);
+    fns.$queryRaw.mockClear();
+    await expect(svc.geo(user({ role: 'VENDOR_HO', clientId: 'c1', vendorId: undefined }), {})).rejects.toBeInstanceOf(ForbiddenException);
+    expect(fns.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  it('returns { stages, points:[id,lat,lng,idx], total, truncated } and truncates past 50,000', async () => {
+    const { prisma, fns } = makePrisma();
+    const cap = AnalyticsService.GEO_CAP;
+    fns.$queryRaw.mockResolvedValue(
+      Array.from({ length: cap + 1 }, (_, i) => ({ id: `s${i}`, lat: 12.9, lng: 77.6, stage: 5, total: 61_234 })),
+    );
+    const res = await new AnalyticsService(prisma, reportsMock).geo(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), {});
+    expect(cap).toBe(50_000);
     expect(res.truncated).toBe(true);
-    expect(res.points).toHaveLength(5000);
-    expect(res.points[0]).toMatchObject({ furthestStage: 'AUDITED', latestStatus: 'AUDIT_APPROVED', lat: 12.9, lng: 77.6 });
+    expect(res.total).toBe(61_234);
+    expect(res.points).toHaveLength(cap);
+    expect(res.points[0]).toEqual(['s0', 12.9, 77.6, 5]);
+    expect(res.stages[res.points[0][3]]).toBe('AUDITED');
   });
 
-  it('a site with no recce reads as furthestStage NONE (coverage gap)', async () => {
+  it('under the cap: not truncated; empty scope → total 0', async () => {
     const { prisma, fns } = makePrisma();
-    fns.site.findMany.mockResolvedValue([
-      { id: 's1', code: 'C1', name: 'N1', town: 't', lat: 1, lng: 2, vendorId: null, recces: [], installs: [] },
-    ]);
+    fns.$queryRaw.mockResolvedValue([{ id: 's1', lat: 1, lng: 2, stage: 0, total: 1 }]);
     const svc = new AnalyticsService(prisma, reportsMock);
     const res = await svc.geo(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), { stage: 'recce' });
-    expect(res.points[0]).toMatchObject({ furthestStage: 'NONE', latestStatus: 'NONE' });
-    expect(res.truncated).toBe(false);
+    expect(res).toMatchObject({ truncated: false, total: 1, points: [['s1', 1, 2, 0]] });
+    expect(res.stages[0]).toBe('NONE');
+    fns.$queryRaw.mockResolvedValue([]);
+    expect(await svc.geo(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), {})).toMatchObject({ total: 0, points: [], truncated: false });
+  });
+});
+
+describe('AnalyticsService.geoSite — one pin detail, same scope, 404 out of scope', () => {
+  const row = (over: Record<string, unknown>) => ({
+    id: 's1', code: 'C1', name: 'N1', town: 'T', vendor: { name: 'Vendor One' }, recces: [], installs: [], ...over,
   });
 
-  it('an APPROVED recce resolves to ASM_APPROVED (HO pending) vs HO_APPROVED (HO signed off)', async () => {
+  it('scoped by resolveScope().site + id (vendor fleet)', async () => {
     const { prisma, fns } = makePrisma();
-    fns.site.findMany.mockResolvedValue([
-      // ASM-approved but HO still pending → ASM_APPROVED (not yet installable).
-      { id: 's1', code: 'C1', name: 'N1', town: 't', lat: 1, lng: 2, vendorId: null,
-        recces: [{ status: 'APPROVED', hoReviewStatus: 'PENDING' }], installs: [] },
-      // ASM-approved AND HO-approved → HO_APPROVED (installable).
-      { id: 's2', code: 'C2', name: 'N2', town: 't', lat: 3, lng: 4, vendorId: null,
-        recces: [{ status: 'APPROVED', hoReviewStatus: 'APPROVED' }], installs: [] },
-    ]);
-    const svc = new AnalyticsService(prisma, reportsMock);
-    const res = await svc.geo(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), { stage: 'recce' });
-    expect(res.points[0].furthestStage).toBe('ASM_APPROVED');
-    expect(res.points[1].furthestStage).toBe('HO_APPROVED');
+    fns.site.findFirst.mockResolvedValue(row({}));
+    await new AnalyticsService(prisma, reportsMock).geoSite(user({ role: 'VENDOR_HO', clientId: 'c1', vendorId: 'v-7' }), 's1');
+    expect(fns.site.findFirst.mock.calls[0][0].where).toEqual({ clientId: 'c1', vendorId: 'v-7', id: 's1' });
+  });
+
+  it('ASM: territory-pinned', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.site.findFirst.mockResolvedValue(row({}));
+    await new AnalyticsService(prisma, reportsMock).geoSite(user({ role: 'ASM', clientId: 'c1', sub: 'asm-9' }), 's1');
+    expect(fns.site.findFirst.mock.calls[0][0].where).toEqual({ clientId: 'c1', asmUserId: 'asm-9', id: 's1' });
+  });
+
+  it('cross-scope / unknown id → 404', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.site.findFirst.mockResolvedValue(null);
+    await expect(
+      new AnalyticsService(prisma, reportsMock).geoSite(user({ role: 'VENDOR_HO', clientId: 'c1', vendorId: 'v-7' }), 'other-fleet-site'),
+    ).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it.each([
+    ['no recce → NONE / NONE', [], [], 'NONE', 'NONE', 'Recce pending'],
+    ['manual at HO → RECCED / SUBMITTED', [{ status: 'SUBMITTED', hoReviewStatus: 'PENDING' }], [], 'RECCED', 'SUBMITTED', 'HO approval pending'],
+    ['rejected → RECCED / REJECTED', [{ status: 'REJECTED', hoReviewStatus: 'NONE' }], [], 'RECCED', 'REJECTED', 'Recce rejected'],
+    ['ASM approved → ASM_APPROVED / APPROVED', [{ status: 'APPROVED', hoReviewStatus: 'PENDING' }], [], 'ASM_APPROVED', 'APPROVED', 'HO approval pending'],
+    ['HO approved → HO_APPROVED / APPROVED', [{ status: 'APPROVED', hoReviewStatus: 'APPROVED' }], [], 'HO_APPROVED', 'APPROVED', 'Installation pending'],
+    ['latest install rejected → INSTALLED / AUDIT_REJECTED', [{ status: 'APPROVED', hoReviewStatus: 'APPROVED' }], [{ status: 'AUDIT_REJECTED', hoReviewStatus: 'PENDING' }, { status: 'SUBMITTED' }], 'INSTALLED', 'AUDIT_REJECTED', 'Audit rejected'],
+    ['any audited → AUDITED / AUDIT_APPROVED', [], [{ status: 'SUBMITTED' }, { status: 'AUDIT_APPROVED' }], 'AUDITED', 'AUDIT_APPROVED', 'Audited'],
+    ['HO overruled audit reject → AUDITED (= badge) / raw AUDIT_REJECTED, readable label', [], [{ status: 'SUBMITTED' }, { status: 'AUDIT_REJECTED', hoReviewStatus: 'APPROVED' }], 'AUDITED', 'AUDIT_REJECTED', 'Audit rejected → HO approved'],
+    ['HO upheld audit reject → INSTALLED / AUDIT_REJECTED', [], [{ status: 'AUDIT_REJECTED', hoReviewStatus: 'REJECTED' }], 'INSTALLED', 'AUDIT_REJECTED', 'Audit rejected'],
+  ])('%s', async (_l, recces, installs, furthestStage, latestStatus, latestStatusLabel) => {
+    const { prisma, fns } = makePrisma();
+    fns.site.findFirst.mockResolvedValue(row({ recces, installs }));
+    const res = await new AnalyticsService(prisma, reportsMock).geoSite(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 's1');
+    expect(res).toEqual({ siteId: 's1', code: 'C1', name: 'N1', town: 'T', vendorName: 'Vendor One', furthestStage, latestStatus, latestStatusLabel });
   });
 });
 
@@ -678,7 +783,7 @@ describe('AnalyticsService.drilldown — scoped sheet-shaped per-tile lists', ()
     expect(fns.recce.findMany.mock.calls[2][0].where).toEqual({ clientId: 'c1', recceMode: 'MANUAL' });
   });
 
-  it('installed / audited / pending-install-audit / rejected-install pin the install status', async () => {
+  it('installed / audited / pending-install-audit / rejected-install pin the install outcome (shared rule)', async () => {
     const { prisma, fns } = makePrisma();
     const svc = new AnalyticsService(prisma, reportsMock);
     const u = user({ role: 'CLIENT_ADMIN', clientId: 'c1' });
@@ -686,11 +791,35 @@ describe('AnalyticsService.drilldown — scoped sheet-shaped per-tile lists', ()
     // `installed` = all scoped installations (no status filter).
     expect(fns.installation.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1' });
     await svc.drilldown(u, { metric: 'audited' } as any);
-    expect(fns.installation.findMany.mock.calls[1][0].where).toEqual({ clientId: 'c1', status: 'AUDIT_APPROVED' });
+    // audited = AUDIT_APPROVED OR (AUDIT_REJECTED + HO APPROVED) — the summary `audited` tile predicate.
+    expect(fns.installation.findMany.mock.calls[1][0].where).toEqual({ clientId: 'c1', ...AUDITED_W });
     await svc.drilldown(u, { metric: 'pending-install-audit' } as any);
     expect(fns.installation.findMany.mock.calls[2][0].where).toEqual({ clientId: 'c1', status: 'SUBMITTED' });
     await svc.drilldown(u, { metric: 'rejected-install' } as any);
-    expect(fns.installation.findMany.mock.calls[3][0].where).toEqual({ clientId: 'c1', status: 'AUDIT_REJECTED' });
+    // rejected = AUDIT_REJECTED not overruled (HO pending / upheld / none stay rejected).
+    expect(fns.installation.findMany.mock.calls[3][0].where).toEqual({ clientId: 'c1', ...REJECTED_W });
+    // The tile counts use the SAME predicates.
+    await svc.summary(u);
+    const counts = fns.installation.count.mock.calls.map((c: any[]) => c[0].where);
+    expect(counts).toContainEqual({ clientId: 'c1', ...AUDITED_W });
+    expect(counts).toContainEqual({ clientId: 'c1', ...REJECTED_W });
+  });
+
+  it('install row of an HO-overruled audit reject: label "Audit rejected → HO approved", badge Audited', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findMany.mockResolvedValue([
+      { id: 'i1', status: 'AUDIT_REJECTED', hoReviewStatus: 'APPROVED', site: { code: 'C1', name: 'N1', town: 't' } },
+      { id: 'i2', status: 'AUDIT_REJECTED', hoReviewStatus: 'REJECTED', site: { code: 'C2', name: 'N2', town: 't' } },
+      { id: 'i3', status: 'AUDIT_REJECTED', hoReviewStatus: 'PENDING', site: { code: 'C3', name: 'N3', town: 't' } },
+    ]);
+    const res = await new AnalyticsService(prisma, reportsMock).drilldown(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), { metric: 'installed' } as any);
+    expect(res.items.map((i: any) => [i.statusLabel, i.statusTone, i.funnelStage, i.funnelTone])).toEqual([
+      // The overrule is FINAL APPROVED → approved tone (never a red chip under the Audited tile).
+      ['Audit rejected → HO approved', 'approved', 'Audited', 'approved'],
+      ['Audit rejected', 'rejected', 'Install rejected', 'rejected'],
+      // HO pending → a rejected rung awaiting HO, never "Audit pending" (the audit already happened).
+      ['Audit rejected', 'rejected', 'Audit rejected — HO review pending', 'pending'],
+    ]);
   });
 
   it('install-based metric: recceId null + element breakdown via the installPosm back-relation', async () => {
@@ -709,7 +838,7 @@ describe('AnalyticsService.drilldown — scoped sheet-shaped per-tile lists', ()
     expect(res.items[0]).toMatchObject({ funnelStage: 'Audited', funnelTone: 'approved' });
     // Breakdown rides the install scope through the back-relation (no new query surface).
     expect(fns.reccePosm.groupBy.mock.calls[0][0].where).toEqual({
-      installPosm: { installation: { clientId: 'c1', status: 'AUDIT_APPROVED' } },
+      installPosm: { installation: { clientId: 'c1', ...AUDITED_W } },
     });
     expect(res.byElementType).toEqual([{ code: 'GSB', name: 'Glow Sign Board', count: 2 }]);
   });
@@ -874,6 +1003,7 @@ describe('AnalyticsService.drilldown — scoped sheet-shaped per-tile lists', ()
       elementSummary: 'Glow Sign Board, Banner',
       dimensions: '4 × 3 ft', // de-duped across the two same-sized elements
       statusLabel: 'HO approved', // APPROVED + hoReviewStatus APPROVED → terminal good
+      statusTone: 'approved',
       funnelStage: 'Installation pending', // HO-approved → the next action due is installation
       funnelTone: 'pending',
     });
@@ -976,7 +1106,7 @@ describe('AnalyticsService.drilldownXlsx — full-column report, scoped to the d
     ]);
     const svc = new AnalyticsService(prisma, reportsMock);
     await svc.drilldownXlsx(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), { metric: 'audited' } as any);
-    expect(fns.installation.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', status: 'AUDIT_APPROVED' });
+    expect(fns.installation.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', ...AUDITED_W });
     expect(reportsStream.mock.calls[0]![1]).toEqual({ mode: 'installed' });
     expect([...(reportsStream.mock.calls[0]![2]?.siteIds ?? [])].sort()).toEqual(['s9']);
     expect([...(reportsStream.mock.calls[0]![2]?.onlyRecceIds ?? [])].sort()).toEqual(['r10', 'r9']);
@@ -1047,7 +1177,7 @@ describe('AnalyticsService — recceMode funnel toggle', () => {
     expect(rc[11]).toEqual({ clientId: 'c1', recceMode: 'APP', status: 'APPROVED', hoReviewStatus: 'APPROVED' });
     const ic = fns.installation.count.mock.calls.map((c: any[]) => c[0].where);
     expect(ic[4]).toEqual({ clientId: 'c1', recce: { recceMode: 'APP' } });
-    expect(ic[5]).toEqual({ clientId: 'c1', recce: { recceMode: 'APP' }, status: 'AUDIT_APPROVED' });
+    expect(ic[5]).toEqual({ clientId: 'c1', recce: { recceMode: 'APP' }, ...AUDITED_W });
     // The 9 + 4 unfiltered queries are exactly as under ALL (no recceMode leaked onto the funnel ones).
     expect(rc[0]).toEqual({ clientId: 'c1' });
     expect(ic[0]).toEqual({ clientId: 'c1' });
@@ -1157,7 +1287,7 @@ describe('AnalyticsService — recceMode funnel toggle', () => {
     i.fns.installation.findMany.mockResolvedValueOnce([]);
     await new AnalyticsService(i.prisma, reportsMock).drilldownXlsx(admin(), { metric: 'audited', recceMode: 'MANUAL' } as any);
     expect(i.fns.installation.findMany.mock.calls[0][0].where).toEqual({
-      clientId: 'c1', status: 'AUDIT_APPROVED', recce: { recceMode: 'MANUAL' },
+      clientId: 'c1', ...AUDITED_W, recce: { recceMode: 'MANUAL' },
     });
   });
 
@@ -1195,13 +1325,13 @@ describe('AnalyticsService — HO_REVIEW_PENDING badge (SUBMITTED + hoReviewStat
     expect(res.items[0]).toMatchObject({ funnelStage: 'HO approval pending', funnelTone: 'pending' });
   });
 
-  it('geo: a manual recce awaiting HO stays on the RECCED map bucket (never "ASM approved"), raw status SUBMITTED', async () => {
+  it('geo pin detail: a manual recce awaiting HO stays on the RECCED map bucket (never "ASM approved"), raw status SUBMITTED', async () => {
     const { prisma, fns } = makePrisma();
-    fns.site.findMany.mockResolvedValue([
-      { id: 's1', code: 'C1', name: 'N1', town: null, lat: 1, lng: 2, vendorId: null,
+    fns.site.findFirst.mockResolvedValue(
+      { id: 's1', code: 'C1', name: 'N1', town: null, vendor: null,
         recces: [{ status: 'SUBMITTED', hoReviewStatus: 'PENDING' }], installs: [] },
-    ]);
-    const res = await new AnalyticsService(prisma, reportsMock).geo(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), {} as any);
-    expect(res.points[0]).toMatchObject({ furthestStage: 'RECCED', latestStatus: 'SUBMITTED' });
+    );
+    const res = await new AnalyticsService(prisma, reportsMock).geoSite(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 's1');
+    expect(res).toMatchObject({ furthestStage: 'RECCED', latestStatus: 'SUBMITTED', vendorName: null });
   });
 });

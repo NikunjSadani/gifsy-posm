@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { StorageService } from '../storage/storage.service';
 import { PosmMediaService } from '../capture/posm-media.service';
 import {
-  beforeAfterDiffers,
+  beforeAfterHamming,
   computeQualityFlags,
   isClockSkewed,
   isLowAccuracy,
@@ -44,17 +44,17 @@ export class CaptureIntegrityService {
   }
 
   /**
-   * before≠after: true when the install photo differs enough from the linked recce photo.
-   * Returns null when EITHER byte source is unavailable (unverifiable — a soft flag for the
-   * reviewer, never a persisted pass on missing evidence).
+   * before≠after: the measured aHash Hamming distance (0..256 bits) between the linked recce
+   * photo and the install photo. Returns null when EITHER byte source is unavailable or
+   * undecodable (unverifiable). The caller derives the SOFT similarity flag from it via
+   * `beforeAfterDiffOkFromHamming` (near-identical = < BEFORE_AFTER_MIN_HAMMING) — never a block.
    */
-  async beforeAfterDiffOk(
+  async beforeAfterHamming(
     recceBytes: Buffer | null,
     installBytes: Buffer | null,
-  ): Promise<boolean | null> {
+  ): Promise<number | null> {
     if (!recceBytes || !installBytes) return null;
-    // beforeAfterDiffers itself returns null when either image is undecodable (unverifiable).
-    return beforeAfterDiffers(recceBytes, installBytes);
+    return beforeAfterHamming(recceBytes, installBytes);
   }
 
   /** Assemble the soft quality flags for one install photo (blur/exposure from DECODED pixels + passed signals). */

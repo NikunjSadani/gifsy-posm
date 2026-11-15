@@ -1,7 +1,9 @@
 'use client';
 
 import { useEffect } from 'react';
-import { refreshSession } from '@/lib/auth-actions';
+import toast from 'react-hot-toast';
+import { refreshSession, type RefreshSessionResult } from '@/lib/auth-actions';
+import { unavailableMessage } from '@/lib/api-client';
 
 /**
  * Pure decision: should an API response trigger a re-login redirect?
@@ -48,26 +50,186 @@ function extractUrl(input: RequestInfo | URL): string {
   return String(input);
 }
 
-// Module-level: install the fetch patch once per app session, and fire the redirect
-// at most once even if several in-flight /api calls 401 together.
-let installed = false;
-let redirecting = false;
+export type RefreshResult = RefreshSessionResult;
+export type RecoveryOutcome = 'ok' | 'invalid' | 'unavailable';
+/** A recovery run's outcome; `status` is the refresh endpoint's last HTTP status when `unavailable`. */
+export type RecoveryResult = { outcome: RecoveryOutcome; status: number | null };
 
-// Single-flight refresh: several /api calls expiring together share ONE refresh so the
-// single-use refresh token is rotated exactly once (concurrent refreshes would revoke
-// each other and spuriously log the user out — the classic trap this guards against).
-let refreshing: Promise<boolean> | null = null;
-function refreshOnce(): Promise<boolean> {
-  if (!refreshing) {
-    refreshing = refreshSession()
-      .then((r) => r.ok)
-      .catch(() => false)
-      .finally(() => {
-        refreshing = null;
-      });
-  }
-  return refreshing;
+/** Cap on how long the guard waits (per Retry-After) before its single refresh retry. */
+export const MAX_REFRESH_RETRY_WAIT_MS = 5_000;
+const DEFAULT_REFRESH_RETRY_WAIT_MS = 1_000;
+
+/**
+ * After a recovery run ends `unavailable`, further 401s on this page do NOT start another refresh for
+ * this long (Retry-After, clamped to [10 s, 60 s]; unknown → 10 s) — a page firing many calls must not
+ * hammer the refresh endpoint and keep extending its throttle.
+ */
+export const MIN_REFRESH_COOLDOWN_MS = 10_000;
+export const MAX_REFRESH_COOLDOWN_MS = 60_000;
+
+/** Page-level cooldown after an unavailable refresh: Retry-After seconds clamped to [10 s, 60 s]. */
+export function cooldownMs(retryAfterSec: number | null | undefined): number {
+  if (typeof retryAfterSec !== 'number' || !Number.isFinite(retryAfterSec)) return MIN_REFRESH_COOLDOWN_MS;
+  return Math.min(MAX_REFRESH_COOLDOWN_MS, Math.max(MIN_REFRESH_COOLDOWN_MS, Math.round(retryAfterSec * 1000)));
 }
+/** Web Locks name serialising refreshes across tabs of this origin. */
+export const REFRESH_LOCK_NAME = 'posm-session-refresh';
+
+/** Wait before retrying a temporarily-unavailable refresh: Retry-After seconds, clamped to [0, 5 s]. */
+export function retryDelayMs(retryAfterSec: number | null | undefined): number {
+  if (typeof retryAfterSec !== 'number' || !Number.isFinite(retryAfterSec)) return DEFAULT_REFRESH_RETRY_WAIT_MS;
+  return Math.min(MAX_REFRESH_RETRY_WAIT_MS, Math.max(0, Math.round(retryAfterSec * 1000)));
+}
+
+const sleepMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Run `fn` holding a cross-tab Web Lock when the browser supports it, so two tabs whose access tokens
+ * expire together refresh ONE AT A TIME: the second tab's server action is only sent after the first
+ * tab's response has set the new cookies, so it presents the successor token (a valid refresh)
+ * instead of the just-rotated one (which the backend 401s). No Web Locks → run directly.
+ */
+function withCrossTabLock<T>(fn: () => Promise<T>): Promise<T> {
+  if (typeof navigator !== 'undefined' && 'locks' in navigator && navigator.locks?.request) {
+    // LockManager.request resolves to the callback's AWAITED result at runtime; this TS lib types it
+    // as Promise<Promise<T>>, hence the cast.
+    return navigator.locks.request(REFRESH_LOCK_NAME, () => fn()) as unknown as Promise<T>;
+  }
+  return fn();
+}
+
+/**
+ * Build the SINGLE-FLIGHT session recovery: every concurrent caller in this page shares ONE run, so
+ * the single-use refresh token is presented exactly once per page (a burst of 401s, prefetches or a
+ * photo grid can't fan out N refreshes and burn the API's refresh limits). One run:
+ * refresh → `ok` / `invalid` → done; `unavailable` (429/5xx/network) → wait Retry-After (≤5 s) and
+ * refresh ONCE more → its outcome. A thrown server action (transport failure) counts as unavailable.
+ * A run that ends `unavailable` starts a page-level COOLDOWN ({@link cooldownMs}): until it lapses every
+ * call answers `unavailable` (with the last status) WITHOUT touching the refresh endpoint.
+ */
+export function createSessionRecovery(deps: {
+  refresh: () => Promise<RefreshResult>;
+  sleep?: (ms: number) => Promise<void>;
+  withLock?: <T>(fn: () => Promise<T>) => Promise<T>;
+  now?: () => number;
+}): () => Promise<RecoveryResult> {
+  const sleep = deps.sleep ?? sleepMs;
+  const withLock = deps.withLock ?? withCrossTabLock;
+  const now = deps.now ?? (() => Date.now());
+  let inFlight: Promise<RecoveryResult> | null = null;
+  let cooldownUntil = -Infinity;
+  let cooldownStatus: number | null = null;
+
+  type Attempt = { outcome: RecoveryOutcome; status: number | null; retryAfterSec: number | null };
+  const attempt = async (): Promise<Attempt> => {
+    try {
+      const r = await deps.refresh();
+      if (r.ok) return { outcome: 'ok', status: null, retryAfterSec: null };
+      if (r.reason === 'unavailable') {
+        return { outcome: 'unavailable', status: r.status ?? null, retryAfterSec: r.retryAfterSec };
+      }
+      return { outcome: 'invalid', status: null, retryAfterSec: null };
+    } catch {
+      return { outcome: 'unavailable', status: null, retryAfterSec: null };
+    }
+  };
+
+  return () => {
+    if (inFlight) return inFlight;
+    if (now() < cooldownUntil) return Promise.resolve({ outcome: 'unavailable', status: cooldownStatus });
+    inFlight = withLock(async () => {
+      let last = await attempt();
+      if (last.outcome === 'unavailable') {
+        await sleep(retryDelayMs(last.retryAfterSec));
+        last = await attempt();
+      }
+      if (last.outcome === 'unavailable') {
+        cooldownUntil = now() + cooldownMs(last.retryAfterSec);
+        cooldownStatus = last.status;
+      }
+      return { outcome: last.outcome, status: last.status };
+    }).finally(() => {
+      inFlight = null;
+    });
+    return inFlight;
+  };
+}
+
+/**
+ * Build the /api-401 handler. Given the original 401 and a way to re-send the request:
+ *  - recovery `ok`      → re-send; a non-401 answer is returned to the caller transparently;
+ *  - recovery `invalid` → STILL re-send once: the backend 401s a refresh token that a concurrent
+ *    refresh (another tab, or the proxy on a page navigation) has ALREADY rotated, and in that case the
+ *    browser already holds the winner's fresh cookies — a non-401 retry proves the session is alive;
+ *  - either still 401 → the session is dead → `redirectToLogin` (at most once per page);
+ *  - recovery `unavailable` (429/5xx/network, even after the one delayed retry, or still inside the
+ *    page-level cooldown) → `notifyBusy(status)` and return a synthesized 503 carrying the same friendly
+ *    busy/offline message (NOT the original 401, whose body — e.g. "Invalid token" — would make the
+ *    screen's own error card claim the session is bad while the user is in fact still signed in).
+ *    No logout, no localStorage clearing; a 401 after the cooldown tries again.
+ */
+export function createUnauthorizedHandler(deps: {
+  recover: () => Promise<RecoveryResult>;
+  redirectToLogin: () => void;
+  notifyBusy: (status: number | null) => void;
+}): (retry: () => Promise<Response>, original: Response) => Promise<Response> {
+  let redirecting = false;
+  return async (retry, original) => {
+    if (redirecting) return original;
+    const { outcome, status } = await deps.recover();
+    if (outcome === 'unavailable') {
+      deps.notifyBusy(status);
+      return busyResponse(status);
+    }
+    if (!redirecting) {
+      // Re-sent with the browser's CURRENT cookie jar (unpatched, so a second 401 can't recurse).
+      const again = await retry();
+      if (again.status !== 401) return again;
+    }
+    if (!redirecting) {
+      redirecting = true;
+      deps.redirectToLogin();
+    }
+    return original;
+  };
+}
+
+/**
+ * What a caller sees while the session can't be renewed right now: a 503 in the API envelope with the
+ * same friendly line as the toast, so the screen's own error card is honest ("busy / offline"), never
+ * the original 401's "Invalid token".
+ */
+export function busyResponse(status: number | null): Response {
+  const message = unavailableMessage(status);
+  return new Response(JSON.stringify({ success: false, error: message, message }), {
+    status: 503,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+/** Dead session: clear the non-sensitive local state and hard-reload onto the login page. */
+function redirectToLogin(): void {
+  try {
+    localStorage.removeItem('token');
+    localStorage.removeItem('user');
+  } catch {
+    /* storage blocked — proceed to login anyway */
+  }
+  // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- intentional hard reload on a dead session: wipes all in-memory client state (patched fetch, caches, React tree) instead of a soft router push
+  window.location.assign('/auth/login?expired=1');
+}
+
+/**
+ * Busy API: one friendly toast (deduped by id), the user stays signed in. "Too many requests" only for
+ * a 429; a 5xx / network outage gets the neutral busy-or-unreachable copy; with
+ * `navigator.onLine === false` the offline line wins (see unavailableMessage).
+ */
+function notifyBusy(status: number | null): void {
+  toast(unavailableMessage(status), { id: 'session-refresh-busy', duration: 6000 });
+}
+
+// Module-level: install the fetch patch once per app session.
+let installed = false;
 
 /**
  * SessionExpiryGuard — graceful recovery from an expired / invalid token.
@@ -75,9 +237,13 @@ function refreshOnce(): Promise<boolean> {
  * When an access token expires the proxy answers `/api/*` calls with 401. This patches
  * window.fetch to detect any qualifying 401 (see shouldRedirectOnAuth) and FIRST attempt
  * a silent refresh using the httpOnly refresh-token cookie (AF-6) — on success the
- * original request is retried transparently and the user never notices. Only if the
- * refresh is unavailable/fails (refresh token expired or revoked) does it bounce the
- * user to /auth/login. Mounted once, app-wide, in the root layout.
+ * original request is retried transparently and the user never notices. A refresh that is
+ * only temporarily unavailable (429/5xx/network) is retried once after Retry-After (≤5 s) and
+ * then surfaces a friendly notice WITHOUT logging out ("too many requests" for a 429, else a neutral
+ * busy-or-unreachable message), and starts a 10–60 s page-level cooldown during which further 401s
+ * return as-is without another refresh. Only a rejected
+ * refresh whose retry still 401s bounces the user to /auth/login. Mounted once, app-wide, in
+ * the root layout. See createSessionRecovery / createUnauthorizedHandler.
  */
 export default function SessionExpiryGuard() {
   useEffect(() => {
@@ -85,6 +251,11 @@ export default function SessionExpiryGuard() {
     installed = true;
 
     const originalFetch = window.fetch.bind(window);
+    const onUnauthorized = createUnauthorizedHandler({
+      recover: createSessionRecovery({ refresh: refreshSession }),
+      redirectToLogin,
+      notifyBusy,
+    });
     const patched: typeof window.fetch = async (input, init) => {
       const res = await originalFetch(input, init);
       try {
@@ -94,30 +265,8 @@ export default function SessionExpiryGuard() {
         if (shouldNotifyForbidden(res.status, extractUrl(input))) {
           window.dispatchEvent(new CustomEvent('api:forbidden', { detail: { url: extractUrl(input) } }));
         }
-        if (
-          !redirecting &&
-          shouldRedirectOnAuth(res.status, extractUrl(input), window.location.pathname)
-        ) {
-          // Try a silent refresh before giving up (single-flight across concurrent 401s).
-          const refreshed = await refreshOnce();
-          if (refreshed && !redirecting) {
-            // New cookie is set — retry the original request once (unpatched, so a
-            // second 401 can't recurse into another refresh).
-            const retry = await originalFetch(input, init);
-            if (retry.status !== 401) return retry;
-          }
-          // Refresh unavailable/failed, or the retry still 401s → the session is dead.
-          if (!redirecting) {
-            redirecting = true;
-            try {
-              localStorage.removeItem('token');
-              localStorage.removeItem('user');
-            } catch {
-              /* storage blocked — proceed to login anyway */
-            }
-            // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- intentional hard reload on a dead session: wipes all in-memory client state (patched fetch, caches, React tree) instead of a soft router push
-            window.location.assign('/auth/login?expired=1');
-          }
+        if (shouldRedirectOnAuth(res.status, extractUrl(input), window.location.pathname)) {
+          return await onUnauthorized(() => originalFetch(input, init), res);
         }
       } catch {
         /* the guard must NEVER break a fetch */

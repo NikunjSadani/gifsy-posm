@@ -2,7 +2,8 @@
 #
 #   posm-api-<env>       api service + migrate job. cloudsql.client, per-secret accessor,
 #                        objectAdmin on ITS bucket only, tokenCreator on itself (V4 signed URLs).
-#   posm-frontend-<env>  frontend service. Reads ONLY posm-<env>-jwt-secret. No DB, no bucket.
+#   posm-frontend-<env>  frontend service. Reads ONLY posm-<env>-jwt-secret + posm-<env>-proxy-shared-secret.
+#                        No DB, no bucket.
 #                        (Added beyond the contract's api SA: avoids running the internet-facing
 #                        Next server with the api's DB + storage rights.)
 #
@@ -71,7 +72,7 @@ resource "google_service_account_iam_member" "api_self_token_creator" {
   member             = local.api_sa_member
 }
 
-# --- Secrets: per-secret accessor (api: its 6, frontend: jwt only) ---
+# --- Secrets: per-secret accessor (api: its 7, frontend: jwt + proxy-shared-secret) ---
 resource "google_secret_manager_secret_iam_member" "readers" {
   for_each = local.secret_readers
 

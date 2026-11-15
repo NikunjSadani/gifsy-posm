@@ -14,6 +14,7 @@ import {
   recceStatusLabel,
   recceStatusCell,
   auditStatusLabel,
+  auditStatusCell,
   remarksLabel,
   outletStatusCell,
   installStatusCell,
@@ -228,6 +229,17 @@ describe('auditStatusLabel / installStatusCell', () => {
     expect(auditStatusLabel({ status: 'AUDIT_APPROVED' } as RepInstallation)).toBe('Audit Completed');
     expect(auditStatusLabel({ status: 'AUDIT_REJECTED' } as RepInstallation)).toBe('Rejected');
   });
+  it('HO overruled the audit reject: keeps the raw audit outcome but reads "Rejected (overruled by HO)" in a non-red tone', () => {
+    const inst = { status: 'AUDIT_REJECTED', hoReviewStatus: 'APPROVED' } as RepInstallation;
+    expect(auditStatusLabel(inst)).toBe('Rejected (overruled by HO)');
+    expect(auditStatusCell(inst)).toEqual({ t: 'status', v: 'Rejected (overruled by HO)', tone: 'neutral' });
+    // HO pending / upheld stay a plain red Rejected.
+    for (const ho of ['PENDING', 'REJECTED', 'NONE']) {
+      expect(auditStatusCell({ status: 'AUDIT_REJECTED', hoReviewStatus: ho } as RepInstallation)).toEqual({
+        t: 'status', v: 'Rejected', tone: 'rejected',
+      });
+    }
+  });
   it('installation status: Installed when present, Not installed when absent', () => {
     expect(installStatusCell(null)).toEqual({ t: 'status', v: 'Not installed', tone: 'pending' });
     expect(installStatusCell({ status: 'SUBMITTED' } as RepInstallation)).toEqual({ t: 'status', v: 'Installed', tone: 'approved' });
@@ -249,6 +261,11 @@ describe('remarksLabel — active rejection reason(s) + stage', () => {
     expect(
       remarksLabel(null, { status: 'AUDIT_REJECTED', rejectionReasonCode: 'WRONG_POSM' } as RepInstallation),
     ).toBe('Audit: Wrong POSM');
+  });
+  it('an HO-overruled audit reject keeps the auditor reason but marks it overruled (not an active rejection)', () => {
+    expect(
+      remarksLabel(null, { status: 'AUDIT_REJECTED', hoReviewStatus: 'APPROVED', rejectionReasonCode: 'WRONG_POSM' } as RepInstallation),
+    ).toBe('Audit (overruled by HO): Wrong POSM');
   });
   it('a recce reject reads "Recce: <reason>"', () => {
     expect(

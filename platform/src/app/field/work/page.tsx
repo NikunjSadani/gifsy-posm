@@ -18,9 +18,13 @@
  *                       do, so this screen is where the rep LEARNS of it: a read-only "App recce
  *                       rejected by ASM (final)" group with the reason + "Log a manual recce".
  *
- * Data is `GET /api/recce` (vendor + submitter scoped server-side). Note: that list carries no
- * installation linkage, so an APPROVED recce always offers "Start installation"; a recce that
- * was already installed is caught honestly by the install screen (backend 409).
+ * Data is `GET /api/recce` (vendor + submitter scoped server-side). Each row carries its
+ * installation status (installed recces drop out) and the outlet geotag (for the distance sort).
+ *
+ * RS is OPTIONAL here (owner 2026-11-15; Recce to do keeps it compulsory). With no RS saved on the
+ * device the screen shows ALL the exec's own work across every RS (one unfiltered drain — the API
+ * pins it to the exec's own recces in their vendor). A saved RS (+ beats) — the same per-device
+ * filter "Recce to do" sets — narrows it; the chip offers "Change" and "Clear".
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -40,8 +44,8 @@ import {
   Search,
   Ban,
   ClipboardPlus,
+  X,
 } from 'lucide-react';
-import { Spinner } from '@/components/ui/spinner';
 import { SortToggle } from '@/components/field/sort-toggle';
 import {
   fetchAllMyRecces,
@@ -56,14 +60,14 @@ import {
   ASM_REJECTED_FINAL_CHIP,
 } from '@/lib/field/recce-api';
 import {
-  fetchAllSites,
   rankByDistance,
   formatDistance,
+  siteCoords,
   type FieldSortMode,
   type LatLng,
 } from '@/lib/field/sites';
 import { useGeo } from '@/lib/field/geo';
-import { getOutletFilter, beatSummary, type OutletFilter } from '@/lib/field/outlet-filter';
+import { getOutletFilter, clearOutletFilter, beatSummary, type OutletFilter } from '@/lib/field/outlet-filter';
 
 // This screen handles the post-submit install pipeline PLUS the one re-capture case that has no other
 // home: a MANUAL-rejected recce (APP-rejected is re-captured from "Recce to do", never here). So the
@@ -88,17 +92,13 @@ const STATUS_META: Record<
 export default function MyWorkPage() {
   const router = useRouter();
 
-  // The per-device outlet filter, read once at mount (lazy initial state — it never changes while
-  // this screen is open). `null` = none set (redirecting away); object = active. Safe for hydration:
-  // the /field layout's RequireAuth renders nothing until it has read the client-only stored user,
-  // so this page only ever first-renders on the client.
-  const [outlet] = useState<OutletFilter | null>(() => getOutletFilter());
+  // The per-device outlet filter, read at mount (lazy initial state). `null` = none set → ALL RS (RS
+  // is optional on this screen); object = active. Only "Clear" changes it while the screen is open.
+  // Safe for hydration: the /field layout's RequireAuth renders nothing until it has read the
+  // client-only stored user, so this page only ever first-renders on the client.
+  const [outlet, setOutlet] = useState<OutletFilter | null>(() => getOutletFilter());
   const [recces, setRecces] = useState<RecceListRow[] | null>(null);
-  // Outlet geotags (site.id → lat/lng). The recce list carries NO coordinates, so the device-
-  // distance sort joins against the sites list for the same RS/Beat. Manual outlets aren't in it
-  // (no RS/Beat) → they resolve to null → sorted to the end as "No location". Non-fatal if it fails.
-  const [coordsBySite, setCoordsBySite] = useState<Map<string, LatLng>>(new Map());
-  const loadGenRef = useRef(0); // load generation — ignore a stale coords fetch after a newer load
+  const loadGenRef = useRef(0); // load generation — ignore a superseded load's response
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
@@ -111,29 +111,25 @@ export default function MyWorkPage() {
     void capture().catch(() => {});
   }, [capture]);
 
-  // Gate: a device with no outlet filter is sent to the filter screen before any work loads.
-  useEffect(() => {
-    if (!outlet) router.replace('/field/sites');
-  }, [outlet, router]);
-
   // Fetch-only half: state is set only in the promise callbacks (asynchronously). The first load
-  // relies on the initial state (loading true, no error, empty coords); Retry goes through load().
-  const fetchWork = useCallback((f: OutletFilter) => {
-    const gen = ++loadGenRef.current; // guards against a stale coords fetch landing after a newer load
-    // The work LIST needs only the recces — load + render those FIRST, don't block on the cosmetic
-    // outlet-geotag fetch. Two recce fetches (all pages): the APP recces for the chosen RS/Beat, plus
-    // the exec's own MANUAL recces regardless of beat (a manual outlet has a null RS/Beat, so without
-    // this a manual submission — incl. a rejected one that must be re-captured here — would never show).
-    return Promise.all([
-      fetchAllMyRecces({ rsCode: f.rsCode, beatNames: f.beatNames }),
-      fetchAllMyRecces({ recceMode: 'MANUAL' }),
-    ]).then(async ([appRes, manualRes]) => {
+  // relies on the initial state (loading true, no error); Retry / Clear go through load().
+  const fetchWork = useCallback((f: OutletFilter | null) => {
+    // With NO RS: ONE drain of the exec's own recces (APP + MANUAL, every RS) — the API pins it to the
+    // submitter + vendor. With an RS: the APP recces for that RS/Beat, plus the exec's own MANUAL
+    // recces regardless of beat (a manual outlet has a null RS/Beat, so without this a manual
+    // submission — incl. a rejected one that must be re-captured here — would never show).
+    const reqs = f
+      ? [fetchAllMyRecces({ rsCode: f.rsCode, beatNames: f.beatNames }), fetchAllMyRecces({ recceMode: 'MANUAL' })]
+      : [fetchAllMyRecces({})];
+    const gen = ++loadGenRef.current; // a superseded load (e.g. RS-filtered, then Clear) is dropped
+    return Promise.all(reqs).then(([appRes, manualRes]) => {
+      if (gen !== loadGenRef.current) return;
       if (appRes.success) {
         // Merge + dedupe by id (a manual recce could in principle surface in both lists), then sort
         // newest-first so the two sources interleave by capture/receive time, not by source.
         const byId = new Map<string, RecceListRow>();
         for (const r of appRes.data.recces ?? []) byId.set(r.id, r);
-        if (manualRes.success) {
+        if (manualRes?.success) {
           for (const r of manualRes.data.recces ?? []) byId.set(r.id, r);
         }
         const merged = [...byId.values()].sort((a, b) => b.receivedAt.localeCompare(a.receivedAt));
@@ -147,38 +143,28 @@ export default function MyWorkPage() {
         setRecces(null);
       }
       setLoading(false);
-
-      // Outlet geotags for the distance sort — best-effort, AFTER the list renders (the recce list
-      // carries none). A failure/slowness leaves distances blank but never blocks the work list; a
-      // stale response from a superseded load is ignored via the generation guard.
-      if (appRes.success) {
-        const sitesRes = await fetchAllSites({ rsCode: f.rsCode, beatNames: f.beatNames });
-        if (gen === loadGenRef.current && sitesRes.success) {
-          const coordMap = new Map<string, LatLng>();
-          for (const s of sitesRes.data.sites) {
-            if (s.lat != null && s.lng != null) {
-              const lat = Number(s.lat);
-              const lng = Number(s.lng);
-              if (Number.isFinite(lat) && Number.isFinite(lng)) coordMap.set(s.id, { lat, lng });
-            }
-          }
-          setCoordsBySite(coordMap);
-        }
-      }
     });
   }, []);
 
-  // Event-driven reload (Retry): spinner, clear the error + stale coords, then refetch.
-  const load = (f: OutletFilter) => {
+  // Event-driven reload (Retry / Clear): spinner, clear the error, then refetch.
+  const load = (f: OutletFilter | null) => {
     setLoading(true);
     setError(null);
-    setCoordsBySite(new Map()); // clear stale coords; refilled best-effort by fetchWork
     return fetchWork(f);
   };
 
+  // Mount-only first load; later loads are event-driven (Retry / Clear) through load().
   useEffect(() => {
-    if (outlet) void fetchWork(outlet);
-  }, [outlet, fetchWork]);
+    void fetchWork(getOutletFilter());
+  }, [fetchWork]);
+
+  // "Clear": drop the per-device RS/Beat filter (shared with Recce to do) and show ALL work.
+  const clearFilter = () => {
+    clearOutletFilter();
+    setOutlet(null);
+    setQuery('');
+    void load(null);
+  };
 
   // Client-side name/code search over the already-loaded (bounded) list — mirrors the recce
   // screen's search box. Filtering happens before grouping so empty status groups drop out.
@@ -196,40 +182,63 @@ export default function MyWorkPage() {
   const groups: RecceGroup[] = forWork ? groupRecces(forWork) : [];
   const hasAnyWork = !!recces && recces.length > 0;
 
-  // Device fix for the distance sort; outlet coords come from the sites join (`coordsBySite`).
+  // Device fix for the distance sort; outlet coords ride on each recce row's `site` (no extra request).
   const fix: LatLng | null = coords ? { lat: coords.lat, lng: coords.lng } : null;
   const hasFix = !!coords;
-  const coordsOfSite = (siteId: string): LatLng | null => coordsBySite.get(siteId) ?? null;
-
-  // While redirecting when no device filter is set, show a spinner rather than flashing empty work.
-  if (outlet === null) {
-    return (
-      <div className="flex justify-center py-16">
-        <Spinner size="lg" />
-      </div>
-    );
-  }
+  const coordsOf = (site: RecceListRow['site']): LatLng | null =>
+    siteCoords({ lat: site.lat ?? null, lng: site.lng ?? null });
 
   return (
     <div className="px-4 pt-4">
       <h1 className="mb-3 text-lg font-bold text-gray-900">Installation</h1>
 
-      {/* Active outlet filter — RS code · Beat, with a Change control. */}
-      <button
-        type="button"
-        onClick={() => router.push('/field/sites')}
+      {/* Optional outlet filter — "All RS" when none; RS code · Beat with Change + Clear when set.
+          Setting/changing it happens on Recce to do (the shared per-device RS/Beat picker). */}
+      <div
         data-testid="work-filter-chip"
-        className="mb-4 flex w-full items-center justify-between gap-2 rounded-2xl border border-[var(--brand-primary)]/30 bg-[var(--brand-primary-light)] px-3 py-2.5 text-left active:scale-[0.99] transition-transform"
+        className="mb-4 flex w-full items-center justify-between gap-2 rounded-2xl border border-[var(--brand-primary)]/30 bg-[var(--brand-primary-light)] px-3 py-1.5"
       >
         <span className="flex min-w-0 items-center gap-2 text-sm text-gray-800">
           <SlidersHorizontal className="h-4 w-4 shrink-0 text-[var(--brand-primary)]" />
-          <span className="truncate">
-            RS <span className="font-semibold">{outlet.rsCode}</span> ·{' '}
-            <span className="font-semibold">{beatSummary(outlet.beatNames)}</span>
-          </span>
+          {outlet ? (
+            <span className="truncate">
+              RS <span className="font-semibold">{outlet.rsCode}</span> ·{' '}
+              <span className="font-semibold">{beatSummary(outlet.beatNames)}</span>
+            </span>
+          ) : (
+            <span className="truncate font-semibold">All RS</span>
+          )}
         </span>
-        <span className="shrink-0 text-xs font-bold text-[var(--brand-primary)]">Change</span>
-      </button>
+        <span className="flex shrink-0 items-center gap-1">
+          {outlet ? (
+            <>
+              <button
+                type="button"
+                onClick={() => router.push('/field/sites')}
+                className="min-h-[44px] rounded-xl px-2 text-xs font-bold text-[var(--brand-primary)] active:scale-95 transition-transform"
+              >
+                Change
+              </button>
+              <button
+                type="button"
+                onClick={clearFilter}
+                aria-label="Clear RS filter"
+                className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-[var(--brand-primary)] active:scale-95 transition-transform"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </>
+          ) : (
+            <Link
+              href="/field/sites"
+              aria-label="Filter by RS"
+              className="flex min-h-[44px] items-center rounded-xl px-2 text-xs font-bold text-[var(--brand-primary)] active:scale-95 transition-transform"
+            >
+              Filter
+            </Link>
+          )}
+        </span>
+      </div>
 
       {/* Outlet search — client-side over this rep's loaded work (mirrors the recce screen). */}
       {!loading && !error && hasAnyWork && (
@@ -289,7 +298,27 @@ export default function MyWorkPage() {
         </div>
       )}
 
-      {!loading && !error && groups.length === 0 && !hasAnyWork && (
+      {/* RS-filtered and empty: the work may be under another RS — say so and offer All RS. */}
+      {!loading && !error && groups.length === 0 && !hasAnyWork && outlet && (
+        <div className="rounded-2xl border border-gray-100 bg-white p-8 text-center shadow-sm">
+          <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--brand-primary-light)]">
+            <ClipboardList className="h-7 w-7 text-[var(--brand-primary)]" />
+          </div>
+          <h2 className="text-base font-bold text-gray-900">No work in this RS</h2>
+          <p className="mt-1.5 text-sm text-gray-500">
+            You have no recces or installations under RS {outlet.rsCode}. Clear the filter to see all your work.
+          </p>
+          <button
+            type="button"
+            onClick={clearFilter}
+            className="mt-5 inline-flex min-h-[44px] items-center gap-2 rounded-2xl bg-[var(--brand-primary)] px-5 py-3 font-bold text-white transition-all hover:bg-[var(--brand-primary-dark)] active:scale-95"
+          >
+            Show all RS
+          </button>
+        </div>
+      )}
+
+      {!loading && !error && groups.length === 0 && !hasAnyWork && !outlet && (
         <div className="rounded-2xl border border-gray-100 bg-white p-8 text-center shadow-sm">
           <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--brand-primary-light)]">
             <ClipboardList className="h-7 w-7 text-[var(--brand-primary)]" />
@@ -321,11 +350,11 @@ export default function MyWorkPage() {
             // Order WITHIN the group by the chosen sort (status grouping itself stays action-first).
             // Outlets with no resolvable geotag sink to the end, tagged "No location".
             const rankedOutlets = installOutlets
-              ? rankByDistance(installOutlets, fix, (o) => coordsOfSite(o.site.id), (o) => o.site.name, sortMode)
+              ? rankByDistance(installOutlets, fix, (o) => coordsOf(o.site), (o) => o.site.name, sortMode)
               : null;
             const rankedRecces = installOutlets
               ? null
-              : rankByDistance(group.recces, fix, (r) => coordsOfSite(r.site.id), (r) => r.site.name, sortMode);
+              : rankByDistance(group.recces, fix, (r) => coordsOf(r.site), (r) => r.site.name, sortMode);
             return (
               <section key={group.key}>
                 <div className="mb-2 flex items-center gap-2">

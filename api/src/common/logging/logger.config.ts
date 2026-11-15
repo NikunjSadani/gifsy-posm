@@ -85,6 +85,7 @@ export function buildLoggerParams(): Params {
           'req.headers.cookie',
           'req.headers.authkey',
           'req.headers["x-api-key"]',
+          'req.headers["x-posm-proxy-secret"]',
           'req.body.otp',
           'req.body.password',
           'req.body.token',

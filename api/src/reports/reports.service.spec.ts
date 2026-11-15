@@ -1192,9 +1192,11 @@ describe('ReportsService.outletExecution (installation columns in the full layou
 
     const res = await service.outletExecution(admin(), { mode: 'installed' });
     const { cells } = res.rows[0];
-    expect(cells.auditStatus).toEqual({ t: 'status', v: 'Rejected', tone: 'rejected' });
+    // The raw audit outcome is kept (separate audit + HO columns) but marked overruled, never a red chip
+    // on a row the Audited tile counts (owner rule 2026-11-15).
+    expect(cells.auditStatus).toEqual({ t: 'status', v: 'Rejected (overruled by HO)', tone: 'neutral' });
     expect(cells.installHoApprovalBy).toEqual({ t: 'text', v: 'Hari HO' });
-    expect(cells.remarks).toEqual({ t: 'text', v: 'Audit: Wrong POSM' });
+    expect(cells.remarks).toEqual({ t: 'text', v: 'Audit (overruled by HO): Wrong POSM' });
   });
 
   it('recce mode: no install filter on the where, but the single full include still loads the install relations', async () => {

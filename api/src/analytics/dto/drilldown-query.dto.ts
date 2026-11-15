@@ -18,7 +18,7 @@ export enum DrilldownMetric {
   HO_APPROVED = 'ho-approved',
   /** All scoped installations. */
   INSTALLED = 'installed',
-  /** Audited installations (AUDIT_APPROVED). */
+  /** Audited installations (AUDIT_APPROVED, or AUDIT_REJECTED overruled by HO — common/install-outcome). */
   AUDITED = 'audited',
   /** ASM review queue: SUBMITTED app recces (APP-only — MANUAL skips ASM). */
   PENDING_ASM_REVIEW = 'pending-asm-review',
@@ -28,7 +28,7 @@ export enum DrilldownMetric {
   PENDING_INSTALL_AUDIT = 'pending-install-audit',
   /** Rejected recces (REJECTED). */
   REJECTED_RECCE = 'rejected-recce',
-  /** Rejected installations (AUDIT_REJECTED). */
+  /** Rejected installations (AUDIT_REJECTED not overruled by HO — HO pending / upheld / none). */
   REJECTED_INSTALL = 'rejected-install',
   /** App recces (recceMode APP). */
   RECCES_APP = 'recces-app',

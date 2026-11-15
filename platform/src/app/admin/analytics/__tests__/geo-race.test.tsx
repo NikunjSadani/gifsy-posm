@@ -26,7 +26,8 @@ vi.mock('@/lib/api-client', () => ({ api: { get: (url: string) => apiGet(url) } 
 
 import AdminAnalyticsPage from '../page';
 
-const points = (n: number) => Array.from({ length: n }, (_, i) => ({ siteId: `s${i}` }));
+// Compact wire tuples `[siteId, lat, lng, stageIndex]` (decoded by fetchGeo).
+const points = (n: number) => Array.from({ length: n }, (_, i) => [`s${i}`, 19 + i * 0.01, 72.8, 0]);
 
 beforeEach(() => {
   geoResolvers.length = 0;
@@ -58,12 +59,12 @@ describe('Admin analytics — geo stale-response guard', () => {
     await waitFor(() => expect(geoResolvers.length).toBe(2), { timeout: 10000 });
 
     await act(async () => {
-      geoResolvers[1]({ success: true, data: { points: points(1), truncated: false } }); // newest
+      geoResolvers[1]({ success: true, data: { stages: ['NONE'], points: points(1), total: 1, truncated: false } }); // newest
     });
     expect(screen.getByTestId('geo-points')).toHaveTextContent('1');
 
     await act(async () => {
-      geoResolvers[0]({ success: true, data: { points: points(5), truncated: false } }); // stale
+      geoResolvers[0]({ success: true, data: { stages: ['NONE'], points: points(5), total: 5, truncated: false } }); // stale
     });
     expect(screen.getByTestId('geo-points')).toHaveTextContent('1');
   }, 15000);

@@ -185,6 +185,7 @@ export const HELP_CONTENT: Record<HelpRole, RoleGuide> = {
           'For each Element, the install photo is shown next to its recce photo.',
           'Check that the Element was actually installed and matches the approved recce slot.',
           'Confirm the install photo is a fresh post-install shot, not a copy of the recce photo.',
+          'A “Looks very similar to the recce photo” badge is an automatic similarity hint, not proof of reuse — compare the two photos yourself before deciding.',
         ],
       },
       {

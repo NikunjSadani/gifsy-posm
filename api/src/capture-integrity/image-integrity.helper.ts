@@ -68,17 +68,18 @@ export const ANALYSIS_GRID = 32;
 export const BLUR_ANALYSIS_GRID = 256;
 
 /**
- * Minimum Hamming distance (of 256 bits) an INSTALL photo must differ from its linked RECCE
- * photo to pass the before≠after check. Below this the two are "too similar" (a re-used /
- * copied photo) → beforeAfterDiffOk = false. Identical images → distance 0 → always fails.
+ * Hamming-distance floor (of 256 bits) for the before≠after SIMILARITY HINT. An INSTALL photo
+ * whose aHash differs from its linked RECCE photo by FEWER than this many bits (0–4) is flagged
+ * "near-identical" → beforeAfterDiffOk = false, shown to the auditor/HO as a "Looks very similar
+ * to the recce photo" badge. ≥ this → beforeAfterDiffOk = true (no flag).
  *
- * Recalibrated proportionally with the B9 grid change (8×8→16×16, 64→256 bits): the old floor
- * was 8/64 = 12.5% of the bits; holding that ratio on 256 bits gives 32. Identical/near-
- * identical frames sit at 0–a-few bits, while two genuinely different photos differ by well
- * over 32 — a conservative floor that still clears re-used/duplicate frames without falsely
- * flagging two honest photos of the same site.
+ * ADVISORY ONLY — never blocks a submit (owner decision 2026-11-15). History: this was a hard
+ * 409 block at a 32-bit floor (12.5% of 256 bits, carried over from the 8×8 grid's 8/64), but
+ * genuine same-spot install photos measured only 6–22 bits apart and were falsely blocked. The
+ * floor was lowered to 5 and demoted to a reviewer flag. Photo REUSE is still hard-blocked by
+ * the exact-hash duplicate check (ImageHash store) + camera-only capture, not by this hint.
  */
-export const BEFORE_AFTER_MIN_HAMMING = 32;
+export const BEFORE_AFTER_MIN_HAMMING = 5;
 
 /**
  * Variance-of-Laplacian at/under this reads as BLURRY — measured on the BLUR_ANALYSIS_GRID
@@ -212,20 +213,42 @@ export function hammingDistance(a: bigint, b: bigint): number {
 }
 
 /**
- * before≠after: does the INSTALL photo differ ENOUGH from its linked RECCE photo?
- * Returns true when the decoded-aHash Hamming distance ≥ BEFORE_AFTER_MIN_HAMMING; false when
- * the two are too similar (identical / re-used photo → distance ~0 → false). Returns `null`
- * when EITHER image is missing or undecodable (unverifiable — never a pass on unreadable
- * evidence). Async (decodes both images).
+ * The decoded-aHash Hamming distance (0..256) between the RECCE and INSTALL photos, or `null`
+ * when EITHER image is missing or undecodable (unverifiable). Async (decodes both images).
+ */
+export async function beforeAfterHamming(
+  recceBytes: Buffer | null | undefined,
+  installBytes: Buffer | null | undefined,
+): Promise<number | null> {
+  const [a, b] = await Promise.all([aHash(recceBytes), aHash(installBytes)]);
+  if (a === null || b === null) return null;
+  return hammingDistance(a, b);
+}
+
+/**
+ * The persisted before≠after verdict from a measured distance: true = differs (no flag);
+ * false = near-identical (distance < BEFORE_AFTER_MIN_HAMMING → reviewer SIMILARITY FLAG, never a
+ * block); null = unverifiable (no distance). Pure/sync.
+ */
+export function beforeAfterDiffOkFromHamming(
+  hamming: number | null | undefined,
+  minHamming: number = BEFORE_AFTER_MIN_HAMMING,
+): boolean | null {
+  if (hamming == null || !Number.isFinite(hamming)) return null;
+  return hamming >= minHamming;
+}
+
+/**
+ * before≠after: does the INSTALL photo differ from its linked RECCE photo by at least
+ * BEFORE_AFTER_MIN_HAMMING bits? true = differs; false = near-identical (a SOFT similarity flag);
+ * null when EITHER image is missing or undecodable (unverifiable). Async (decodes both images).
  */
 export async function beforeAfterDiffers(
   recceBytes: Buffer | null | undefined,
   installBytes: Buffer | null | undefined,
   minHamming: number = BEFORE_AFTER_MIN_HAMMING,
 ): Promise<boolean | null> {
-  const [a, b] = await Promise.all([aHash(recceBytes), aHash(installBytes)]);
-  if (a === null || b === null) return null;
-  return hammingDistance(a, b) >= minHamming;
+  return beforeAfterDiffOkFromHamming(await beforeAfterHamming(recceBytes, installBytes), minHamming);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

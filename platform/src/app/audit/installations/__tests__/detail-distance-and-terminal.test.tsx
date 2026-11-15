@@ -86,6 +86,41 @@ describe('Auditor detail — distance prominence', () => {
   });
 });
 
+describe('Auditor detail — "looks very similar to the recce photo" badge', () => {
+  it('shows the similarity badge (honest hint copy) on a near-identical element only', async () => {
+    fetchInstallationMock.mockResolvedValue({
+      success: true,
+      data: {
+        ...item,
+        compare: [{ ...el(1, 12), beforeAfterDiffOk: false, qualityFlags: { beforeAfterHamming: 2 } }, el(2, 90)],
+      },
+    });
+    await renderPage();
+    const badges = await screen.findAllByTestId('similar-to-recce-badge', undefined, { timeout: 3000 });
+    expect(badges).toHaveLength(1);
+    expect(badges[0]).toHaveTextContent('Looks very similar to the recce photo');
+    expect(badges[0]).toHaveTextContent(/not proof of reuse/);
+  });
+
+  it('a legacy row (beforeAfterDiffOk false, no measured hamming) shows NO similarity badge', async () => {
+    fetchInstallationMock.mockResolvedValue({
+      success: true,
+      data: { ...item, compare: [{ ...el(1, 12), beforeAfterDiffOk: false, qualityFlags: null }, el(2, 90)] },
+    });
+    await renderPage();
+    await screen.findByTestId('farthest-from-recce', undefined, { timeout: 3000 });
+    expect(screen.queryByTestId('similar-to-recce-badge')).toBeNull();
+    expect(screen.queryByText('Before/after not verified')).toBeNull();
+  });
+
+  it('is hidden when no element is flagged', async () => {
+    fetchInstallationMock.mockResolvedValue({ success: true, data: item });
+    await renderPage();
+    await screen.findByTestId('farthest-from-recce', undefined, { timeout: 3000 });
+    expect(screen.queryByTestId('similar-to-recce-badge')).toBeNull();
+  });
+});
+
 describe('Auditor detail — terminal HO-rejected element change', () => {
   it('reads as a final rejection with HO remarks (not "already audited")', async () => {
     fetchInstallationMock.mockResolvedValue({

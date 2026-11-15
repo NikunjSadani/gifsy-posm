@@ -16,7 +16,9 @@
  *   { siteId, posms: [ { reccePosmId, photo:{ key, geo } } ] }
  *
  * The backend computes the geo-fence + before≠after integrity signals and may reject
- * (403 out-of-fence, or 409 "identical to recce photo"); we surface those honestly. Success
+ * (403 out-of-fence, or 409 "photo already used on another submission" — an exact duplicate).
+ * A near-identical-to-recce photo is NOT rejected; it is only flagged for the auditor/HO
+ * reviewer. We surface rejections honestly. Success
  * routes to /field/work.
  */
 

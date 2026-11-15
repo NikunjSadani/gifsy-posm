@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import { ReportCell, StatusChip } from '../report-cell';
+import { IMAGE_RETRY_DELAY_MS } from '@/lib/use-image-retry';
 import type { Cell } from '@/lib/reports/outlet-execution';
 
 const noop = () => {};
@@ -91,6 +92,33 @@ describe('ReportCell', () => {
 
     rerender(<ReportCell cell={{ t: 'photo', key: 'k', viewPath: '/media/view?key=k' }} label="Photo" onOpenPhoto={noop} />);
     expect(screen.queryByRole('link')).not.toBeInTheDocument();
+  });
+
+  it('retries a failed thumbnail ONCE after a short delay (e.g. a transient 429), then stops', () => {
+    vi.useFakeTimers();
+    try {
+      const onOpen = vi.fn();
+      render(<ReportCell cell={{ t: 'photo', key: 'k1', viewPath: '/media/view?key=k1' }} label="P" onOpenPhoto={onOpen} />);
+      const img = () => screen.getByRole('img', { name: 'P photo' }) as HTMLImageElement;
+      fireEvent.error(img());
+      // not immediately — a 429 burst would just fail again
+      expect(img().getAttribute('src')).toBe('/api/media/view?key=k1');
+      act(() => {
+        vi.advanceTimersByTime(IMAGE_RETRY_DELAY_MS);
+      });
+      expect(img().getAttribute('src')).toBe('/api/media/view?key=k1&retry=1');
+      // a second failure does not loop
+      fireEvent.error(img());
+      act(() => {
+        vi.advanceTimersByTime(IMAGE_RETRY_DELAY_MS * 5);
+      });
+      expect(img().getAttribute('src')).toBe('/api/media/view?key=k1&retry=1');
+      // the lightbox still opens with the canonical src
+      fireEvent.click(screen.getByRole('button', { name: /open p photo/i }));
+      expect(onOpen).toHaveBeenCalledWith('/api/media/view?key=k1', 'P photo');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('maps a legacy /v1 view-path onto the /api proxy surface', () => {

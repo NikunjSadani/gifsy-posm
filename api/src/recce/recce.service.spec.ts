@@ -931,8 +931,38 @@ describe('RecceService', () => {
     });
   });
 
+  // My Work with NO RS filter (owner 2026-11-15: RS is optional for Installation) — the exec's own
+  // recces across every RS, still vendor + submitter pinned and page-capped; each row carries the
+  // outlet geotag so the distance sort needs no second (fleet) request.
+  it('list: no rsCode → only the vendor + submitter pins, capped at 200/page, and site lat/lng selected', async () => {
+    mockPrisma.recce.findMany.mockResolvedValue([]);
+    mockPrisma.recce.count.mockResolvedValue(0);
+    await service.list(vendorField, { limit: 5000 } as any);
+    const args = mockPrisma.recce.findMany.mock.calls[0][0];
+    expect(args.where.site).toEqual({ vendorId: 'vA' });
+    expect(args.where.submittedById).toBe('u1');
+    expect(args.take).toBe(200);
+    expect(args.include.site.select).toEqual({ id: true, code: true, name: true, town: true, lat: true, lng: true });
+  });
+
+  it('list: the row site lat/lng are plain numbers (Decimal → number; null stays null)', async () => {
+    const base = {
+      status: 'APPROVED', recceMode: 'APP', hoReviewStatus: 'APPROVED', version: 1,
+      geoFenceOk: true, distanceMeters: null, capturedAt: null, receivedAt: new Date(),
+      rejectionReasonCode: null, hoRejectionReasonCode: null, posms: [],
+    };
+    mockPrisma.recce.findMany.mockResolvedValue([
+      { ...base, id: 'r1', site: { id: 's1', code: 'S1', name: 'A', town: null, lat: '19.0761', lng: '72.8777' } },
+      { ...base, id: 'r2', site: { id: 's2', code: 'S2', name: 'B', town: null, lat: null, lng: null } },
+    ]);
+    mockPrisma.recce.count.mockResolvedValue(2);
+    const res = await service.list(vendorField, {} as any);
+    expect(res.recces[0].site).toEqual({ id: 's1', code: 'S1', name: 'A', town: null, lat: 19.0761, lng: 72.8777 });
+    expect(res.recces[1].site).toMatchObject({ lat: null, lng: null });
+  });
+
   // ── Manual recce submit (field-typed outlet → straight to HO) ───────────────────
-  const manualRecceRow = (over: Record<string, unknown> = {}) => ({
+  const manualRecceRow =(over: Record<string, unknown> = {}) => ({
     id: 'rM', status: 'SUBMITTED', recceMode: 'MANUAL', version: 1,
     captureLat: null, captureLng: null, captureAccuracy: null, distanceMeters: null, geoFenceOk: null,
     capturedAt: null, receivedAt: new Date(),

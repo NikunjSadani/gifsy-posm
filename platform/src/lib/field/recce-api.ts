@@ -57,6 +57,9 @@ export interface RecceSiteLite {
   code: string;
   name: string;
   town: string | null;
+  /** The outlet geotag (numbers; null when none, e.g. a manual outlet) — the My Work distance sort. */
+  lat?: number | string | null;
+  lng?: number | string | null;
 }
 
 /** One row of `GET /v1/recce` (the field user's own recces) — the `list()` shape. */
@@ -189,6 +192,8 @@ export function fetchMyRecces(filters: MyReccesFilters = {}) {
 
 /** Page size used when draining every matching recce (the backend list cap). */
 export const RECCE_PAGE_SIZE = 200;
+/** Most pages {@link fetchAllMyRecces} drains. */
+export const RECCE_FETCH_ALL_MAX_PAGES = 25;
 
 /**
  * Fetch EVERY matching recce across pages, not just the first window. The installation screen
@@ -203,7 +208,9 @@ export async function fetchAllMyRecces(
 ): Promise<ApiResponse<{ recces: RecceListRow[]; total: number }>> {
   const all: RecceListRow[] = [];
   let page = 1;
-  for (let guard = 0; guard < 1000; guard += 1) {
+  // Bounded (25 pages = 5,000 of the rep's OWN recces — `GET /recce` is submitter-scoped) so it can
+  // never turn into a request storm; beyond that it errors honestly instead of looping.
+  for (let guard = 0; guard < RECCE_FETCH_ALL_MAX_PAGES; guard += 1) {
     const res = await fetchMyRecces({ ...filters, page, limit: RECCE_PAGE_SIZE });
     if (!res.success) return res;
     const batch = res.data.recces ?? [];

@@ -74,7 +74,66 @@ Permission**. `@Public()` opts a route out of JWT. Notes:
   `RBAC_ENFORCEMENT` master switch has been removed) — but **no controller route currently carries
   `@RequirePermission`, so the permission guard is a no-op in practice** and `@Roles` does the real work.
   The `RBAC_ENFORCEMENT` env var is set to `false` for parity but has no effect.
-- The default throttle is 60/min; it is **not** skipped in production (fail-closed), only in dev/test.
+- **Throttling** (`common/throttle/throttle-identity.ts`, wired via `ThrottlerModule.forRoot(buildThrottlerOptions())`).
+  **Policy (owner, 2026-11-15): limits are PER PERSON; per-IP limits are only a high FLOOD BACKSTOP.**
+  Prod is served through the shared Gifsy Cloudflare proxy, so the client IP the API derives there
+  (the frontend-forwarded `x-posm-client-ip`, see `common/throttle/client-ip.ts`) is a Cloudflare
+  egress address (172.68.x / 172.69.x / 162.158.x) shared by many reps; staging (raw run.app) sees
+  real IPs. No genuine rep may be blocked because others share an address, so nothing per-person is
+  keyed on the IP. (Restoring the real client IP on prod via a shared-proxy header is planned future
+  work; the forwarded-IP mechanism stays as-is for it.) All limits are per route, per minute:
+
+  | Traffic | Key | Limit | Env var |
+  |---|---|---|---|
+  | Authenticated (valid token) | user `u:<sub>` | 300 | — |
+  | `GET /media/view` (valid token) | user | 1,200 | — |
+  | `POST /auth/login` | normalised email `login:<email>` | 10 | `AUTH_LOGIN_THROTTLE_LIMIT` (staging E2E only) |
+  | `POST /auth/login` backstop | client IP (all emails) | 1,000 (never < 10× per-email) | `AUTH_LOGIN_IP_LIMIT` |
+  | `POST /auth/refresh` | SHA-256 of the refresh token `rt:<hash>` | 30 | — |
+  | `POST /auth/refresh` backstop | client IP (all tokens) | 3,000 | `AUTH_REFRESH_IP_LIMIT` |
+  | `POST /auth/logout` | SHA-256 of the refresh token (own per-route bucket) | 30 | — |
+  | `POST /auth/logout` backstop | client IP (all tokens) | 3,000 | `AUTH_REFRESH_IP_LIMIT` |
+  | Anonymous (no / invalid token) | client IP | 600 | `THROTTLE_ANON_IP_LIMIT` |
+  | `POST /reports/send-now` | user | 3 | — |
+
+  - **Per user**: the ThrottlerGuard (which runs BEFORE JwtAuth) verifies the Bearer token's HS256
+    signature + expiry itself (pure HMAC, no DB, cached per request). A forged / malformed / expired /
+    `alg:none` token can't mint a fresh bucket (fails verification → anonymous IP bucket); all of one
+    user's tokens share `u:<sub>`. The verified claim is the bucket key ONLY — authorization stays
+    with JwtAuth + the session check.
+  - **Login**: per normalised email from any number of IPs, plus the **account lockout** in
+    `AuthService.login` (5 consecutive wrong passwords → locked 15 min, atomic increment; a locked
+    account gets the same uniform 401 as any failure; success or an admin password reset clears it).
+    Honest trade-offs: anyone can burn a victim's per-email bucket for a minute (the lockout is already
+    a stronger form of that DoS); spraying many accounts from one address is bounded only by the
+    1,000/min backstop; the key is email-only, so the same email in two tenants shares a bucket.
+  - **Refresh**: tokens ROTATE on every success, so the per-token bucket is weak (it only stops
+    hammering with one token); the per-IP backstop is just flood protection (bounds DB lookups, not
+    guessability — tokens are high-entropy). A login whose email is missing or not a plausible address
+    (after normalisation: ≤254 chars, exactly one `@`, no whitespace) / a refresh with no token is
+    malformed and is bucketed per IP, never in one global bucket. `AUTH_LOGIN_THROTTLE_LIMIT` is parsed
+    like the other limits (floored; ≤0 / `0.5` / NaN / Infinity → default 10).
+  - **Storage** (`common/throttle/bounded-throttler-storage.ts`, passed as the module's `storage`):
+    the stock `@nestjs/throttler` in-memory storage never deletes a key and arms a timer per hit — with
+    attacker-chosen keys (emails, refresh-token hashes) that grew memory without bound. Ours keeps the
+    same semantics (sliding window, block for `blockDuration`, reset after the block, seconds for
+    Retry-After / X-RateLimit-Reset; pinned by a parity test against the stock storage) using per-hit
+    timestamps — no timers — deletes a key once its window and block lapse (lazily + a 60 s `unref`'d
+    sweep), and hard-caps keys at 200,000: at the cap it evicts the least-recently-used NON-blocked key
+    and **never a still-blocked one** (else spraying new keys would clear an attacker's own block); if
+    only blocked keys remain it admits the new key anyway (soft overflow — blocked keys are bounded by
+    the identities actually throttled), with a rate-limited warning either way. Windows/blocks run on a
+    monotonic clock (`performance.now()`), so wall-clock jumps can't extend or end a block. Parity with
+    stock is per key; with many keys under one throttler name it is MORE correct than stock (stock's
+    `resetBlockdRequest` clears every timer of that throttler name). One process-wide instance
+    (`sharedThrottlerStorage()`). Per instance only.
+  - **Anonymous routes** (the only `@Public` API routes): `GET /` (hello), `GET /health`,
+    `GET /health/ready`, `POST /v1/auth/login`, `POST /v1/auth/refresh`, `POST /v1/auth/logout`
+    (authenticated by the refresh token in the body). Every other route requires a
+    token; an expired/invalid-token call is counted on the anonymous backstop and then 401s.
+  - The 429 body is the friendly
+    "Too many requests — please wait a minute and try again." (the platform api-client also maps any
+    429 to a friendly line). Not skipped in production (fail-closed), only on NODE_ENV dev/test.
 
 ---
 
@@ -158,7 +217,9 @@ columns stay camelCase.
   rejection reason *code*, unlike recce), and **`isDirect Boolean @default(false)`** (dormant
   "direct installation" flag).
 - **InstallPosm** — the installed-Element photo. **`reccePosmId @unique`** (1:1 to its recce Element).
-  `captureLat/Lng`, `geoFenceOk?`, `distanceFromRecce?`, `beforeAfterDiffOk?`, `qualityFlags?`.
+  `captureLat/Lng`, `geoFenceOk?`, `distanceFromRecce?`, `beforeAfterDiffOk?`, `qualityFlags?`
+  (`beforeAfterDiffOk=false` = near-identical similarity FLAG; measured distance in
+  `qualityFlags.beforeAfterHamming`).
 - **ImageHash** — tenant-wide content-hash dedupe. `ownerKind` (`RECCE` | `INSTALL` | `MANUAL`), `ownerId`,
   `hash` (SHA-256). **`@@unique([clientId, hash])`** — any exact-byte reuse within a tenant collides at
   the database (closes the read-then-write race).
@@ -251,6 +312,17 @@ APPROVED, REJECTED}`.
 3. **HO escalation** (only after AUDIT_REJECTED): approve → `hoReviewStatus=APPROVED` (overrides the
    reject; `status` stays `AUDIT_REJECTED`); reject → `hoReviewStatus=REJECTED` (upholds; terminal).
    "Audit Status" and "HO Approval Status" are reported as two independent facts.
+   **Outcome rule** (owner 2026-11-15, `api/src/common/install-outcome.ts`): an installation counts as
+   **audited** if `status=AUDIT_APPROVED` or (`AUDIT_REJECTED` + `hoReviewStatus=APPROVED`, an HO
+   overrule), and as **rejected** if `AUDIT_REJECTED` without that overrule (HO pending included). Every
+   metric (dashboard waterfall/tiles incl. App/Manual, approval rate, rejected count, turnaround — which
+   ends at `hoReviewedAt` for an overrule — vendor scorecards, ASM funnel, drill-downs + xlsx), the
+   drill-down badge and the geo map use this one helper; the raw status is never rewritten. The Prisma
+   forms are `AND`-wrapped so they can be spread into a scope safely. Drill-down rows carry `statusTone`
+   (the FE colours by it, so "Audit rejected → HO approved" shows as approved). Install badges: Audit
+   pending · Audited · "Audit rejected — HO review pending" · "Audit rejected" (legacy, no HO review) ·
+   Install rejected (HO upheld). The outlet execution report keeps separate Audit and HO columns; an
+   overruled audit shows "Rejected (overruled by HO)" (neutral) with remark "Audit (overruled by HO): …".
 4. **Auditor element change (reclassify)** — a third axis `reclassifyStatus ∈ {NONE, PENDING, APPROVED,
    REJECTED}`. While SUBMITTED the auditor may propose a new element type per slot (staged on
    `InstallPosm.proposedPosmTypeId`) → `reclassifyStatus=PENDING`, status stays SUBMITTED, the audit
@@ -283,8 +355,9 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
 ### `auth`
 | Route | Roles | Notes |
 |---|---|---|
-| `POST /auth/login` | public (throttled ~10/min) | email+password → tokens; uniform 401; lockout |
-| `POST /auth/refresh` | public | single-use rotation + reuse-detection + kill-switch |
+| `POST /auth/login` | public (throttled 10/min per email; 1,000/min per-IP flood backstop) | email+password → tokens; uniform 401; lockout |
+| `POST /auth/refresh` | public (throttled 30/min per token; 3,000/min per-IP flood backstop) | single-use rotation + reuse-detection + kill-switch |
+| `POST /auth/logout` | public — authenticated by the refresh token in the body, works with an expired access token (throttled 30/min per token; 3,000/min per-IP flood backstop) | revokes ONLY that session (other devices stay signed in); always 204 — idempotent, never reveals whether the token existed |
 | `GET /auth/me` | authenticated | minimal identity |
 | `POST /auth/logout-all` | authenticated | revoke all sessions |
 | `POST /auth/assume-tenant` | GIFSY_ADMIN | operator context switch (not persisted) |
@@ -292,7 +365,7 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
 ### `sites` — Outlet master (fail-closed `scopedWhere`)
 | Route | Roles | Notes |
 |---|---|---|
-| `GET /sites` | all read roles | scoped list; non-admins pinned to ACTIVE; `pendingRecce` + rs/beat filters |
+| `GET /sites` | all read roles | scoped list; non-admins pinned to ACTIVE; `pendingRecce` + rs/beat filters. **Nearby:** `near=<lat>,<lng>` (+ `radiusKm` 0.1–25, default 2; `radiusKm` without `near` → 400) returns the outlets within the radius, nearest first, each with `distanceMeters` + work flags `recceToDo` (= the pendingRecce rule) / `readyToInstall` (caller's own ASM+HO-approved, uninstalled recce) / `hasRejectedRecce` / `asmRejectedFinal`; capped at **500** with `total` + `truncated`; outlets without coordinates excluded; `page`/`limit` ignored. Same `where` as the list (shared `listWhere`: tenant, vendor fleet pin, ASM pin, ACTIVE, every filter) + a lat/lng bounding box (index `sites_clientId_lat_lng_idx`), exact haversine in the API, then one batched recce read for the flags |
 | `GET /sites/bulk-upload/template`, `POST /sites/bulk-upload` | admin | **background job** (§10): `.xlsx` only (`.xls` → 400 "save as .xlsx"), 8 MB / 25,000-row cap → 400; **202 `{ jobId }`**; 409 (+`data.jobId`) while one runs. New outlet **requires rs_code + beat**; blank-preserve updates; `gsb_allowed` Yes/No; a case-variant of an existing code UPDATES that outlet (stored code kept); in-file case-variants = duplicate row |
 | `GET/POST /sites/bulk-deactivate(/template)` | admin | **background job**, same contract; set-based soft-delete with the same status change + per-site `DEACTIVATE` audit as `performDeactivate` |
 
@@ -365,9 +438,14 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
   **defaults disabled** on malformed/empty settings (`common/posm-config.helper.ts`). Config lives in
   `Client.settings.posmCapture` (enforce flag, radius, GPS-accuracy cap).
 - **Duplicate-photo.** `ImageHash @@unique([clientId, hash])` (SHA-256). On **installation** a reuse is a
-  **hard block** (unique-violation → 409; a before==after match also blocks). On recce/manual it is an
-  **advisory flag** only.
-- **Before ≠ after** perceptual check on install (`beforeAfterDiffOk`).
+  **hard block** (unique-violation → 409, incl. re-using the recce photo's exact bytes). On recce/manual it
+  is an **advisory flag** only.
+- **Before ≠ after** perceptual SIMILARITY FLAG on install (`beforeAfterDiffOk`): 16×16 aHash, Hamming
+  **< 5** of 256 bits → flagged; the auditor/HO detail shows "Looks very similar to the recce photo" (an
+  automatic hint, not proof). It **never blocks** a submit (owner 2026-11-15 — the old 32-bit hard block
+  falsely rejected genuine same-spot photos 6–22 bits apart). Badge + auditor queue "to check" count share
+  `beforeAfterSimilarity()` and only fire when a measured `beforeAfterHamming` exists. Photo reuse is
+  hard-blocked only by the exact SHA-256 duplicate hash; capture is camera-only.
 - **Watermark on view** — the stored object is the untouched original; `GET /v1/media/view` composites a
   watermark per request and confines access to the viewer's tenant + fleet.
 - **GSB gate** — an Element with `isGsb=true` may be recced only where `Site.gsbAllowed=true`; enforced in
@@ -455,15 +533,61 @@ bulk-deactivate. Rules that matter:
   (`beforeFiles`, so the backend always wins over any local route). Same-origin, so no CORS for the app.
 - **Edge proxy** `platform/src/proxy.ts` (Next 16's renamed middleware) runs on every request: derives
   `x-tenant-slug` from the host, verifies the httpOnly `token` cookie (`jose`), **role-gates page routes**
-  (`ROLE_ROUTES`), strips any inbound `Authorization` and injects the Bearer token + `x-user-*` headers
-  for `/api/*`, and **silently refreshes** an expired access token on full-page navigation using the 7-day
-  refresh cookie. Public paths: `/auth/login`, `/api/auth/login`, `/version`, `/_next`, `/favicon.ico`.
+  (`ROLE_ROUTES`), strips any inbound `Authorization`, `x-user-*` and `x-vendor-id` on EVERY request
+  and injects the Bearer token + `x-user-*` (+ `x-vendor-id` for vendor users only) for `/api/*`, and
+  **silently refreshes** an expired access token on full-page navigation using the 7-day refresh cookie
+  (never on a prefetch; skipped while a short httpOnly `refresh_backoff` cookie from an `unavailable`
+  refresh is live — Retry-After clamped to 10–60 s). ⚠️ Next 16 strips `next-router-prefetch` from
+  `request.headers` in the proxy (unless `skipProxyUrlNormalize`), so `<Link>` prefetches are only
+  bounded by that backoff; browser `purpose`/`sec-purpose: prefetch` is detected. Public paths (exact or
+  `p/…`, never a bare prefix): `/auth/login`, `/api/auth/login`, `/api/auth/logout`, `/version`,
+  `/_next`, `/favicon.ico`. A **Server Action** (`POST` + `next-action` header — not stripped by the
+  proxy adapter) is NEVER refreshed, redirected or given a Set-Cookie: Bearer only for a valid token the
+  route's role allows, else a no-auth pass-through — `refreshSession` / `logoutAction` own the session,
+  so logout revokes the refresh token actually in the cookie (no proxy rotation under it).
 - **Session on the FE** — cookie writes / refresh / logout are server actions
   (`lib/auth-actions.ts`, `lib/auth-refresh.ts`); `SessionExpiryGuard` (in the root layout) catches a
-  `/api` 401, attempts a silent refresh, else bounces to `/auth/login`.
+  `/api` 401, attempts a silent refresh, else bounces to `/auth/login`. The `token` COOKIE lives as
+  long as the refresh cookie (`ACCESS_COOKIE_MAX_AGE` = 7 d); the JWT inside still expires (~60 m) and
+  is verified with `exp` by the proxy and the API, so cookie presence never means "logged in". Keeping
+  the expired JWT lets the proxy role-gate a page navigation and let it through when the silent
+  refresh is only temporarily unavailable (408 / 429 / other non-auth 4xx / 5xx / network); only with no
+  genuine token does it go to `/auth/login?busy=429` (rate limited) or `?busy=1` (neutral "busy or
+  unreachable" copy), plus `&next=<path>` — the login page strips the params after its toast (no repeat
+  on reload) and offers "Try again" to `next` only if it is a validated same-origin relative path
+  (`lib/safe-next.ts`). With `navigator.onLine === false` the guard/login show "You're offline — check
+  your connection and try again." instead. Only a rejected refresh (400/401/403) →
+  `/auth/login?expired=1`. After an unavailable refresh the guard keeps a page-level 10–60 s cooldown in
+  which further 401s are returned as-is without another refresh. `refresh_backoff` is cleared (same
+  attributes, maxAge 0) on logout and on a successful login / refresh. **Logout** revokes THIS session
+  server-side (`POST /v1/auth/logout` with the refresh cookie, 3 s timeout) and ALWAYS clears the
+  cookies + `localStorage`, even if the API call fails. The API marks a logout-revoked session with
+  `expiresAt === revokedAt`; replaying that token at `/auth/refresh` is a plain 401 + a low-severity
+  `refresh_after_logout` audit entry — only a replayed ROTATED token triggers the reuse/theft response.
 - **PWA** — installable (manifest + iOS home-screen), **online-only (no service worker)**; `output:
   "standalone"` for the Cloud Run image. `UpdateNudge` compares the baked `NEXT_PUBLIC_BUILD_ID` against
   live `/version` to flag a stale tab after a deploy.
+- **No request storms.** Field list drains (`fetchAllSites` on `/field/sites`, `fetchAllMyRecces`) are
+  RS-filtered / submitter-scoped and bounded at 25 pages × 200 (then a "narrow the filter" error);
+  `fetchAllSites` requires `rsCode` at the type level so an unfiltered fleet drain can't be written — the
+  Nearby map uses the server-side `near=` query instead.
+- **Field — Installation (`/field/work`):** RS/Beat is OPTIONAL (owner 2026-11-15); with none saved it
+  shows all the exec's own recces across every RS (`GET /v1/recce`, vendor + submitter scoped, 200/page).
+  Rows carry `site.lat/lng` for the distance sort, so no outlet fetch. "Recce to do" keeps RS compulsory.
+  Both screens share the per-device RS filter, so "Clear" on one clears the other.
+- **Field — Nearby (`GET /v1/sites?near=lat,lng&radiusKm=`, 0.1–25 km, default 2):** same scoping as the
+  list (`listWhere`). Rows = 500 nearest ∪ 500 nearest recce-to-do ∪ all the caller's ready-to-install /
+  HO-rejected outlets in the radius; returns pre-cap `counts {all, recceToDo, readyToInstall}`,
+  `readyToInstallOutside` ("+N farther — see My Work"), `truncated`, `candidatesCapped` (DB reads ≤ 20,000
+  rows; the box is halved ≤4× when hit). Index `sites(clientId, lat, lng)`. The ring is the loaded area;
+  auto-fit only on first load, locate or radius change.
+- **Admin / vendor-HO outlet map (`GET /v1/analytics/geo`):** compact `[siteId, lat, lng, stageIndex]`
+  points + `stages[]`, cap 50,000 (`truncated` past it). Each outlet's stage comes from ONE SQL aggregate
+  generated from the rule table in `analytics/geo-stage.ts` (parity-tested against `siteFunnelStage` →
+  `funnelStageToGeo` with the install-outcome rule, over every combination). Details load on tap from
+  `GET /v1/analytics/geo/site/:id` (same scope, 404 out of scope; `latestStatusLabel` for display). The FE
+  clusters client-side with `supercluster` (donut bubbles by stage mix, radius 100 px, tap → zoom; pins at
+  high zoom; only visible clusters render). Measured locally at 40k outlets: ~0.3 s, ~2 MB JSON.
 
 ### Route / screen map
 - **Auth / shared:** `/` (→ `/auth/login`), `/auth/login`, `/help` (role-aware guides; admins get a role switcher).
@@ -471,7 +595,12 @@ bulk-deactivate. Rules that matter:
   ("Recce to do", with inline RS + Beat filter), `/field/work` ("Installation" — rep's recces by status),
   `/field/recce/[siteId]` (recce capture), `/field/install/[recceId]` + `/field/install/select/[siteId]`
   (install capture + picker), `/field/catalogue` (reference Element photos), `/field/nearby` (map of the
-  fleet's sites, filterable), `/field/manual` (manual recce), `/field/tasks` + `/field/tasks/[id]`
+  fleet's outlets AROUND the rep — ONE `GET /sites?near=` request per location/radius feeds the All /
+  Recce to do / Install tabs via the row flags; radius chips 1/2/5/10 km, default 2, remembered per
+  device in localStorage; dashed ring at the selected radius; debounced refetch on locate / radius
+  change / a move ≥ max(200 m, 25% of radius) via watchPosition; stale responses dropped; "Showing
+  the N nearest of M" when capped; location required — denied/unsupported shows a prompt, no request),
+  `/field/manual` (manual recce), `/field/tasks` + `/field/tasks/[id]`
   (ad-hoc tasks), `/field/filter` (legacy → sites).
 - **ASM review** (`/review/*`, ASM + admins): `/review` (dashboard + funnel drill-down),
   `/review/recces` (approval queue, bulk-approve), `/review/recces/[id]` (detail, approve/reject).

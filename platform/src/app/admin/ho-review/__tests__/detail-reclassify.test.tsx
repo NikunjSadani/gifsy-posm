@@ -134,6 +134,27 @@ describe('HO detail — rejecting an element change', () => {
     expect(screen.getByTestId('terminal-icon-rejected')).toBeInTheDocument();
   });
 
+  it('shows the "looks very similar to the recce photo" badge when the element is flagged', async () => {
+    fetchHoInstallationMock.mockResolvedValue({
+      success: true,
+      data: {
+        ...baseItem,
+        compare: [{ ...baseItem.compare[0], beforeAfterDiffOk: false, qualityFlags: { beforeAfterHamming: 1 } }],
+      },
+    });
+    await renderPage();
+    const badge = await screen.findByTestId('similar-to-recce-badge', undefined, { timeout: 3000 });
+    expect(badge).toHaveTextContent('Looks very similar to the recce photo');
+    expect(badge).toHaveTextContent(/not proof of reuse/);
+  });
+
+  it('hides the similarity badge when the element is not flagged', async () => {
+    fetchHoInstallationMock.mockResolvedValue({ success: true, data: baseItem });
+    await renderPage();
+    await screen.findByTestId('distance-pill', undefined, { timeout: 3000 });
+    expect(screen.queryByTestId('similar-to-recce-badge')).toBeNull();
+  });
+
   it('element cards carry the prominent distance pill coloured by the tenant radius', async () => {
     fetchHoInstallationMock.mockResolvedValue({ success: true, data: baseItem });
     await renderPage();

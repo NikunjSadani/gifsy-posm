@@ -210,6 +210,7 @@ function AdminAnalyticsInner() {
         />
         <GeoMap
           points={geo.data?.points ?? null}
+          total={geo.data?.total}
           truncated={geo.data?.truncated}
           stage={stage}
           onStageChange={changeStage}

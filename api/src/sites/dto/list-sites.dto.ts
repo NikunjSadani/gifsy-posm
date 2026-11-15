@@ -1,6 +1,10 @@
-import { IsOptional, IsString, IsInt, Min, Max, IsEnum, IsBoolean, IsArray } from 'class-validator';
+import {
+  IsOptional, IsString, IsInt, Min, Max, IsEnum, IsBoolean, IsArray, IsNumber,
+  registerDecorator, type ValidationOptions,
+} from 'class-validator';
 import { Type, Transform } from 'class-transformer';
 import { SiteStatus } from '@prisma/client';
+import { NEARBY_MAX_RADIUS_KM, NEARBY_MIN_RADIUS_KM } from '../sites.constants';
 
 /**
  * Query filters for GET /v1/sites. All optional. `name` / `code` / `town` are case-insensitive
@@ -72,4 +76,47 @@ export class ListSitesDto {
   @Min(1)
   @Max(200)
   limit?: number;
+
+  // ── Nearby query (the field Nearby map) ────────────────────────────────────────
+  // `near=<lat>,<lng>` switches the list to "outlets within `radiusKm` of this point, nearest
+  // first" (see SitesService.list → nearby). Every other filter + the caller's scope still apply;
+  // `page`/`limit` are ignored (the result is capped at NEARBY_MAX_RESULTS with `truncated`).
+  @IsOptional()
+  @IsString()
+  @IsLatLngPair({ message: 'near must be "<lat>,<lng>" with lat in -90..90 and lng in -180..180' })
+  near?: string;
+
+  // Search radius in km — only meaningful with `near` (sent without it → 400 in the service).
+  // Default NEARBY_DEFAULT_RADIUS_KM (2 km).
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber({ allowNaN: false, allowInfinity: false })
+  @Min(NEARBY_MIN_RADIUS_KM)
+  @Max(NEARBY_MAX_RADIUS_KM)
+  radiusKm?: number;
+}
+
+/** Parse a `"<lat>,<lng>"` string to numbers, or null when malformed / out of range. */
+export function parseLatLngPair(value: unknown): { lat: number; lng: number } | null {
+  if (typeof value !== 'string') return null;
+  const m = /^\s*(-?\d{1,3}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)\s*$/.exec(value);
+  if (!m) return null;
+  const lat = Number(m[1]);
+  const lng = Number(m[2]);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+  return { lat, lng };
+}
+
+/** class-validator decorator: the value is a valid `"<lat>,<lng>"` pair (see {@link parseLatLngPair}). */
+function IsLatLngPair(options?: ValidationOptions) {
+  return (object: object, propertyName: string) => {
+    registerDecorator({
+      name: 'isLatLngPair',
+      target: object.constructor,
+      propertyName,
+      options,
+      validator: { validate: (value: unknown) => parseLatLngPair(value) !== null },
+    });
+  };
 }

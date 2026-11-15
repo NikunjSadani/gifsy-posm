@@ -3,6 +3,8 @@ import {
   UploadedFile, UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { Throttle } from '@nestjs/throttler';
+import { THROTTLE_TTL_MS, mediaViewLimit } from '../common/throttle/throttle-identity';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -66,9 +68,27 @@ export class MediaController {
     return { key, quality: { blur: qf.blur, blank: qf.blank, lowLight: qf.lowLight, overexposed: qf.overexposed } };
   }
 
+  /**
+   * Throttle: its OWN per-user limit (MEDIA_VIEW_USER_LIMIT, 1,200/min) — every thumbnail is a request,
+   * so photo grids must not trip the generic 300/min route limit. Anonymous gets the per-IP flood
+   * backstop (THROTTLE_ANON_IP_LIMIT, default 600/min) and 401s at JwtAuthGuard anyway.
+   *
+   * Caching: `private, max-age=300` + `Vary: Cookie`. Safe because
+   *  - keys are write-once (`posm-media/<tenant>/<YYYY-MM>/<uuid>-name`, StorageService.generateKey):
+   *    the stored bytes behind a key never change. The only thing that can change is the on-the-fly
+   *    watermark (a pre-submit photo gets its caption once its recce/install is submitted) — a ≤5 min
+   *    stale, un-captioned copy in the SAME user's browser is acceptable;
+   *  - `private` forbids any shared/CDN cache from storing it;
+   *  - `Vary: Cookie` stops a cached copy from being reused for a DIFFERENT session on a shared device:
+   *    the browser sends the httpOnly session cookies, so after logout / another user's login (or the
+   *    hourly token rotation) the Cookie header differs → cache miss → the server re-checks the new
+   *    caller's tenant/vendor access. Error responses (404/401) never carry these headers.
+   */
+  @Throttle({ default: { limit: mediaViewLimit, ttl: THROTTLE_TTL_MS } })
   @Get('view')
   @Header('X-Content-Type-Options', 'nosniff')
-  @Header('Cache-Control', 'private, no-store')
+  @Header('Cache-Control', 'private, max-age=300')
+  @Header('Vary', 'Cookie')
   async view(
     @CurrentUser() user: JwtPayload,
     @Query('key') key: string,

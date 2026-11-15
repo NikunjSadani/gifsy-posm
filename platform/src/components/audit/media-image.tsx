@@ -4,7 +4,8 @@
  * Auth-gated photo tile for the auditor console.
  *
  * Photos stream from the backend `GET /v1/media/view` (rendered through the `/api/media/view`
- * proxy path). The stream is bearer-gated, so a failed load is surfaced HONESTLY as an
+ * proxy path). The stream is bearer-gated; a failed load is retried ONCE after a short delay
+ * (useImageRetry — a transient 429 / cold start / about-to-heal 401), and a second failure is surfaced HONESTLY as an
  * "unavailable" state rather than a broken-image glyph — the auditor still gets every geo /
  * integrity signal from the JSON payload alongside it.
  */
@@ -15,6 +16,7 @@ import { toApiMediaUrl, type MediaRef } from '@/lib/audit/api';
 import { useFocusTrap } from '@/components/audit/use-focus-trap';
 import { MarkupOverlay } from '@/components/ui/markup-overlay';
 import { parseMarkup } from '@/lib/markup';
+import { useImageRetry } from '@/lib/use-image-retry';
 
 export function MediaImage({
   photo,
@@ -46,7 +48,12 @@ export function MediaImage({
   const parsedMarkup = parseMarkup(markup);
   const natural = !!parsedMarkup || fitToWidth;
   const [loaded, setLoaded] = useState(false);
-  const [errored, setErrored] = useState(false);
+  // Canonical src (also what the lightbox opens). Computed before the early return so the retry
+  // hook is called unconditionally (rules of hooks); '' when there is no photo (never rendered).
+  const src = photo ? toApiMediaUrl(photo.viewPath) : '';
+  // ONE delayed retry on a transient failure (429 burst / cold instance / a 401 about to be healed),
+  // then the honest "could not be loaded" state — see useImageRetry.
+  const img = useImageRetry(src);
 
   if (!photo) {
     return (
@@ -61,9 +68,7 @@ export function MediaImage({
     );
   }
 
-  const src = toApiMediaUrl(photo.viewPath);
-
-  if (errored) {
+  if (img.failed) {
     return (
       <div
         className={`flex flex-col items-center justify-center bg-gray-100 text-gray-500 px-3 text-center ${className}`}
@@ -92,11 +97,11 @@ export function MediaImage({
       )}
       {/* eslint-disable-next-line @next/next/no-img-element -- auth-gated dynamic stream, not an optimizable static asset */}
       <img
-        src={src}
+        src={img.src}
         alt={alt}
         loading="lazy"
         onLoad={() => setLoaded(true)}
-        onError={() => setErrored(true)}
+        onError={img.onError}
         className={`${
           natural ? 'block w-full h-auto' : 'h-full w-full object-contain'
         } transition-opacity duration-200 ${loaded ? 'opacity-100' : 'opacity-0'}`}

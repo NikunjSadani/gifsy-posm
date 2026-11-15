@@ -324,6 +324,28 @@ export class AuthService {
       // claim LOST: a concurrent winner revoked this row ~now — fall through.
     }
 
+    // ── Revoked BY LOGOUT → plain 401, never a theft signal ─────────────────────
+    // logoutSession revokes with `revokedAt` and `expiresAt` set to the SAME instant (it pulls expiresAt
+    // to now so the bound access token dies); a rotation claim, the lineage kill and invalidateAllSessions
+    // only set `revokedAt`, leaving expiresAt ~7 d out. So `expiresAt === revokedAt` marks a session the
+    // user ended themselves — no schema column needed. Presenting it again (a stale tab, a request that
+    // raced the logout) is expected noise, not reuse: no sessionsInvalidBefore stamp, no all-device
+    // revoke, no refresh_token_reuse event — just a low-severity SESSION audit entry.
+    if (session.revokedAt !== null && session.expiresAt.getTime() === session.revokedAt.getTime()) {
+      await this.prisma.auditLog
+        .create({
+          data: {
+            action: 'LOGOUT',
+            entityType: 'SESSION',
+            entityId: session.userId,
+            actorId: session.userId,
+            metadata: { event: 'refresh_after_logout', sessionId: session.id },
+          },
+        })
+        .catch(() => undefined);
+      throw new UnauthorizedException('Session expired — please log in again.');
+    }
+
     // ── Revoked/expired predecessor ──────────────────────────────────────────────
     const predecessorRevokedAt = session.revokedAt ?? new Date();
     const withinGrace = Date.now() - predecessorRevokedAt.getTime() <= ROTATION_GRACE_MS;
@@ -408,6 +430,54 @@ export class AuthService {
     }
 
     throw new UnauthorizedException('Session expired — please log in again.');
+  }
+
+  // ── Single-session logout ────────────────────────────────────────────────────
+
+  /**
+   * POST /v1/auth/logout — revoke ONLY the session whose refresh token is presented (looked up by its
+   * SHA-256 hash). Authenticates by the refresh token, not a Bearer, so it works after the ~60m access
+   * token has expired. The user's other sessions (devices) are untouched — no sessionsInvalidBefore
+   * stamp (that is logout-all's authority).
+   *
+   * IDEMPOTENT + NON-ENUMERATING: an unknown, garbage, already-revoked or expired token resolves exactly
+   * like a live one (the controller answers 204 either way), so the endpoint never reveals whether a
+   * token existed. The revoke is a guarded updateMany (`revokedAt: null`), so a concurrent refresh that
+   * already claimed the row simply makes this a no-op (its successor is a NEW session the browser's
+   * cookie deletion abandons). `expiresAt` is pulled to now as well, so the bound access token (`sid`)
+   * dies on its next request (JwtStrategy requires revokedAt null AND expiresAt > now).
+   *
+   * Note: `revokedAt` and `expiresAt` are written with the SAME instant — that equality is the
+   * "revoked by logout" marker {@link refreshToken} reads: replaying a logged-out token at /auth/refresh
+   * gets a plain 401 plus a low-severity `refresh_after_logout` audit entry, NOT the refresh-token-reuse
+   * (theft) response reserved for a replayed ROTATED token. Keep the two writes identical.
+   */
+  async logoutSession(refreshToken: string): Promise<void> {
+    const hash = this.hashToken(refreshToken);
+    const session = await this.prisma.userSession.findUnique({
+      where:  { refreshTokenHash: hash },
+      select: { id: true, userId: true, revokedAt: true },
+    });
+    if (!session || session.revokedAt !== null) return;
+
+    const now = new Date();
+    const res = await this.prisma.userSession.updateMany({
+      where: { refreshTokenHash: hash, revokedAt: null },
+      data:  { revokedAt: now, expiresAt: now },
+    });
+    if (res.count !== 1) return;
+
+    await this.prisma.auditLog
+      .create({
+        data: {
+          action: 'LOGOUT',
+          entityType: 'SESSION',
+          entityId: session.userId,
+          actorId: session.userId,
+          metadata: { event: 'logout_session', sessionId: session.id },
+        },
+      })
+      .catch(() => undefined);
   }
 
   // ── Self-service "log out everywhere" ────────────────────────────────────────

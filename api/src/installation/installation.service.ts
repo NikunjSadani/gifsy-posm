@@ -11,6 +11,7 @@ import { haversineMeters, isValidGeo } from '../capture/geo-fence.helper';
 import { CaptureIntegrityService } from '../capture-integrity/capture-integrity.service';
 import { readPosmCaptureConfig, readGpsAccuracyCapMeters } from '../capture-integrity/posm-config.helper';
 import { aggregatePhotoFence } from '../capture-integrity/photo-geo.helper';
+import { beforeAfterDiffOkFromHamming } from '../capture-integrity/image-integrity.helper';
 import { CreateInstallationDto, InstallPosmLineDto } from './dto/create-installation.dto';
 
 /** JSON-safe conversion (Dates → ISO, strips undefined) for the AuditLog / Json columns. */
@@ -32,6 +33,7 @@ interface PreparedInstallPosm {
   captureLng: number | null;
   geoFenceOk: boolean | null;
   distanceFromRecce: number | null;
+  /** Similarity hint: false = near-identical to the recce photo (reviewer flag, NOT a block). */
   beforeAfterDiffOk: boolean | null;
   qualityFlags: Prisma.InputJsonValue;
   hash: string | null;
@@ -109,17 +111,16 @@ export class InstallationService {
 
     const prepared = await this.prepare(clientId, site, recce.posms, dto.posms);
 
-    // B3 HARD-BLOCK install-photo reuse: an install photo that is ≈identical to its linked recce
-    // photo (beforeAfterDiffOk === false) OR an exact-hash duplicate already seen elsewhere
-    // (duplicate === true) is a REJECTION, not a soft flag. Reusing the recce photo as the
-    // install "after" is the core fraud this pipeline exists to stop. (blur / lowLight /
-    // overexposed / lowAccuracy stay SOFT flags — enforced nowhere here.)
-    const reused = prepared.posms.find((p) => p.beforeAfterDiffOk === false || p.duplicate === true);
-    if (reused) {
+    // B3 HARD-BLOCK install-photo reuse: an EXACT-hash duplicate already seen elsewhere
+    // (duplicate === true — the same photo file re-uploaded, incl. the recce photo itself) is a
+    // REJECTION, not a soft flag. The perceptual before≠after check (beforeAfterDiffOk === false,
+    // aHash < BEFORE_AFTER_MIN_HAMMING bits apart) is NOT a block any more (owner 2026-11-15:
+    // genuine same-spot photos measured 6–22 bits apart and were falsely blocked) — it is
+    // persisted as a reviewer SIMILARITY FLAG only. (blur / lowLight / overexposed / lowAccuracy
+    // likewise stay SOFT flags.)
+    if (prepared.posms.some((p) => p.duplicate === true)) {
       throw new ConflictException(
-        reused.beforeAfterDiffOk === false
-          ? 'An installation photo is identical to its recce photo — capture a real post-installation photo.'
-          : 'An installation photo has already been used on another submission — capture a fresh photo at the outlet.',
+        'An installation photo has already been used on another submission — capture a fresh photo at the outlet.',
       );
     }
 
@@ -347,9 +348,14 @@ export class InstallationService {
         if (!capturedAt || t > capturedAt) capturedAt = t;
       }
 
-      // before≠after perceptual diff (both byte sources required, else null/unverifiable).
+      // before≠after perceptual SIMILARITY HINT (both byte sources required, else null =
+      // unverifiable). false = near-identical (< BEFORE_AFTER_MIN_HAMMING bits) → reviewer flag
+      // only, never a block. The measured distance rides along in qualityFlags.beforeAfterHamming.
       const recceBytes = await this.integrity.fetchImageBytes(readMediaValue(rp.photo).key);
-      const beforeAfterDiffOk = await this.integrity.beforeAfterDiffOk(recceBytes, installBytes.get(l.reccePosmId) ?? null);
+      const beforeAfterHamming = await this.integrity.beforeAfterHamming(
+        recceBytes, installBytes.get(l.reccePosmId) ?? null,
+      );
+      const beforeAfterDiffOk = beforeAfterDiffOkFromHamming(beforeAfterHamming);
 
       const hash = installHash.get(l.reccePosmId) ?? null;
       const duplicate = hash ? dupSet.has(hash) : false;
@@ -359,10 +365,11 @@ export class InstallationService {
       });
       // The soft image flags (blur/lowLight/overexposed/duplicate/lowAccuracy) + the submission
       // anti-fraud signals (B2/B6) merged into the persisted per-POSM qualityFlags the auditor
-      // reads. These are FLAGS, not blocks (the hard reuse block for beforeAfterDiffOk===false /
-      // duplicate is enforced in create()).
+      // reads. These are FLAGS, not blocks (the only hard reuse block — an exact-hash duplicate —
+      // is enforced in create()).
       const qualityFlags = {
         ...baseFlags,
+        beforeAfterHamming,
         clockSkew,
         geoCrossCheck,
         siteToRecceMeters,

@@ -1,4 +1,5 @@
 import { NotFoundException, StreamableFile } from '@nestjs/common';
+import { HEADERS_METADATA } from '@nestjs/common/constants';
 import { Jimp } from 'jimp';
 import { MediaController } from './media.controller';
 import { sniffImageMime } from './watermark.util';
@@ -151,6 +152,17 @@ describe('MediaController', () => {
       const out = await streamToBuffer(await controller.view(USER, KEY));
 
       expect(Buffer.compare(out, notImage)).toBe(0);
+    });
+
+    it('allows a short PRIVATE browser cache keyed on the cookie (immutable UUID keys; no shared caches)', () => {
+      const headers = (Reflect.getMetadata(HEADERS_METADATA, MediaController.prototype.view) ?? []) as Array<{
+        name: string; value: string;
+      }>;
+      const get = (n: string) => headers.find((h) => h.name.toLowerCase() === n.toLowerCase())?.value;
+      expect(get('Cache-Control')).toBe('private, max-age=300');
+      // Another user signing in on the SAME device sends a different Cookie → the cached copy is not reused.
+      expect(get('Vary')).toBe('Cookie');
+      expect(get('X-Content-Type-Options')).toBe('nosniff');
     });
 
     it('propagates the tenant denial from viewMedia and never queries provenance', async () => {

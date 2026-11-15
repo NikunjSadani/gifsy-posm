@@ -29,10 +29,11 @@ export function homeRegex(home: string): RegExp {
   return new RegExp(`${home.replace('/', '\\/')}(\\/|$|\\?)`);
 }
 
-// The /v1/auth/login route is rate-limited per IP (brute-force protection), enforced on deployed envs
-// (off locally). The go-live smoke suite logs in many times, so the TEST env (staging) relaxes that
-// limit via AUTH_LOGIN_THROTTLE_LIMIT while PROD stays strict. apiToken caches per role so each API
-// role logs in once.
+// The /v1/auth/login route is rate-limited per EMAIL (brute-force protection; 10/min) with a high
+// per-IP flood backstop, enforced on deployed envs (off locally). The go-live smoke suite logs in the
+// same role emails many times from one runner, so the TEST env (staging) relaxes the per-email limit
+// via AUTH_LOGIN_THROTTLE_LIMIT (which also lifts the backstop to ≥10×) while PROD stays strict.
+// apiToken caches per role so each API role logs in once.
 const apiTokenCache: Record<string, string> = {};
 
 /** Raw UI form login — always hits the real /auth/login flow. Used by auth.spec (which TESTS the

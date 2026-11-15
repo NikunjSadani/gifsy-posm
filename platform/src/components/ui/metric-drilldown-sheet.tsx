@@ -81,18 +81,30 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(',');
 
+/** Chip classes per structured status tone (the API's `statusTone`, common/drilldown-record). */
+const STATUS_TONE_CLASS: Record<NonNullable<ApprovalRecord['statusTone']>, string> = {
+  approved: 'bg-emerald-50 text-emerald-700',
+  rejected: 'bg-red-50 text-red-700',
+  pending: 'bg-amber-50 text-amber-700',
+  info: 'bg-blue-50 text-blue-700',
+  neutral: 'bg-gray-100 text-gray-600',
+};
+
 /**
- * Tone for the human status label (or raw status). REJECT is checked first so "Audit rejected"
- * reads red, not green; AUDIT/APPROVE → green; INSTALL → amber; SUBMIT → blue; "Not started" and
- * anything else → neutral grey (honest default, never a misleading colour).
+ * Chip classes for a row's status. PREFERS the structured `statusTone` from the API (so a label like
+ * "Audit rejected → HO approved" — final approved — is never toned by its words). Only an older API
+ * that omits it falls back to label matching: an "→ HO approved" overrule first (green), then REJECT
+ * (red), INSTALL (amber), AUDIT/APPROVE (green), SUBMIT (blue), else neutral grey.
  */
-function statusTone(status: string | null): string {
-  const s = (status ?? '').toUpperCase();
-  if (s.includes('REJECT')) return 'bg-red-50 text-red-700';
-  if (s.includes('INSTALL')) return 'bg-amber-50 text-amber-700';
-  if (s.includes('AUDIT') || s.includes('APPROVE')) return 'bg-emerald-50 text-emerald-700';
-  if (s.includes('SUBMIT')) return 'bg-blue-50 text-blue-700';
-  return 'bg-gray-100 text-gray-600';
+function statusChipClass(item: ApprovalRecord, label: string | null): string {
+  if (item.statusTone) return STATUS_TONE_CLASS[item.statusTone] ?? STATUS_TONE_CLASS.neutral;
+  const s = (label ?? '').toUpperCase();
+  if (s.includes('HO APPROVED')) return STATUS_TONE_CLASS.approved;
+  if (s.includes('REJECT')) return STATUS_TONE_CLASS.rejected;
+  if (s.includes('INSTALL')) return STATUS_TONE_CLASS.pending;
+  if (s.includes('AUDIT') || s.includes('APPROVE')) return STATUS_TONE_CLASS.approved;
+  if (s.includes('SUBMIT')) return STATUS_TONE_CLASS.info;
+  return STATUS_TONE_CLASS.neutral;
 }
 
 /**
@@ -167,7 +179,7 @@ function RecordRow({ item, href }: { item: ApprovalRecord; href: string | null }
             <span className="shrink-0 flex flex-wrap items-center justify-end gap-1">
               {statusText && (
                 <span
-                  className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${statusTone(statusText)}`}
+                  className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${statusChipClass(item, statusText)}`}
                 >
                   {statusText}
                 </span>

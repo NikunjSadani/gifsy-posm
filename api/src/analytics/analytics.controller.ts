@@ -1,4 +1,4 @@
-import { Controller, Get, Query, StreamableFile } from '@nestjs/common';
+import { Controller, Get, Param, Query, StreamableFile } from '@nestjs/common';
 import { AnalyticsService } from './analytics.service';
 import { Roles } from '../common/decorators/roles.decorator';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
@@ -37,11 +37,21 @@ export class AnalyticsController {
     return this.analytics.vendorScorecards(user);
   }
 
-  /** GET /v1/analytics/geo?stage=recce|install — map/heatmap points (capped 5000), scoped. */
+  /**
+   * GET /v1/analytics/geo?stage=recce|install — compact map points, scoped:
+   * `{ stages, points: [siteId, lat, lng, stageIndex][], total, truncated }` (capped 50,000).
+   */
   @Get('geo')
   @Roles('CLIENT_ADMIN', 'GIFSY_ADMIN', 'VENDOR_HO', 'ASM')
   geo(@CurrentUser() user: JwtPayload, @Query() query: GeoQueryDto) {
     return this.analytics.geo(user, query);
+  }
+
+  /** GET /v1/analytics/geo/site/:id — one pin's detail (code/name/town/vendor/stage/status), scoped; 404 out of scope. */
+  @Get('geo/site/:id')
+  @Roles('CLIENT_ADMIN', 'GIFSY_ADMIN', 'VENDOR_HO', 'ASM')
+  geoSite(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
+    return this.analytics.geoSite(user, id);
   }
 
   /** GET /v1/analytics/records — any-status drill-down to evidence (media → view paths), scoped. */

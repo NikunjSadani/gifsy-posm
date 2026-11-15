@@ -147,6 +147,12 @@ export interface ApprovalRecord {
   /** Human lifecycle label (Not started / Submitted / ASM approved / HO approved / Rejected / …). */
   statusLabel: string | null;
   /**
+   * Structured tone for the status chip (API `StatusChipTone`, common/drilldown-record). Preferred over
+   * inferring a tone from the label — "Audit rejected → HO approved" is final APPROVED. Optional: an
+   * older API omits it and the sheet falls back to label matching.
+   */
+  statusTone?: 'neutral' | 'info' | 'pending' | 'approved' | 'rejected' | null;
+  /**
    * Execution-funnel stage label (Not started / Recce submitted / ASM approved / HO approved /
    * Installed / Audited / Recce rejected / Install rejected). Populated by the analytics drill-down;
    * the ASM approval funnel (already stage-segmented) omits it, so the sheet renders this second

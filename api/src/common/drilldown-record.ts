@@ -13,6 +13,11 @@
  * services share the exact mapping and the xlsx exporter can reuse it verbatim.
  */
 
+import { isInstallAudited, isInstallHoOverruled } from './install-outcome';
+
+/** Readable label for an install whose audit rejection HO overruled (final approved). */
+export const INSTALL_HO_OVERRULED_LABEL = 'Audit rejected → HO approved';
+
 /** One enriched row behind a dashboard metric / funnel stage. Shared by both drill-down sources. */
 export interface DrilldownRecordItem {
   id: string;
@@ -34,6 +39,13 @@ export interface DrilldownRecordItem {
   dimensions: string | null;
   /** Human lifecycle label (Not started / Submitted / ASM approved / HO approved / Rejected / …). */
   statusLabel: string | null;
+  /**
+   * STRUCTURED tone for the status chip (see {@link StatusChipTone}) so the FE never infers it by
+   * substring-matching the label — "Audit rejected → HO approved" contains "rejected" but is final
+   * APPROVED. Optional on the wire for back-compat (the FE falls back to label matching when absent);
+   * both drill-down sources always populate it.
+   */
+  statusTone?: StatusChipTone;
   // ── Execution-funnel badge (analytics drill-down; see {@link funnelBadge}) ─────
   /**
    * Clean label for what the outlet/record is waiting on in the EXECUTION FUNNEL, worded as the
@@ -93,9 +105,14 @@ export function recceLifecycleLabel(
 /**
  * The HUMAN installation-lifecycle label. The install lane has no ASM stage; an audit sign-off is
  * the terminal good state. SUBMITTED reads "Submitted" (awaiting audit); AUDIT_APPROVED → "Audited";
- * AUDIT_REJECTED → "Audit rejected". Any unexpected value falls back to a title-cased form.
+ * AUDIT_REJECTED → "Audit rejected", or "Audit rejected → HO approved" when HO overruled it (pass
+ * `hoReviewStatus`; see common/install-outcome). Any unexpected value falls back to a title-cased form.
  */
-export function installLifecycleLabel(status: string | null | undefined): string {
+export function installLifecycleLabel(
+  status: string | null | undefined,
+  hoReviewStatus?: string | null | undefined,
+): string {
+  if (isInstallHoOverruled({ status, hoReviewStatus })) return INSTALL_HO_OVERRULED_LABEL;
   switch (status) {
     case 'SUBMITTED':
       return 'Submitted';
@@ -113,6 +130,40 @@ export function siteStatusLabel(status: string | null | undefined): string {
   return titleCase(status);
 }
 
+/**
+ * Status-chip tone vocabulary: the funnel tones plus `info` (blue — submitted, awaiting a reviewer).
+ * Each lifecycle label above has exactly one tone below, decided from the RAW status fields.
+ */
+export type StatusChipTone = 'neutral' | 'info' | 'pending' | 'approved' | 'rejected';
+
+/** Tone for {@link recceLifecycleLabel}: Rejected → rejected; HO / ASM approved → approved; Submitted → info. */
+export function recceStatusTone(
+  status: string | null | undefined,
+  hoReviewStatus: string | null | undefined,
+): StatusChipTone {
+  if (!status) return 'neutral'; // Not started
+  if (status === 'REJECTED') return 'rejected';
+  if (hoReviewStatus === 'APPROVED' || status === 'APPROVED') return 'approved';
+  return 'info'; // Submitted
+}
+
+/**
+ * Tone for {@link installLifecycleLabel}, by the shared outcome rule: audited (incl. the HO overrule
+ * "Audit rejected → HO approved") → approved; any other audit reject → rejected; Submitted → info.
+ */
+export function installStatusTone(
+  status: string | null | undefined,
+  hoReviewStatus: string | null | undefined,
+): StatusChipTone {
+  if (isInstallAudited({ status, hoReviewStatus })) return 'approved';
+  if (status === 'AUDIT_REJECTED') return 'rejected';
+  if (status === 'SUBMITTED') return 'info';
+  return 'neutral';
+}
+
+/** Tone for {@link siteStatusLabel}: the outlet-universe chip (Active / Inactive) is informational → neutral. */
+export const SITE_STATUS_TONE: StatusChipTone = 'neutral';
+
 // ── Execution-funnel ladder (ONE source of truth; see analytics.service geo + site drill-down) ──
 
 /**
@@ -120,7 +171,9 @@ export function siteStatusLabel(status: string | null | undefined): string {
  * NOT_STARTED → RECCE_SUBMITTED → (HO_REVIEW_PENDING: a SUBMITTED recce already at HO — manual or an
  * HO-rejected re-capture) → ASM_APPROVED → HO_APPROVED → INSTALLED → AUDITED, plus the two
  * terminal failure rungs RECCE_REJECTED (a rejected recce that went no further) and INSTALL_REJECTED
- * (an installation the auditor rejected AND HO upheld). This is the internal enum; {@link funnelBadge}
+ * (an installation the auditor rejected AND HO upheld), and the two non-terminal audit-reject rungs
+ * INSTALL_AUDIT_REJECTED_HO_PENDING / INSTALL_AUDIT_REJECTED (rejected by the shared outcome rule, but
+ * HO has not upheld). This is the internal enum; {@link funnelBadge}
  * maps it to the clean label + tone the UI shows.
  */
 export type FunnelStage =
@@ -133,7 +186,11 @@ export type FunnelStage =
   | 'INSTALLED'
   | 'AUDITED'
   | 'RECCE_REJECTED'
-  | 'INSTALL_REJECTED';
+  | 'INSTALL_REJECTED'
+  /** Auditor rejected, escalated to HO and HO has NOT yet decided (hoReviewStatus PENDING). */
+  | 'INSTALL_AUDIT_REJECTED_HO_PENDING'
+  /** Auditor rejected with no HO review on record (legacy hoReviewStatus NONE / a lean select). */
+  | 'INSTALL_AUDIT_REJECTED';
 
 /** A funnel-badge tone — same vocabulary as the report's `StatusTone` (outlet-execution.helper). */
 export type FunnelTone = 'neutral' | 'pending' | 'approved' | 'rejected';
@@ -155,6 +212,9 @@ const FUNNEL_BADGE: Record<FunnelStage, { funnelStage: string; funnelTone: Funne
   AUDITED: { funnelStage: 'Audited', funnelTone: 'approved' },
   RECCE_REJECTED: { funnelStage: 'Recce rejected', funnelTone: 'rejected' },
   INSTALL_REJECTED: { funnelStage: 'Install rejected', funnelTone: 'rejected' },
+  // Counted REJECTED by the shared rule, but HO still owes a decision (it may overrule) → pending tone.
+  INSTALL_AUDIT_REJECTED_HO_PENDING: { funnelStage: 'Audit rejected — HO review pending', funnelTone: 'pending' },
+  INSTALL_AUDIT_REJECTED: { funnelStage: 'Audit rejected', funnelTone: 'rejected' },
 };
 
 /** Map a {@link FunnelStage} to the drill-down row's `{ funnelStage, funnelTone }` badge fields. */
@@ -194,15 +254,27 @@ export function recceFunnelStage(
 
 /**
  * One installation's funnel stage (install-stage drill-down rows). Audited once the auditor
- * approved OR HO overruled to approved; the terminal INSTALL_REJECTED only when the auditor
- * rejected AND HO upheld that rejection; otherwise still in-flight → INSTALLED.
+ * approved OR HO overruled to approved; every other AUDIT_REJECTED is a REJECTED rung (matching the
+ * Rejected tile, common/install-outcome): the terminal INSTALL_REJECTED when HO upheld it,
+ * INSTALL_AUDIT_REJECTED_HO_PENDING while HO has yet to decide, INSTALL_AUDIT_REJECTED when there is
+ * no HO review on record (legacy NONE / a lean select). Only a SUBMITTED install (awaiting the
+ * auditor) reads INSTALLED ("Audit pending").
+ *
+ * The GEO MAP keeps its documented choice: {@link siteFunnelStage} treats the two un-overruled-but-not-
+ * upheld rungs as a LIVE install (→ INSTALLED) and {@link FUNNEL_TO_GEO} buckets them INSTALLED, so the
+ * map + its SQL parity are unchanged.
  */
 export function installFunnelStage(
   status: string | null | undefined,
   hoReviewStatus: string | null | undefined,
 ): FunnelStage {
-  if (status === 'AUDIT_APPROVED' || hoReviewStatus === 'APPROVED') return 'AUDITED';
-  if (status === 'AUDIT_REJECTED' && hoReviewStatus === 'REJECTED') return 'INSTALL_REJECTED';
+  // The shared outcome rule (common/install-outcome): AUDIT_APPROVED, or an HO-overruled audit reject.
+  if (isInstallAudited({ status, hoReviewStatus })) return 'AUDITED';
+  if (status === 'AUDIT_REJECTED') {
+    if (hoReviewStatus === 'REJECTED') return 'INSTALL_REJECTED';
+    if (hoReviewStatus === 'PENDING') return 'INSTALL_AUDIT_REJECTED_HO_PENDING';
+    return 'INSTALL_AUDIT_REJECTED';
+  }
   return 'INSTALLED';
 }
 
@@ -236,7 +308,10 @@ export function siteFunnelStage(
     anyInstall = true;
     const st = installFunnelStage(i.status, i.hoReviewStatus);
     if (st === 'AUDITED') anyAudited = true;
-    else if (st === 'INSTALLED') anyLiveInstall = true;
+    // An un-overruled audit reject that HO has not upheld stays a LIVE install for this furthest-stage
+    // fold (HO may still overrule) — the map's documented choice, unchanged by the badge rungs.
+    else if (st === 'INSTALLED' || st === 'INSTALL_AUDIT_REJECTED_HO_PENDING' || st === 'INSTALL_AUDIT_REJECTED')
+      anyLiveInstall = true;
     // INSTALL_REJECTED contributes to neither (terminal fail).
   }
   if (anyAudited) return 'AUDITED';
@@ -324,6 +399,8 @@ const FUNNEL_TO_GEO: Record<FunnelStage, SiteFurthestStage> = {
   HO_APPROVED: 'HO_APPROVED',
   INSTALLED: 'INSTALLED',
   INSTALL_REJECTED: 'INSTALLED',
+  INSTALL_AUDIT_REJECTED_HO_PENDING: 'INSTALLED',
+  INSTALL_AUDIT_REJECTED: 'INSTALLED',
   AUDITED: 'AUDITED',
 };
 

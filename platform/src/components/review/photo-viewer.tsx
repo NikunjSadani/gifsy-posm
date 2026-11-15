@@ -7,6 +7,7 @@ import { mediaSrc, dimensionsLabel, posmQualityFlags } from '@/lib/review/api';
 import { cn } from '@/lib/utils';
 import { MarkupOverlay } from '@/components/ui/markup-overlay';
 import { useFocusTrap } from './use-focus-trap';
+import { useImageRetry } from '@/lib/use-image-retry';
 
 /**
  * POSM photo grid for a recce, with a click-to-zoom lightbox. Each tile shows the auth-gated
@@ -102,8 +103,10 @@ export function PhotoViewer({ posms }: { posms: ReccePosm[] }) {
 }
 
 function PosmTile({ posm, onZoom }: { posm: ReccePosm; onZoom: (key: string, markup: unknown) => void }) {
-  const [errored, setErrored] = useState(false);
   const photo = posm.photo;
+  // One delayed retry before "Photo failed to load" (a transient 429 / cold start shouldn't stick).
+  const img = useImageRetry(photo ? mediaSrc(photo.key) : '');
+  const errored = img.failed;
   const zoomable = !!photo && !errored;
   const dims = dimensionsLabel(posm.dimensions);
   // Advisory per-photo quality flags — informational only; they never block approve/reject.
@@ -154,11 +157,11 @@ function PosmTile({ posm, onZoom }: { posm: ReccePosm; onZoom: (key: string, mar
           <>
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
-              src={mediaSrc(photo.key)}
+              src={img.src}
               alt={`Element slot ${posm.slotNo}${posm.posmType ? ` — ${posm.posmType.name}` : ''}`}
               className="block w-full h-auto"
               loading="lazy"
-              onError={() => setErrored(true)}
+              onError={img.onError}
             />
             {/* Recce markup — WHERE the install is proposed. Sibling of the img so the
                 0..1 coords map to the image content box (img is w-full h-auto = the box). */}

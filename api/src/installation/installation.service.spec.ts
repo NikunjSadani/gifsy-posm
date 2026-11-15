@@ -19,7 +19,7 @@ const mockMedia = { recordImageHashes: jest.fn(), computeImageHash: jest.fn() };
 const mockIntegrity = {
   fetchImageBytes: jest.fn(),
   hash: jest.fn(),
-  beforeAfterDiffOk: jest.fn(),
+  beforeAfterHamming: jest.fn(),
   qualityFlags: jest.fn(),
   isLowAccuracy: jest.fn(),
   isClockSkewed: jest.fn(),
@@ -40,7 +40,7 @@ describe('InstallationService', () => {
     jest.clearAllMocks();
     service = new InstallationService(mockPrisma as any, mockMedia as any, mockIntegrity as any);
     mockIntegrity.fetchImageBytes.mockResolvedValue(null);
-    mockIntegrity.beforeAfterDiffOk.mockReturnValue(null);
+    mockIntegrity.beforeAfterHamming.mockResolvedValue(null);
     mockIntegrity.qualityFlags.mockReturnValue({ blur: false, blank: false, lowLight: false, overexposed: false, duplicate: false, lowAccuracy: false });
     mockIntegrity.isClockSkewed.mockReturnValue(false);
   });
@@ -121,7 +121,7 @@ describe('InstallationService', () => {
     mockPrisma.imageHash.findMany.mockResolvedValue([]);
     mockIntegrity.fetchImageBytes.mockResolvedValue(Buffer.alloc(16, 2));
     mockIntegrity.hash.mockReturnValue('ihash-1');
-    mockIntegrity.beforeAfterDiffOk.mockReturnValue(true);
+    mockIntegrity.beforeAfterHamming.mockResolvedValue(40);
     mockIntegrity.qualityFlags.mockReturnValue({ blur: false, blank: false, lowLight: false, overexposed: false, duplicate: false, lowAccuracy: false });
 
     const createdRow = {
@@ -189,21 +189,66 @@ describe('InstallationService', () => {
     expect(mockPrisma.$transaction).not.toHaveBeenCalled();
   });
 
-  // ── B3 hard-block install-photo reuse ──────────────────────────────────────────
-  it('B3: an install photo IDENTICAL to its recce photo (beforeAfterDiffOk false) → 409, no write', async () => {
+  // ── Before/after similarity = a reviewer FLAG, never a block (owner 2026-11-15) ──────
+  /** Arrange a clean, fence-OK submit and capture what the transaction writes. */
+  const arrangeSubmit = (hamming: number | null, bytes: Buffer | null = Buffer.alloc(16, 2)) => {
     mockPrisma.site.findFirst.mockResolvedValue(activeSite);
     mockPrisma.recce.findFirst.mockResolvedValue(approvedRecce());
     mockPrisma.client.findUnique.mockResolvedValue({ settings: { geoFence: { enabled: true, radiusMeters: 100 } } });
     mockPrisma.imageHash.findMany.mockResolvedValue([]);
-    mockIntegrity.fetchImageBytes.mockResolvedValue(Buffer.alloc(16, 2));
+    mockIntegrity.fetchImageBytes.mockResolvedValue(bytes);
     mockIntegrity.hash.mockReturnValue('ihash-1');
-    mockIntegrity.beforeAfterDiffOk.mockReturnValue(false); // ≈identical → reuse
-    await expect(
-      service.create(vendorField, { siteId: 's1', posms: [{ reccePosmId: 'rp1', photo: { key: KEY, geo } }] }),
-    ).rejects.toBeInstanceOf(ConflictException);
-    expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+    mockIntegrity.beforeAfterHamming.mockResolvedValue(hamming);
+    const tx = {
+      installation: { create: jest.fn().mockResolvedValue({
+        id: 'i1', status: 'SUBMITTED', version: 1, capturedAt: null, receivedAt: new Date(),
+        auditedAt: null, rejectionReasonCode: null, rejectionReason: null,
+        site: { id: 's1', code: 'S1', name: 'Store', town: null, lat: null, lng: null },
+        submittedBy: { id: 'u1', name: 'Field' },
+        recce: { id: 'r1', status: 'APPROVED', version: 1 },
+        posms: [],
+      }) },
+      auditLog: { create: jest.fn().mockResolvedValue({}) },
+    };
+    mockPrisma.$transaction.mockImplementation(async (cb: any) => cb(tx));
+    mockMedia.recordImageHashes.mockResolvedValue({ dupHashes: [] });
+    return tx;
+  };
+  const submit = () =>
+    service.create(vendorField, { siteId: 's1', posms: [{ reccePosmId: 'rp1', photo: { key: KEY, geo } }] });
+
+  it.each([0, 1, 2, 3, 4])(
+    'near-identical (hamming %i < 5) → submit SUCCEEDS and the line is FLAGGED (beforeAfterDiffOk false)',
+    async (hamming) => {
+      const tx = arrangeSubmit(hamming);
+      const res = await submit();
+      expect(res.status).toBe('SUBMITTED');
+      const line = tx.installation.create.mock.calls[0][0].data.posms.create[0];
+      expect(line.beforeAfterDiffOk).toBe(false);
+      expect(line.qualityFlags).toMatchObject({ beforeAfterHamming: hamming });
+    },
+  );
+
+  it.each([5, 22, 40])(
+    'hamming %i (≥ 5) → submit SUCCEEDS, NOT flagged (beforeAfterDiffOk true)',
+    async (hamming) => {
+      const tx = arrangeSubmit(hamming);
+      await submit();
+      const line = tx.installation.create.mock.calls[0][0].data.posms.create[0];
+      expect(line.beforeAfterDiffOk).toBe(true);
+      expect(line.qualityFlags).toMatchObject({ beforeAfterHamming: hamming });
+    },
+  );
+
+  it('missing recce/install photo bytes (no hash, unverifiable) → submit SUCCEEDS, not flagged (null)', async () => {
+    const tx = arrangeSubmit(null, null);
+    await submit();
+    const line = tx.installation.create.mock.calls[0][0].data.posms.create[0];
+    expect(line.beforeAfterDiffOk).toBeNull();
+    expect(line.qualityFlags).toMatchObject({ beforeAfterHamming: null });
   });
 
+  // ── B3 hard-block install-photo reuse (exact-hash duplicate — UNCHANGED) ────────────
   it('B3: an install photo whose exact hash was already seen (duplicate) → 409, no write', async () => {
     mockPrisma.site.findFirst.mockResolvedValue(activeSite);
     mockPrisma.recce.findFirst.mockResolvedValue(approvedRecce());
@@ -211,10 +256,28 @@ describe('InstallationService', () => {
     mockPrisma.imageHash.findMany.mockResolvedValue([{ hash: 'ihash-dup' }]); // seen elsewhere
     mockIntegrity.fetchImageBytes.mockResolvedValue(Buffer.alloc(16, 2));
     mockIntegrity.hash.mockReturnValue('ihash-dup');
-    mockIntegrity.beforeAfterDiffOk.mockReturnValue(true);
+    mockIntegrity.beforeAfterHamming.mockResolvedValue(40);
     await expect(
       service.create(vendorField, { siteId: 's1', posms: [{ reccePosmId: 'rp1', photo: { key: KEY, geo } }] }),
-    ).rejects.toBeInstanceOf(ConflictException);
+    ).rejects.toThrow(
+      new ConflictException(
+        'An installation photo has already been used on another submission — capture a fresh photo at the outlet.',
+      ),
+    );
+    expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('B3: an exact duplicate that is ALSO near-identical (hamming 0) → still the duplicate 409', async () => {
+    mockPrisma.site.findFirst.mockResolvedValue(activeSite);
+    mockPrisma.recce.findFirst.mockResolvedValue(approvedRecce());
+    mockPrisma.client.findUnique.mockResolvedValue({ settings: { geoFence: { enabled: true, radiusMeters: 100 } } });
+    mockPrisma.imageHash.findMany.mockResolvedValue([{ hash: 'ihash-dup' }]);
+    mockIntegrity.fetchImageBytes.mockResolvedValue(Buffer.alloc(16, 2));
+    mockIntegrity.hash.mockReturnValue('ihash-dup');
+    mockIntegrity.beforeAfterHamming.mockResolvedValue(0);
+    await expect(
+      service.create(vendorField, { siteId: 's1', posms: [{ reccePosmId: 'rp1', photo: { key: KEY, geo } }] }),
+    ).rejects.toThrow(/already been used on another submission/);
     expect(mockPrisma.$transaction).not.toHaveBeenCalled();
   });
 
@@ -248,7 +311,7 @@ describe('InstallationService', () => {
     mockPrisma.imageHash.findMany.mockResolvedValue([]); // pre-read dup-set empty (the race window)
     mockIntegrity.fetchImageBytes.mockResolvedValue(Buffer.alloc(16, 2));
     mockIntegrity.hash.mockReturnValue('ihash-1');
-    mockIntegrity.beforeAfterDiffOk.mockReturnValue(true);
+    mockIntegrity.beforeAfterHamming.mockResolvedValue(40);
 
     const tx = {
       installation: { create: jest.fn().mockResolvedValue({ id: 'i1' }) },
@@ -279,7 +342,7 @@ describe('InstallationService', () => {
     mockPrisma.imageHash.findMany.mockResolvedValue([]);
     mockIntegrity.fetchImageBytes.mockResolvedValue(Buffer.alloc(16, 2));
     mockIntegrity.hash.mockReturnValue('ihash-1');
-    mockIntegrity.beforeAfterDiffOk.mockReturnValue(true);
+    mockIntegrity.beforeAfterHamming.mockResolvedValue(40);
     mockPrisma.$transaction.mockRejectedValue(
       new Prisma.PrismaClientKnownRequestError('unique', { code: 'P2002', clientVersion: 'x' }),
     );
@@ -319,7 +382,7 @@ describe('InstallationService', () => {
     mockPrisma.imageHash.findMany.mockResolvedValue([]);
     mockIntegrity.fetchImageBytes.mockResolvedValue(Buffer.alloc(16, 2));
     mockIntegrity.hash.mockReturnValue('ihash-m');
-    mockIntegrity.beforeAfterDiffOk.mockReturnValue(true);
+    mockIntegrity.beforeAfterHamming.mockResolvedValue(40);
 
     const createdRow = {
       id: 'i9', status: 'SUBMITTED', version: 1, capturedAt: null, receivedAt: new Date(),

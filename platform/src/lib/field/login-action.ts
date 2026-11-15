@@ -11,10 +11,12 @@
  * object for client routing.
  */
 
-import { cookies } from 'next/headers';
+import { cookies, headers } from 'next/headers';
+import { clientIpFromHeaders, proxyIdentityHeaders } from '@/lib/client-ip';
 import {
+  ACCESS_COOKIE_MAX_AGE,
   REFRESH_MAX_AGE,
-  accessCookieMaxAge,
+  clearRefreshBackoff,
   sessionCookieOptions,
 } from '@/lib/auth-refresh';
 
@@ -43,9 +45,12 @@ export async function loginAction(
   } | null = null;
 
   try {
+    // Forward the browser's REAL IP (+ the shared secret) so the API's login throttle keys on the
+    // actual client, not this server's address (lib/client-ip.ts).
+    const clientIp = clientIpFromHeaders(await headers());
     const res = await fetch(`${API_URL}/v1/auth/login`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...proxyIdentityHeaders(clientIp) },
       body: JSON.stringify({ email, password, clientId }),
       signal: AbortSignal.timeout(12_000),
     });
@@ -65,8 +70,9 @@ export async function loginAction(
   }
 
   const store = await cookies();
-  store.set('token', accessToken, sessionCookieOptions(accessCookieMaxAge(accessToken)));
+  store.set('token', accessToken, sessionCookieOptions(ACCESS_COOKIE_MAX_AGE)); // outlives the JWT on purpose — see ACCESS_COOKIE_MAX_AGE
   store.set('refresh_token', refreshToken, sessionCookieOptions(REFRESH_MAX_AGE));
+  clearRefreshBackoff(store); // a fresh session must not inherit a stale refresh backoff
 
   return { ok: true, user };
 }

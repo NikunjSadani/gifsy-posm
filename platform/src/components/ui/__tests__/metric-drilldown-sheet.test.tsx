@@ -109,6 +109,37 @@ describe('MetricDrilldownSheet', () => {
     expect(funnel.className).toContain('text-red-700');
   });
 
+  it('tones the status chip from the structured statusTone: an HO overrule reads approved (green), not red', async () => {
+    const base = {
+      town: null, recceId: null, recceDate: null, vendorName: null, elementSummary: null, dimensions: null,
+    };
+    const items: ApprovalRecord[] = [
+      { ...base, id: 'h1', outletCode: 'H1', outletName: 'Shop H1', status: 'AUDIT_REJECTED', statusLabel: 'Audit rejected → HO approved', statusTone: 'approved' },
+      { ...base, id: 'h2', outletCode: 'H2', outletName: 'Shop H2', status: 'AUDIT_REJECTED', statusLabel: 'Audit rejected', statusTone: 'rejected' },
+      { ...base, id: 'h3', outletCode: 'H3', outletName: 'Shop H3', status: 'SUBMITTED', statusLabel: 'Submitted', statusTone: 'info' },
+    ];
+    const fetcher = vi.fn().mockResolvedValue({ success: true, data: { items, byElementType: [], total: 3 } });
+    render(<MetricDrilldownSheet open title="Audited" onClose={() => {}} fetcher={fetcher} />);
+    await screen.findByText('Shop H1');
+    const overrule = screen.getByText('Audit rejected → HO approved');
+    expect(overrule.className).toContain('text-emerald-700');
+    expect(overrule.className).not.toContain('text-red-700');
+    expect(screen.getByText('Audit rejected').className).toContain('text-red-700');
+    expect(screen.getByText('Submitted').className).toContain('text-blue-700');
+  });
+
+  it('legacy rows without statusTone: the overrule label still falls back to green (never red)', async () => {
+    const item: ApprovalRecord = {
+      id: 'l1', outletCode: 'L1', outletName: 'Legacy', town: null, recceId: null, status: 'AUDIT_REJECTED',
+      recceDate: null, vendorName: null, elementSummary: null, dimensions: null,
+      statusLabel: 'Audit rejected → HO approved',
+    };
+    const fetcher = vi.fn().mockResolvedValue({ success: true, data: { items: [item], byElementType: [], total: 1 } });
+    render(<MetricDrilldownSheet open title="Audited" onClose={() => {}} fetcher={fetcher} />);
+    await screen.findByText('Legacy');
+    expect(screen.getByText('Audit rejected → HO approved').className).toContain('text-emerald-700');
+  });
+
   it('omits the funnel badge when the row carries no funnelStage (ASM approval funnel)', async () => {
     render(<MetricDrilldownSheet open title="Recce" onClose={() => {}} fetcher={successFetcher()} onItemHref={href} />);
     await screen.findByText('Shop One');
