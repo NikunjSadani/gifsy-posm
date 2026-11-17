@@ -47,6 +47,8 @@ import {
   X,
 } from 'lucide-react';
 import { SortToggle } from '@/components/field/sort-toggle';
+import { OutletCode } from '@/components/ui/outlet-code';
+import { isProvisionalCode } from '@/lib/provisional-code';
 import {
   fetchAllMyRecces,
   groupRecces,
@@ -436,7 +438,7 @@ function RecceCard({
         <div className="min-w-0">
           <h3 className="truncate text-sm font-bold text-gray-900">{recce.site.name}</h3>
           <p className="mt-0.5 text-xs text-gray-500">
-            <span className="font-mono text-gray-400">{recce.site.code}</span>
+            <OutletCode code={recce.site.code} className="font-mono text-gray-400" />
             {recce.site.town && <span> · {recce.site.town}</span>}
             <span> · {posmLabel}</span>
             <DistanceTag distanceMeters={distanceMeters} noLocation={noLocation} />
@@ -467,14 +469,25 @@ function RecceCard({
               Reason: {asmRejectionReasonText({ reasonCode: recce.rejectionReasonCode, reason: recce.rejectionReason })}
             </p>
           )}
-          <p className="mt-1 text-xs text-gray-500">No further app recce at this outlet — a manual recce is still possible.</p>
-          <Link
-            href={`/field/manual?outletId=${encodeURIComponent(recce.site.code)}`}
-            className="mt-3 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-2xl border-2 border-[var(--brand-primary)] py-3 text-sm font-bold text-[var(--brand-primary)] active:scale-95 transition-transform"
-          >
-            <ClipboardPlus className="h-4 w-4" />
-            Log a manual recce
-          </Link>
+          {isProvisionalCode(recce.site.code) ? (
+            // A provisional walk-in outlet has no real Outlet ID yet: a manual recce from here would
+            // mint a SECOND provisional outlet for the same shop (a silent duplicate). Say so instead.
+            <p className="mt-1 text-xs text-gray-500">
+              No further app recce at this outlet. It is still awaiting its Outlet ID from Head Office — ask
+              Head Office before logging another recce here.
+            </p>
+          ) : (
+            <>
+              <p className="mt-1 text-xs text-gray-500">No further app recce at this outlet — a manual recce is still possible.</p>
+              <Link
+                href={`/field/manual?outletId=${encodeURIComponent(recce.site.code)}`}
+                className="mt-3 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-2xl border-2 border-[var(--brand-primary)] py-3 text-sm font-bold text-[var(--brand-primary)] active:scale-95 transition-transform"
+              >
+                <ClipboardPlus className="h-4 w-4" />
+                Log a manual recce
+              </Link>
+            </>
+          )}
         </>
       )}
 
@@ -558,7 +571,7 @@ function InstallOutletCard({
         <div className="min-w-0">
           <h3 className="truncate text-sm font-bold text-gray-900">{site.name}</h3>
           <p className="mt-0.5 text-xs text-gray-500">
-            <span className="font-mono text-gray-400">{site.code}</span>
+            <OutletCode code={site.code} className="font-mono text-gray-400" />
             {site.town && <span> · {site.town}</span>}
             <span> · {subtitle}</span>
             <DistanceTag distanceMeters={distanceMeters} noLocation={noLocation} />

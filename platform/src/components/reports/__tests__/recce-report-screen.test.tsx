@@ -109,6 +109,35 @@ describe('RecceReportScreen paging + loading', () => {
   }, 15000);
 });
 
+describe('RecceReportScreen — provisional (MAN-) outlet codes', () => {
+  it('renders a MAN- Outlet Code cell as a "Provisional" pill and names its checkbox readably; real codes unchanged', async () => {
+    const MAN = 'MAN-d966530a-d8ac-4c1e-9b1a-1234567890ab';
+    const columns = [
+      { key: 'outletCode', label: 'Outlet Code', group: 'outlet', pinned: true },
+      { key: 'outletName', label: 'Outlet Name', group: 'outlet', pinned: true },
+    ];
+    const rows = [
+      { id: 'r1', outletCode: 'A1', outletName: 'Real Outlet', cells: { outletCode: { t: 'text', v: 'A1' }, outletName: { t: 'text', v: 'Real Outlet' } } },
+      // The API sends the cell already relabelled; the row's raw outletCode stays the MAN- key.
+      { id: 'r2', outletCode: MAN, outletName: 'Walk-in', cells: { outletCode: { t: 'text', v: 'Provisional — Outlet ID pending · ref d966530a' }, outletName: { t: 'text', v: 'Walk-in' } } },
+      { id: 'r3', outletCode: 'MAN-0rphan00-x', outletName: 'Merged walk-in', cells: { outletCode: { t: 'text', v: 'Provisional walk-in (inactive) · ref 0rphan00' }, outletName: { t: 'text', v: 'Merged walk-in' } } },
+    ];
+    fetchOutletReport.mockResolvedValue({ success: true, data: { columns, rows, total: 3, page: 1, limit: 50 } });
+    render(<RecceReportScreen />);
+
+    await screen.findByText('Real Outlet', undefined, { timeout: 10000 });
+    expect(screen.getByText('A1')).toBeInTheDocument();
+    expect(screen.getByText('Provisional')).toBeInTheDocument(); // active walk-in → pill
+    expect(screen.queryByText(MAN)).toBeNull();
+    // An inactive orphan shows the honest text (no Outlet ID is pending for it), not the pill.
+    expect(screen.getByText('Provisional walk-in (inactive) · ref 0rphan00')).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'Select outlet A1 for PPT export' })).toBeInTheDocument();
+    expect(
+      screen.getByRole('checkbox', { name: 'Select outlet Walk-in (Provisional — Outlet ID pending) for PPT export' }),
+    ).toBeInTheDocument();
+  }, 15000);
+});
+
 describe('RecceReportScreen PPT selection cap (20 outlets)', () => {
   it('lets the user pick 20 outlets, then disables the 21st and exports exactly the 20', async () => {
     const rows = Array.from({ length: 21 }, (_, i) => ({ id: `r${i + 1}`, outletCode: `A${i + 1}`, outletName: `Outlet ${i + 1}` }));

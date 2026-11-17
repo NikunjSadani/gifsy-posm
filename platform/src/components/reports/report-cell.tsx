@@ -18,6 +18,7 @@ import { cn } from '@/lib/utils';
 import { MarkupOverlay } from '@/components/ui/markup-overlay';
 import { parseMarkup } from '@/lib/markup';
 import { useImageRetry } from '@/lib/use-image-retry';
+import { thumbSrc } from '@/lib/media-thumb';
 import { reportMediaSrc, gpsMapsUrl, type Cell, type CellTone } from '@/lib/reports/outlet-execution';
 
 /** Chip styling per tone. A tone outside the known set falls back to neutral. */
@@ -47,11 +48,17 @@ function EmptyDash() {
   return <span className="text-gray-300">—</span>;
 }
 
-/** Lazy thumbnail with ONE delayed retry on error (transient 429 / cold start) — see useImageRetry. */
+/**
+ * Lazy thumbnail with ONE delayed retry on error (transient 429 / cold start) — see useImageRetry.
+ * `src` is the FULL view URL (what the lightbox opens); the tile itself requests the cached ≤400 px
+ * `size=thumb` variant (44–56 px cell). The markup overlay uses 0..1 coords, so it is size-independent.
+ */
 function ThumbImg({ src, alt, className }: { src: string; alt: string; className: string }) {
-  const img = useImageRetry(src);
-  // eslint-disable-next-line @next/next/no-img-element -- auth-gated dynamic media stream, not an optimizable static asset
-  return <img src={img.src} alt={alt} loading="lazy" className={className} onError={img.onError} />;
+  const img = useImageRetry(thumbSrc(src));
+  return (
+    // eslint-disable-next-line @next/next/no-img-element -- auth-gated dynamic media stream, not an optimizable static asset
+    <img src={img.src} alt={alt} loading="lazy" decoding="async" className={className} onError={img.onError} />
+  );
 }
 
 export function ReportCell({

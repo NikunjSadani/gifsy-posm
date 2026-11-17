@@ -25,6 +25,8 @@ import { type Site, type SiteStatus, type Vendor, type AdminUser } from '@/lib/a
 import { validateSite, isValid, type FieldErrors } from '@/lib/admin/validation';
 import { formatCoords } from '@/lib/admin/format';
 import { cn } from '@/lib/utils';
+import { OutletCode } from '@/components/ui/outlet-code';
+import { displayOutletCode, isProvisionalCode } from '@/lib/provisional-code';
 
 type Editing = { mode: 'create' } | { mode: 'edit'; site: Site } | null;
 type StatusFilter = 'ALL' | 'ACTIVE' | 'INACTIVE';
@@ -317,7 +319,7 @@ export default function SitesPage() {
   };
 
   const columns: Column<Site>[] = [
-    { key: 'code', header: 'Code', render: (s) => <span className="font-mono text-gray-900">{s.code}</span> },
+    { key: 'code', header: 'Code', render: (s) => <OutletCode code={s.code} className="font-mono text-gray-900" /> },
     {
       key: 'name',
       header: 'Name',
@@ -375,6 +377,11 @@ export default function SitesPage() {
         value={form.code}
         onChange={(e) => setForm((f) => ({ ...f, code: e.target.value }))}
         error={fieldErrors.code}
+        helperText={
+          editing?.mode === 'edit' && isProvisionalCode(editing.site.code)
+            ? 'Provisional walk-in outlet — Head Office assigns the real Outlet ID when approving its recce.'
+            : undefined
+        }
         maxLength={100}
         autoFocus
       />
@@ -759,7 +766,7 @@ export default function SitesPage() {
         open={confirm !== null}
         onOpenChange={(o) => !o && setConfirm(null)}
         title="Deactivate outlet?"
-        description={confirm ? `"${confirm.name}" (${confirm.code}) will be set to INACTIVE. You can reactivate it later.` : undefined}
+        description={confirm ? `"${confirm.name}" (${displayOutletCode(confirm.code)}) will be set to INACTIVE. You can reactivate it later.` : undefined}
         confirmLabel="Deactivate"
         loading={confirmBusy}
         error={confirmError}

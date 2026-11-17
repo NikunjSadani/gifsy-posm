@@ -41,8 +41,17 @@ import {
   type ReportMode,
 } from '@/lib/reports/outlet-execution';
 import { groupOutletColumns, flatColumns } from '@/lib/reports/outlet-columns';
+import { OutletCode } from '@/components/ui/outlet-code';
+import { displayOutletCode, isProvisionalCode } from '@/lib/provisional-code';
 
 const PAGE_SIZE = 50;
+
+/** Accessible name for a row's PPT-select checkbox: the outlet code, or — for a provisional
+ *  manual-recce code — the outlet name + "Provisional — Outlet ID pending" (never the raw uuid). */
+const outletSelectName = (r: { outletCode: string; outletName?: string | null }) =>
+  isProvisionalCode(r.outletCode)
+    ? `${r.outletName ? `${r.outletName} ` : ''}(${displayOutletCode(r.outletCode)})`
+    : r.outletCode;
 
 /** Width (px) of the leading selection (checkbox) column; the pinned columns sit to its right. */
 const SELECT_COL_W = 44;
@@ -384,14 +393,25 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
                         checked={isSelected}
                         disabled={disableSelect}
                         onChange={() => toggleOutlet(r.outletCode)}
-                        title={disableSelect ? `PPT export is limited to ${PPTX_MAX_OUTLETS} outlets` : `Select ${r.outletCode} for PPT export`}
-                        aria-label={`Select outlet ${r.outletCode} for PPT export`}
+                        title={disableSelect ? `PPT export is limited to ${PPTX_MAX_OUTLETS} outlets` : `Select ${outletSelectName(r)} for PPT export`}
+                        aria-label={`Select outlet ${outletSelectName(r)} for PPT export`}
                         className="h-4 w-4 cursor-pointer accent-[var(--brand-primary)] disabled:cursor-not-allowed disabled:opacity-40"
                       />
                     </td>
                     {flat.map((c) => {
                       const pinned = c.pinIndex >= 0;
                       const cell = r.cells[c.column.key] ?? { t: 'empty' as const };
+                      // The Outlet Code column shows a provisional manual-recce code (MAN-<uuid>) as a
+                      // "Provisional" pill (raw code kept in its tooltip), never the bare uuid.
+                      // Keyed off the row's RAW code: the API sends the cell already relabelled (same
+                      // text as the Excel file). An INACTIVE walk-in orphan's cell reads "Provisional
+                      // walk-in (inactive) · ref …" — no ID is pending, so show that text, not the pill.
+                      const provisionalCode =
+                        c.column.key === 'outletCode' &&
+                        isProvisionalCode(r.outletCode) &&
+                        !(cell.t === 'text' && cell.v.includes('(inactive)'))
+                          ? r.outletCode
+                          : null;
                       return (
                         <td
                           key={c.column.key}
@@ -406,14 +426,18 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
                             c.column.key === lastPinnedKey && 'border-r-2 border-r-gray-200',
                             c.groupStart && 'border-l border-l-gray-100',
                           )}
-                          title={pinned && cell.t === 'text' ? cell.v : undefined}
+                          title={pinned && cell.t === 'text' && !provisionalCode ? cell.v : undefined}
                         >
-                          <ReportCell
-                            cell={cell}
-                            label={c.column.label}
-                            outlet={r.outletName || r.outletCode}
-                            onOpenPhoto={(src, alt, markup) => setLightbox({ src, alt, markup })}
-                          />
+                          {provisionalCode ? (
+                            <OutletCode code={provisionalCode} />
+                          ) : (
+                            <ReportCell
+                              cell={cell}
+                              label={c.column.label}
+                              outlet={r.outletName || displayOutletCode(r.outletCode)}
+                              onOpenPhoto={(src, alt, markup) => setLightbox({ src, alt, markup })}
+                            />
+                          )}
                         </td>
                       );
                     })}

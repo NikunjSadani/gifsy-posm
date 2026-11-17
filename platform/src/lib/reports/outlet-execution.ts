@@ -8,6 +8,7 @@
 ─────────────────────────────────────────────────────────────────────────────── */
 
 import { api, type ApiResponse } from '@/lib/api-client';
+import { BLOB_REVOKE_DELAY_MS } from '@/lib/download-file';
 
 /** The visual tone of a status chip (drives its color). */
 export type CellTone = 'approved' | 'pending' | 'rejected' | 'neutral';
@@ -167,8 +168,8 @@ export async function downloadOutletReportXlsx(f: OutletReportFilters = {}): Pro
     document.body.appendChild(a);
     a.click();
     a.remove();
-    // Revoke on the next tick so the click has consumed the URL.
-    setTimeout(() => URL.revokeObjectURL(url), 0);
+    // Revoke LATE: Safari/iOS can fail a blob download whose URL is revoked straight after the click.
+    setTimeout(() => URL.revokeObjectURL(url), BLOB_REVOKE_DELAY_MS);
     return null;
   } catch {
     return 'Could not download the report. Please try again.';
@@ -209,7 +210,7 @@ export async function downloadOutletReportPptx(
     document.body.appendChild(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 0);
+    setTimeout(() => URL.revokeObjectURL(url), BLOB_REVOKE_DELAY_MS);
     return null;
   } catch {
     return 'Could not download the report. Please try again.';

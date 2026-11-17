@@ -30,8 +30,11 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { X, ChevronRight, AlertTriangle, Inbox, Download, Calendar, Ruler, Building2 } from 'lucide-react';
+import { X, ChevronRight, AlertTriangle, Inbox, Download, Calendar, Ruler, Building2, Loader2 } from 'lucide-react';
+import toast from 'react-hot-toast';
 import { Spinner } from '@/components/ui/spinner';
+import { OutletCode } from '@/components/ui/outlet-code';
+import { downloadFile } from '@/lib/download-file';
 import type { ApiResponse } from '@/lib/api-client';
 import type { ApprovalRecord, ElementTypeBreakdown } from '@/lib/review/api';
 
@@ -66,8 +69,8 @@ export interface MetricDrilldownSheetProps {
   onItemHref?: (item: ApprovalRecord) => string | null;
   /**
    * Optional same-origin `.xlsx` URL for the CURRENTLY-drilled set (the full, uncapped export).
-   * When provided, an "Export Excel" button appears in the header and downloads that URL via an
-   * `<a href download>` (edge proxy injects auth) — scoped server-side exactly like the drill-down.
+   * When provided, an "Export Excel" button appears in the header and downloads that URL into a
+   * blob (edge proxy injects auth) with a "Preparing…" state + success/error toast — scoped server-side exactly like the drill-down.
    */
   exportHref?: string | null;
 }
@@ -169,7 +172,7 @@ function RecordRow({ item, href }: { item: ApprovalRecord; href: string | null }
         <div className="flex items-start justify-between gap-2">
           <p className="text-sm font-semibold text-gray-900 truncate">
             {item.outletName}
-            <span className="ml-1.5 text-xs font-normal text-gray-400">{item.outletCode}</span>
+            <OutletCode code={item.outletCode} className="ml-1.5 text-xs font-normal text-gray-400" pillClassName="ml-1.5" />
           </p>
           {/* Status + execution-funnel badges. `flex-wrap` + `justify-end` lets the two chips stack
               under each other at phone width instead of squeezing the outlet name. The funnel chip is
@@ -253,6 +256,20 @@ export function MetricDrilldownSheet({ open, title, targetKey, onClose, fetcher,
   // `items.length < total` (a data shift) so the sentinel can never drive an endless fetch loop.
   const [reachedEnd, setReachedEnd] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
+  // The export in flight, keyed by its URL: "Preparing…" belongs to THAT drilled set only — closing
+  // the sheet and opening another metric mid-download leaves the new metric's button usable.
+  const [exportingHref, setExportingHref] = useState<string | null>(null);
+  const exporting = !!exportHref && exportingHref === exportHref;
+
+  const onExport = async () => {
+    if (!exportHref || exporting) return;
+    const href = exportHref;
+    setExportingHref(href);
+    const err = await downloadFile(href, 'records.xlsx');
+    setExportingHref((cur) => (cur === href ? null : cur));
+    if (err) toast.error(err);
+    else toast.success('Your Excel file is downloading');
+  };
 
   // The drill-target identity the reset effect keys on (stable per target, not the display title).
   const resetKey = targetKey ?? title;
@@ -492,15 +509,17 @@ export function MetricDrilldownSheet({ open, title, targetKey, onClose, fetcher,
             {/* Export the FULL (uncapped) drilled set; scoped server-side like the sheet. Hidden
                 until the first load resolves with at least one record. */}
             {exportHref && !loading && !error && total > 0 && (
-              <a
-                href={exportHref}
-                download
-                className="inline-flex items-center gap-1.5 rounded-xl border border-gray-200 bg-white text-gray-700 text-xs font-semibold px-2.5 py-2 hover:bg-gray-50 active:scale-95 transition-all"
+              <button
+                type="button"
+                onClick={() => void onExport()}
+                disabled={exporting}
+                aria-busy={exporting}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-gray-200 bg-white text-gray-700 text-xs font-semibold px-2.5 py-2 hover:bg-gray-50 active:scale-95 transition-all disabled:opacity-60 disabled:cursor-wait"
                 aria-label="Export these records to Excel"
               >
-                <Download className="h-4 w-4" />
-                <span className="hidden sm:inline">Export Excel</span>
-              </a>
+                {exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+                <span className="hidden sm:inline">{exporting ? 'Preparing…' : 'Export Excel'}</span>
+              </button>
             )}
             <button
               onClick={onClose}

@@ -84,6 +84,19 @@ describe('Field Element Catalogue', () => {
     expect(within(dialog).queryByText('Only at GSB-approved outlets')).not.toBeInTheDocument();
   });
 
+  it('the 96px list card requests the size=thumb variant (lazy, async); the detail sheet keeps the full image', async () => {
+    render(<CataloguePage />);
+    const card = await screen.findByRole('button', { name: 'View Standee' });
+    const cardImg = within(card).getByRole('img', { name: 'Standee' });
+    expect(cardImg).toHaveAttribute('src', `${mediaViewUrl('posm-media/kwality/standee.jpg')}&size=thumb`);
+    expect(cardImg).toHaveAttribute('loading', 'lazy');
+    expect(cardImg).toHaveAttribute('decoding', 'async');
+
+    const { dialog } = await openCard('Standee');
+    const big = within(dialog).getByRole('img', { name: 'Standee' });
+    expect(big.getAttribute('src')).not.toContain('size=');
+  });
+
   it('shows the placeholder (no img) when the element has no image, plus the GSB note', async () => {
     render(<CataloguePage />);
     const { dialog } = await openCard('Glow Sign Board');

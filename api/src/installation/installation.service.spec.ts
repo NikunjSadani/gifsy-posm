@@ -15,7 +15,7 @@ const mockPrisma = {
   auditLog: { create: jest.fn() },
   $transaction: jest.fn(),
 };
-const mockMedia = { recordImageHashes: jest.fn(), computeImageHash: jest.fn() };
+const mockMedia = { recordImageHashes: jest.fn(), computeImageHash: jest.fn(), findClaimedPhotoKeys: jest.fn().mockResolvedValue([]) };
 const mockIntegrity = {
   fetchImageBytes: jest.fn(),
   hash: jest.fn(),
@@ -161,6 +161,33 @@ describe('InstallationService', () => {
     id: 'r1', status: 'APPROVED', hoReviewStatus: 'APPROVED',
     posms: [{ id: 'rp1', photo: { key: 'posm-media/kwality/recce.jpg', geo } }],
     installation: null,
+  });
+
+  // ── Photo-key CLAIM guard ────────────────────────────────────────────────────────
+  it('CLAIM: an install photo key already held by another recce/installation (any vendor/outlet) → 400 naming the photo, no write', async () => {
+    mockPrisma.site.findFirst.mockResolvedValue(activeSite);
+    mockPrisma.recce.findFirst.mockResolvedValue(approvedRecce());
+    mockMedia.findClaimedPhotoKeys.mockResolvedValueOnce([KEY]);
+    await expect(
+      service.create(vendorField, { siteId: 's1', posms: [{ reccePosmId: 'rp1', photo: { key: KEY, geo } }] }),
+    ).rejects.toThrow(
+      new BadRequestException('The photo for Element 1 is already attached to another submission — capture a new photo.'),
+    );
+    // An installation is always NEW (one per recce, no resubmit) → no own rows; its own recce's
+    // photo keys count as claimed too (an install must be a fresh photo, never the recce photo).
+    expect(mockMedia.findClaimedPhotoKeys).toHaveBeenCalledWith('kwality', [KEY], { ownRecceId: undefined });
+    expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('CLAIM: re-using the linked recce\'s OWN photo key as the install photo → refused (400)', async () => {
+    mockPrisma.site.findFirst.mockResolvedValue(activeSite);
+    mockPrisma.recce.findFirst.mockResolvedValue(approvedRecce());
+    const RECCE_KEY = 'posm-media/kwality/recce.jpg';
+    mockMedia.findClaimedPhotoKeys.mockResolvedValueOnce([RECCE_KEY]);
+    await expect(
+      service.create(vendorField, { siteId: 's1', posms: [{ reccePosmId: 'rp1', photo: { key: RECCE_KEY, geo } }] }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(mockPrisma.$transaction).not.toHaveBeenCalled();
   });
 
   // ── B1 fail-CLOSED on unverifiable geo ─────────────────────────────────────────

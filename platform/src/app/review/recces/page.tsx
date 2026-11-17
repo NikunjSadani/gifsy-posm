@@ -310,7 +310,8 @@ export default function ReviewQueuePage() {
         message={
           <>
             You&apos;re about to approve <span className="font-semibold">{selected.size}</span> recce
-            {selected.size === 1 ? '' : 's'}. This unlocks installation for those outlets. Any recce that
+            {selected.size === 1 ? '' : 's'}. This sends {selected.size === 1 ? 'it' : 'them'} to Head Office for review — installation
+            unlocks only after Head Office approves. Any recce that
             was already reviewed or is outside your territory will be skipped.
           </>
         }

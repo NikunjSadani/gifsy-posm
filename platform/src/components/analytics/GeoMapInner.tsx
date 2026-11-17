@@ -16,8 +16,9 @@
  * Enter / Space activate them like a tap.
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MapContainer, TileLayer, Marker, useMap, useMapEvents } from 'react-leaflet';
+import { MapSizeSync } from '@/components/map/map-size-sync';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { stageColor, STAGE_LABELS, type FurthestStage, type GeoPoint } from '@/lib/analytics/api';
@@ -221,19 +222,24 @@ function ClusterLayer({
   }, []);
 
   // Fit every outlet in view once per data set (first load + stage toggle). The resulting moveend
-  // recomputes the visible clusters.
-  useEffect(() => {
+  // recomputes the visible clusters. Also re-run by MapSizeSync when the map first gets a real size
+  // (a fit against a 0-px container picks a useless zoom and leaves the map blank).
+  const fit = useCallback(() => {
     const b = pointsBounds(points);
     if (!b) return;
     const [w, s, e, n] = b;
     if (w === e && s === n) map.setView([s, w], 14);
     else map.fitBounds([[s, w], [n, e]], { padding: [30, 30], maxZoom: 14 });
   }, [points, map]);
+  useEffect(() => {
+    fit();
+  }, [fit]);
 
   const features = useMemo(() => index.getClusters(view.bbox, view.zoom), [index, view]);
 
   return (
     <>
+      <MapSizeSync onBecameVisible={fit} />
       {features.map((f) => {
         const [rawLng, lat] = f.geometry.coordinates;
         // Draw on the world copy in view (a pan across the antimeridian); callbacks keep the real lng.

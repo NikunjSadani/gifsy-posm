@@ -29,6 +29,34 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
+describe('ASM recce queue — bulk approve copy is honest about the HO stage', () => {
+  // API truth: ApprovalService.bulkApprove sets hoReviewStatus PENDING; installation unlocks only on
+  // HO approval (InstallationService requires status APPROVED && hoReviewStatus APPROVED).
+  it('the confirm dialog says the recces go to Head Office, not that installation unlocks', async () => {
+    fetchQueueMock.mockResolvedValue({
+      success: true,
+      data: {
+        items: [{
+          id: 'r1', status: 'SUBMITTED', version: 1,
+          site: { id: 's1', code: 'KW-1', name: 'Outlet 1', town: 'Pune', lat: null, lng: null },
+          submittedBy: null, capturedAt: null, receivedAt: null,
+          integrity: { geoFenceOk: true, distanceMeters: null, captureAccuracy: null, captureLat: null, captureLng: null, duplicatePhoto: false },
+          posms: [],
+        }],
+        total: 1,
+      },
+    });
+    render(<RecceQueuePage />);
+    fireEvent.click(await screen.findByLabelText('Select KW-1 for bulk approval'));
+    fireEvent.click(screen.getByRole('button', { name: /Approve selected/ }));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent(
+      'This sends it to Head Office for review — installation unlocks only after Head Office approves.',
+    );
+    expect(dialog).not.toHaveTextContent(/unlocks installation for those outlets/);
+  });
+});
+
 describe('ASM recce queue — loading/refetch', () => {
   it('Try again shows the spinner (error cleared) and refetches', async () => {
     fetchQueueMock.mockResolvedValueOnce({ success: false, error: 'Queue down' });

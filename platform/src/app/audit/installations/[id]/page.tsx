@@ -28,6 +28,8 @@ import {
   Clock3,
 } from 'lucide-react';
 import { Spinner } from '@/components/ui/spinner';
+import { OutletCode } from '@/components/ui/outlet-code';
+import { displayOutletCode } from '@/lib/provisional-code';
 import { BeforeAfter } from '@/components/audit/before-after';
 import { FarthestFromRecce } from '@/components/audit/distance-pill';
 import { installOutcome, isFinalInstallRejection } from '@/lib/ho-review/api';
@@ -136,7 +138,7 @@ export default function AuditDetailPage({ params }: { params: Promise<{ id: stri
     }
   }
 
-  const siteLabel = item ? `${item.site.name} (${item.site.code})` : 'this installation';
+  const siteLabel = item ? `${item.site.name} (${displayOutletCode(item.site.code)})` : 'this installation';
 
   // The slots whose picked type differs from the current one — the reclassification payload.
   const pendingChanges = useMemo<ReclassifyChange[]>(() => {
@@ -262,7 +264,7 @@ export default function AuditDetailPage({ params }: { params: Promise<{ id: stri
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0">
                 <h1 className="text-lg font-bold text-gray-900">{item.site.name}</h1>
-                <p className="text-xs font-mono text-gray-400">{item.site.code}</p>
+                <p className="text-xs font-mono text-gray-400"><OutletCode code={item.site.code} /></p>
                 {item.site.town && <p className="text-sm text-gray-600 mt-0.5">{item.site.town}</p>}
               </div>
               <GeoBadge geoFenceOk={item.recceGeo.geoFenceOk} />
@@ -419,7 +421,7 @@ export default function AuditDetailPage({ params }: { params: Promise<{ id: stri
           <ConfirmDialog
             open={confirmApprove}
             title="Approve this installation?"
-            message={`This marks ${siteLabel} as AUDIT_APPROVED — the final QA sign-off. This cannot be changed from here.`}
+            message={`This approves the installation at ${siteLabel} — the final QA sign-off. This cannot be changed from here.`}
             confirmLabel="Approve"
             loading={submitting}
             onConfirm={doApprove}

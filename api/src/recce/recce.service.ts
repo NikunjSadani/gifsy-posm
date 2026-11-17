@@ -12,7 +12,7 @@ import {
 import {
   findSitesByOutletCodes, isUniqueViolation, normalizeOutletCode,
 } from '../common/outlet-code';
-import { PosmMediaService } from '../capture/posm-media.service';
+import { PosmMediaService, assertNoClaimedPhotos } from '../capture/posm-media.service';
 import { readMediaValue } from '../capture/visibility-types';
 import { CaptureIntegrityService } from '../capture-integrity/capture-integrity.service';
 import { readPosmCaptureConfig, readGpsAccuracyCapMeters } from '../capture-integrity/posm-config.helper';
@@ -382,7 +382,7 @@ export class RecceService {
       dimensions: p.dimensions,
     }));
 
-    const prepared = await this.prepare(clientId, recce.site, dto.posms);
+    const prepared = await this.prepare(clientId, recce.site, dto.posms, id);
 
     let duplicate = false;
     let updated;
@@ -671,6 +671,8 @@ export class RecceService {
     clientId: string,
     site: { id: string; lat: Prisma.Decimal | null; lng: Prisma.Decimal | null; gsbAllowed?: boolean; settings?: unknown },
     lines: ReccePosmLineDto[],
+    /** The recce being RESUBMITTED (its own rows may keep their keys); undefined for a new recce. */
+    ownRecceId?: string,
   ): Promise<PreparedRecce> {
     const posmTypes = await this.assertPosmTypesInTenant(clientId, lines.map((l) => l.posmTypeId));
     const typeById = new Map(posmTypes.map((p) => [p.id, p]));
@@ -742,6 +744,12 @@ export class RecceService {
       }
       seenKeys.add(key);
     }
+
+    // PHOTO-CLAIM guard: a key already attached to ANOTHER recce (any vendor/outlet, incl. this
+    // vendor's other outlets) or to any installation is refused (400 naming the line). A resubmit
+    // passes its own recce id, so re-using its OWN photos stays allowed. Before any fence/hash/write.
+    const lineKeys = lines.map((l) => readMediaValue(l.photo).key as string);
+    assertNoClaimedPhotos(lineKeys, await this.media.findClaimedPhotoKeys(clientId, lineKeys, { ownRecceId }));
 
     // Per-tenant fence policy (settings-backed).
     const client = await this.prisma.client.findUnique({

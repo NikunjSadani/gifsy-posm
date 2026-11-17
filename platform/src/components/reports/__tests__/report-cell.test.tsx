@@ -25,18 +25,27 @@ describe('ReportCell', () => {
     expect(screen.getByText('Approved')).toBeInTheDocument();
   });
 
-  it('renders a photo thumbnail with the proxied /api src and fires onOpenPhoto on click', () => {
+  it('renders a photo thumbnail (size=thumb variant) and opens the FULL image on click', () => {
     const onOpen = vi.fn();
     const cell: Cell = { t: 'photo', key: 'k1', viewPath: '/media/view?key=k1' };
     // The column label carries an "Image" suffix; the alt collapses it to a single "photo" word.
     render(<ReportCell cell={cell} label="Element 1 Image" onOpenPhoto={onOpen} />);
 
     const img = screen.getByRole('img', { name: 'Element 1 photo' }) as HTMLImageElement;
-    expect(img.getAttribute('src')).toBe('/api/media/view?key=k1');
+    expect(img.getAttribute('src')).toBe('/api/media/view?key=k1&size=thumb');
     expect(img.getAttribute('loading')).toBe('lazy');
+    expect(img.getAttribute('decoding')).toBe('async');
 
     fireEvent.click(screen.getByRole('button', { name: /open element 1 photo/i }));
     expect(onOpen).toHaveBeenCalledWith('/api/media/view?key=k1', 'Element 1 photo');
+  });
+
+  it('a recce photo with markup also uses the thumb variant (overlay coords are 0..1, size-independent)', () => {
+    const markup = { version: 1, shapes: [{ type: 'rect', x: 0.1, y: 0.2, w: 0.3, h: 0.25 }] };
+    render(
+      <ReportCell cell={{ t: 'photo', key: 'r1', viewPath: '/media/view?key=r1', markup }} label="P" onOpenPhoto={noop} />,
+    );
+    expect(screen.getByRole('img', { name: 'P photo' }).getAttribute('src')).toBe('/api/media/view?key=r1&size=thumb');
   });
 
   it('threads the outlet identity into the photo alt/aria (and never doubles "Image photo")', () => {
@@ -102,17 +111,17 @@ describe('ReportCell', () => {
       const img = () => screen.getByRole('img', { name: 'P photo' }) as HTMLImageElement;
       fireEvent.error(img());
       // not immediately — a 429 burst would just fail again
-      expect(img().getAttribute('src')).toBe('/api/media/view?key=k1');
+      expect(img().getAttribute('src')).toBe('/api/media/view?key=k1&size=thumb');
       act(() => {
         vi.advanceTimersByTime(IMAGE_RETRY_DELAY_MS);
       });
-      expect(img().getAttribute('src')).toBe('/api/media/view?key=k1&retry=1');
+      expect(img().getAttribute('src')).toBe('/api/media/view?key=k1&size=thumb&retry=1');
       // a second failure does not loop
       fireEvent.error(img());
       act(() => {
         vi.advanceTimersByTime(IMAGE_RETRY_DELAY_MS * 5);
       });
-      expect(img().getAttribute('src')).toBe('/api/media/view?key=k1&retry=1');
+      expect(img().getAttribute('src')).toBe('/api/media/view?key=k1&size=thumb&retry=1');
       // the lightbox still opens with the canonical src
       fireEvent.click(screen.getByRole('button', { name: /open p photo/i }));
       expect(onOpen).toHaveBeenCalledWith('/api/media/view?key=k1', 'P photo');
@@ -124,7 +133,7 @@ describe('ReportCell', () => {
   it('maps a legacy /v1 view-path onto the /api proxy surface', () => {
     render(<ReportCell cell={{ t: 'photo', key: 'k', viewPath: '/v1/media/view?key=k' }} label="P" onOpenPhoto={noop} />);
     const img = screen.getByRole('img', { name: 'P photo' }) as HTMLImageElement;
-    expect(img.getAttribute('src')).toBe('/api/media/view?key=k');
+    expect(img.getAttribute('src')).toBe('/api/media/view?key=k&size=thumb');
   });
 });
 

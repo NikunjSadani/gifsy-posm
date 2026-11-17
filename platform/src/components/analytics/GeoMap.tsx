@@ -15,6 +15,7 @@
 import { useEffect, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { Loader2, AlertTriangle, MapPinOff, X } from 'lucide-react';
+import { OutletCode } from '@/components/ui/outlet-code';
 import {
   STAGE_ORDER,
   STAGE_COLORS,
@@ -98,7 +99,7 @@ function SiteDetailsCard({
             <div>
               <p className="text-sm font-semibold text-gray-900 truncate">{d.name}</p>
               <p className="text-xs text-gray-500 truncate">
-                {d.code}
+                <OutletCode code={d.code} />
                 {d.town ? ` · ${d.town}` : ''}
               </p>
               {d.vendorName && <p className="text-xs text-gray-500 truncate">Vendor: {d.vendorName}</p>}

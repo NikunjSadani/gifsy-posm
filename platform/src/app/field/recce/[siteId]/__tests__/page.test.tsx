@@ -178,6 +178,21 @@ describe('ReccePage — D6: an ASM rejection is final for the APP flow', () => {
     expect(screen.queryByText('Add second Element')).toBeNull();
   });
 
+  it('a PROVISIONAL (MAN-) outlet: no "Log a manual recce" (would mint a duplicate walk-in) — explains instead', async () => {
+    recceIdValue = null;
+    apiGet.mockImplementation((url: string) => {
+      if (url.startsWith('/api/posm-types')) return Promise.resolve(posmTypes);
+      if (url.startsWith('/api/sites/')) return Promise.resolve({ success: true, data: { gsbAllowed: false, name: 'Walk-in', code: 'MAN-abc' } });
+      if (url.startsWith('/api/recce/for-site/')) return Promise.resolve({ success: true, data: { recce: null, asmRejectedFinal: true } });
+      return Promise.resolve({ success: true, data: { recces: [], total: 0, page: 1, limit: 200 } });
+    });
+    await act(async () => {
+      render(<ReccePage params={Promise.resolve({ siteId: SITE_ID })} />);
+    });
+    expect(await screen.findByTestId('final-manual-recce-provisional')).toHaveTextContent(/awaiting its Outlet ID/);
+    expect(screen.queryByTestId('final-manual-recce')).toBeNull();
+  });
+
   it('?recceId of an ASM-rejected recce (asmRejectedFinal) → final, with the ASM reason, no re-capture', async () => {
     apiGet.mockImplementation((url: string) => {
       if (url.startsWith('/api/posm-types')) return Promise.resolve(posmTypes);

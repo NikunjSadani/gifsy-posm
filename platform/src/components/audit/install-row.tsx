@@ -8,6 +8,7 @@
 import Link from 'next/link';
 import { ChevronRight, Package, User, AlertTriangle, Clock } from 'lucide-react';
 import { MediaImage } from './media-image';
+import { OutletCode } from '@/components/ui/outlet-code';
 import { formatRelativeTime } from '@/lib/utils';
 import { hasIntegrityWarning, type QueueItem } from '@/lib/audit/api';
 
@@ -30,6 +31,7 @@ export function InstallRow({ item }: { item: QueueItem }) {
               photo={c.installPhoto}
               alt={`${c.posmType.name} install thumbnail`}
               className="h-16 w-16 rounded-xl border border-gray-100"
+              thumb
             />
           ))}
           {extra > 0 && (
@@ -43,7 +45,7 @@ export function InstallRow({ item }: { item: QueueItem }) {
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <p className="text-sm font-bold text-gray-900 truncate">{item.site.name}</p>
-            <span className="text-[11px] font-mono text-gray-400 shrink-0">{item.site.code}</span>
+            <OutletCode code={item.site.code} className="text-[11px] font-mono text-gray-400 shrink-0" pillClassName="shrink-0" />
           </div>
           {item.site.town && <p className="text-xs text-gray-500 truncate">{item.site.town}</p>}
 

@@ -38,6 +38,8 @@ import { PhotoViewer } from '@/components/review/photo-viewer';
 import { ConfirmDialog } from '@/components/review/confirm-dialog';
 import { RejectDialog } from '@/components/review/reject-dialog';
 import { Spinner } from '@/components/ui/spinner';
+import { OutletCode } from '@/components/ui/outlet-code';
+import { displayOutletCode } from '@/lib/provisional-code';
 
 export default function RecceDetailPage() {
   const params = useParams<{ id: string }>();
@@ -107,7 +109,9 @@ export default function RecceDetailPage() {
       if (res.status === 409) void load();
       return;
     }
-    toast.success('Recce approved. Installation is unlocked for this outlet.');
+    // ASM approve hands the recce to Head Office (hoReviewStatus PENDING); only HO approval unlocks
+    // installation — so never claim it's unlocked here.
+    toast.success('Recce approved and sent to Head Office for review. Installation unlocks once Head Office approves.');
     router.push('/review/recces');
   };
 
@@ -205,7 +209,7 @@ export default function RecceDetailPage() {
             This recce has already been {approved ? 'approved' : 'rejected'}
           </p>
           <p className="text-sm text-gray-500 mt-1 max-w-md mx-auto">
-            {item ? `${item.site.name} (${item.site.code}) ` : ''}is no longer awaiting review, so it
+            {item ? `${item.site.name} (${displayOutletCode(item.site.code)}) ` : ''}is no longer awaiting review, so it
             can&apos;t be actioned here. Return to the queue to review what&apos;s pending.
           </p>
           <Link
@@ -233,7 +237,7 @@ export default function RecceDetailPage() {
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <h1 className="text-xl font-bold text-gray-900">{item.site.name}</h1>
-              <span className="text-sm font-medium text-gray-400">{item.site.code}</span>
+              <OutletCode code={item.site.code} className="text-sm font-medium text-gray-400" />
               {item.version > 1 && (
                 <span className="text-xs font-semibold text-purple-700 bg-purple-50 border border-purple-200 rounded-full px-2 py-0.5">
                   Recapture v{item.version}
@@ -351,8 +355,9 @@ export default function RecceDetailPage() {
         title="Approve this recce?"
         message={
           <>
-            Approving <span className="font-semibold">{item.site.name}</span> ({item.site.code}) unlocks
-            installation for this outlet. This can&apos;t be undone from here.
+            Approving <span className="font-semibold">{item.site.name}</span> ({displayOutletCode(item.site.code)}) sends it
+            to Head Office for review. Installation unlocks only after Head Office approves. This
+            can&apos;t be undone from here.
           </>
         }
         confirmLabel="Approve"
@@ -364,7 +369,7 @@ export default function RecceDetailPage() {
 
       <RejectDialog
         open={rejectOpen}
-        siteLabel={`${item.site.name} (${item.site.code})`}
+        siteLabel={`${item.site.name} (${displayOutletCode(item.site.code)})`}
         loading={acting}
         onConfirm={(body) => void onReject(body)}
         onCancel={() => setRejectOpen(false)}

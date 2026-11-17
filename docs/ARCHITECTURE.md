@@ -285,7 +285,16 @@ SUBMITTED + NONE recce reads "ASM approval pending"); on the geo map it stays in
 1. `POST /v1/recce/manual` → `status=SUBMITTED, recceMode=MANUAL, hoReviewStatus=PENDING` — **skips ASM
    entirely.** The outlet is resolved-or-created: attach to an existing outlet by Outlet ID (matched
    case-insensitively + trimmed — `k1` attaches to `K1`), create a new one with `code = outletId`, or
-   mint a provisional `MAN-<uuid>` code.
+   mint a provisional `MAN-<uuid>` code. The platform never shows that uuid: every screen renders it via
+   `<OutletCode>` / `displayOutletCode` (`platform/src/lib/provisional-code.ts`) as an amber
+   "Provisional" pill ("Outlet ID pending"; raw code kept in the tooltip). A field "Log a manual recce"
+   link is NOT offered for a provisional outlet (it would mint a second walk-in for the same shop).
+   Server-built output matches (`api/src/common/provisional-code.ts`): the report/Excel Outlet Code cell
+   is `reportOutletCode` → "Provisional — Outlet ID pending · ref <8 chars>" (an INACTIVE orphan left
+   by an HO attach reads "Provisional walk-in (inactive) · ref …"); the row's raw `outletCode` stays
+   the key for selection/PPT; a report Outlet-code search for "provisional" matches `MAN-%`; the ASM
+   reminder email uses `displayOutletCode`; the photo watermark stamps "PROVISIONAL OUTLET". The PPT
+   deck never prints a code.
 2. **HO recce review** `approveManual`: Outlet ID is mandatory (unless the attached outlet already has a
    real code), checked for collisions case-insensitively (409 naming the clash, or attach-to-existing
    when requested; re-confirming the outlet's own code in another case is not a rename); on
@@ -425,8 +434,53 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
 - **`settings`** (floor admin): `GET/PUT /settings/capture` — per-tenant geo-fence config into
   `Client.settings.posmCapture`.
 - **`media`** (all authenticated): `POST /media/upload` (5 MB, magic-byte sniff, stores original bytes,
-  returns instant quality flags), `GET /media/view` (tenant + vendor-fleet-confined; watermark composited
-  on the fly, stored object untouched).
+  returns instant quality flags), `GET /media/view` (tenant + vendor-fleet-confined; stored object
+  untouched). **Renditions — generate once, keep:**
+  - `?size=thumb` → a JPEG, longest side **400 px** (never upscaled; transparency flattened on white;
+    EXIF orientation applied), evidence strip drawn at thumbnail scale and allowed to wrap to **2 lines**
+    with a compact caption (India time to the minute, `27 Aug 2026 03:30 PM IST`) so nothing is clipped.
+    No `size` → the full view (watermarked when the photo has provenance; caption time in India time
+    with seconds, `27 Aug 2026 03:30:00 PM IST` — owner 2026-11-17, replaced the UTC ISO stamp;
+    `formatIst` in `media.controller.ts`, fixed +05:30; the strip wraps to a 2nd line at a ` | ` when the
+    caption doesn't fit, instead of clipping). Any other `size` → **HTTP 400**. List/grid/queue/report thumbnails in the
+    platform request `size=thumb` via `platform/src/lib/media-thumb.ts` `thumbSrc()` (with one
+    `useImageRetry` retry + a failed state); lightboxes / detail / before-after keep the full image and
+    "open photo" callbacks pass the full URL.
+  - Every rendition (thumb, and the watermarked full view) is written once through `StorageService` to
+    `posm-media-derived/<clientId>/<sha256(key)[:32]>/<thumb400|full>-v3-<sha256(caption)[:16]>` and
+    served from there afterwards (`MediaVariantService`). The **caption hash is in the key**, so a
+    pre-submit photo that later gets its caption (or changed provenance) is regenerated — never a stale
+    un-watermarked copy. `RENDER_VERSION` (`v3` — v2: EXIF + 2-line thumb caption; v3: full view may wrap to 2 lines) invalidates all
+    renditions when rendering changes. A full view with no caption (pre-submit / catalogue image / PDF)
+    is the original, never cached. **Superseded renditions are NOT cleaned up** by the app; no bucket
+    lifecycle rule exists for `posm-media-derived/` yet (one is possible/recommended — owner decision).
+  - **Access on every request first:** `PosmMediaService.authorizeView` (key shape + tenant + vendor
+    fleet) runs before any cached byte is served. Derived objects live OUTSIDE `posm-media/`, so they
+    can't be requested as `key=` (404, same as unknown) nor submitted as a capture key. Refused key
+    shapes: empty segments, segments made only of dots/spaces (`..`, `...`, `.. `), backslashes,
+    control characters; the local-disk driver also refuses segments ending in `.`/space (Windows trims
+    them → aliasing). `generateKey` now sanitizes the extension too. Vendor confinement checks EVERY
+    row holding the key (recce + install), so re-using another vendor's key in your own recce does not
+    grant access.
+  - **Bounded generation:** first-time renders run through an in-process two-lane limiter (**2**
+    concurrent per instance; **full views in a HIGH lane** ahead of queued thumbnails; FIFO within a
+    lane) with single-flight de-dup per rendition (jimp is pure-JS: ~1.3–1.8 s to decode a 2–12 MP JPEG
+    on the event loop). Per-render timeout **25 s** (slot freed; the job can't be cancelled and finishes
+    in the background) and queue caps (**200** low / **50** high) → **HTTP 503 + `Retry-After: 5`**; the
+    platform `<img>` retries once after 1.5 s, then shows a failed state.
+  - **Decode-bomb guard (all jimp decode sites — view renditions, upload quality flags, perceptual
+    diff, PPTX export):** width/height are read from the JPEG SOF / PNG IHDR / GIF / BMP header first;
+    over **40 MP** or unreadable → never decoded (view: original served; quality check: all-false flags;
+    PPTX: caption-only slide). jpeg-js also gets `maxResolutionInMP: 40`.
+  - **Failures:** undecodable/refused (webp/corrupt/bomb) → original bytes + a warning log, not cached,
+    and remembered for **10 min** (bounded 1,000-entry negative cache per rendition) so it isn't
+    re-attempted on every view; a cache read/write failure never fails the request (logged).
+  - **Indexed provenance lookup:** photo-key → owning ReccePosm/InstallPosm uses raw
+    `"photo"->>'key' = $1` backed by expression indexes `recce_posms_photo_key_idx` /
+    `install_posms_photo_key_idx` (migration `20261117120000_posm_photo_key_idx`; Prisma's JSON-path
+    filter can't use an index).
+  - The PPTX export reads ORIGINALS via `viewMedia` and downscales itself (unchanged, bar the decode
+    guard; it does NOT apply EXIF orientation); the xlsx export only links to `/api/media/view?key=`.
 - **`manual`** — the ad-hoc survey module (see §11).
 
 ---
@@ -440,14 +494,25 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
 - **Duplicate-photo.** `ImageHash @@unique([clientId, hash])` (SHA-256). On **installation** a reuse is a
   **hard block** (unique-violation → 409, incl. re-using the recce photo's exact bytes). On recce/manual it
   is an **advisory flag** only.
+- **Photo-key claim (one photo, one submission).** At APP recce create, MANUAL recce create (incl.
+  attach-to-existing-outlet), recce resubmit and installation submit, a photo KEY already held by a
+  `recce_posms` row of a DIFFERENT recce, or by ANY `install_posms` row, is a **400** ("The photo for
+  Element N is already attached to another submission — capture a new photo."), shown to the rep as
+  the submit toast. A resubmit may keep its OWN recce's keys; an installation is always new, so even
+  its own recce's photo key is refused. Complements the SHA-256 check (which catches re-UPLOADED
+  bytes, not a re-used key). `PosmMediaService.findClaimedPhotoKeys` (indexed, tenant-pinned).
+  Residual: two concurrent submits of the same key can both pass (no DB unique on the JSON key).
+  Media-view vendor confinement additionally denies a vendor if ANY row holding a key is another
+  vendor's (defence in depth for keys attached before this guard).
 - **Before ≠ after** perceptual SIMILARITY FLAG on install (`beforeAfterDiffOk`): 16×16 aHash, Hamming
   **< 5** of 256 bits → flagged; the auditor/HO detail shows "Looks very similar to the recce photo" (an
   automatic hint, not proof). It **never blocks** a submit (owner 2026-11-15 — the old 32-bit hard block
   falsely rejected genuine same-spot photos 6–22 bits apart). Badge + auditor queue "to check" count share
   `beforeAfterSimilarity()` and only fire when a measured `beforeAfterHamming` exists. Photo reuse is
   hard-blocked only by the exact SHA-256 duplicate hash; capture is camera-only.
-- **Watermark on view** — the stored object is the untouched original; `GET /v1/media/view` composites a
-  watermark per request and confines access to the viewer's tenant + fleet.
+- **Watermark on view** — the stored object is the untouched original; `GET /v1/media/view` serves a
+  watermarked rendition (generated once per photo + caption and cached under `posm-media-derived/`, see
+  §6 `media`) and confines access to the viewer's tenant + fleet on every request.
 - **GSB gate** — an Element with `isGsb=true` may be recced only where `Site.gsbAllowed=true`; enforced in
   the shared `recce.service prepare()` for APP create, MANUAL create, and resubmit. A provisional walk-in
   defaults `gsbAllowed=false`.
@@ -628,7 +693,12 @@ Three environments (local, staging, production) on GCP project `gifsy-posm`, reg
   `20261109120000_site_code_ci_unique`) and `recces_app_one_per_site` (partial unique `WHERE
   "recceMode" = 'APP'`, migration `20261009163819_add_manual_recce`). They are absent from
   `schema.prisma`, so `prisma migrate dev` / `migrate diff` may emit `DROP INDEX` for them — any such
-  statement in a newly generated migration MUST be edited out before it is committed.
+  statement in a newly generated migration MUST be edited out before it is committed. Same for the
+  expression indexes `recce_posms_photo_key_idx` / `install_posms_photo_key_idx` on `(("photo"->>'key'))`
+  (migration `20261117120000_posm_photo_key_idx`; the media-view provenance lookup).
+- **Derived media renditions** live under `posm-media-derived/<clientId>/…` (see §6 `media`). Any future
+  original-media deletion, retention job or bucket lifecycle rule for `posm-media/` MUST also cover
+  `posm-media-derived/` — otherwise watermarked/thumbnail copies of deleted photos would survive.
 - **A red test suite skips the deploy**, so always confirm the serving image SHA from Cloud Run — never a
   branch HEAD.
 

@@ -25,6 +25,7 @@ import {
   ANALYSIS_GRID,
   HASH_GRID,
 } from './image-integrity.helper';
+import * as imageGuard from '../common/image-guard';
 
 // ── Real-image fixtures ──────────────────────────────────────────────────────
 // Every fixture is an ACTUAL encoded PNG (lossless) so the helpers exercise the
@@ -85,6 +86,26 @@ describe('image-integrity.helper (real pixel-domain analysis)', () => {
       await expect(decodeLumaGrid(Buffer.alloc(0))).resolves.toBeNull();
       await expect(decodeLumaGrid(null)).resolves.toBeNull();
       await expect(decodeLumaGrid(undefined)).resolves.toBeNull();
+    });
+
+    it('DECODE-BOMB guard: refuses (null → all-false quality flags) when the header guard refuses, without decoding', async () => {
+      const png = await pngSolid(80, 60, 128, 128, 128);
+      const spy = jest.spyOn(imageGuard, 'decodeRefusal').mockReturnValue('image too large to decode');
+      try {
+        await expect(decodeLumaGrid(png)).resolves.toBeNull();
+        expect(spy).toHaveBeenCalledWith(png);
+        const flags = await computeQualityFlags(png, { duplicate: false, lowAccuracy: false });
+        expect([flags.blur, flags.blank, flags.lowLight, flags.overexposed]).toEqual([false, false, false, false]);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('a PNG header claiming 20000×20000 is refused before decode', async () => {
+      const bomb = await pngSolid(8, 8, 1, 2, 3);
+      bomb.writeUInt32BE(20000, 16);
+      bomb.writeUInt32BE(20000, 20);
+      await expect(decodeLumaGrid(bomb)).resolves.toBeNull();
     });
   });
 

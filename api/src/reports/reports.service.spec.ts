@@ -713,6 +713,12 @@ describe('ReportsService.outletExecution (full-layout contract)', () => {
     expect(where.state).toEqual({ contains: 'MH', mode: 'insensitive' });
     expect(where.vendorId).toBe('v9');
   });
+
+  it('an Outlet code search for "provisional" (what the report SHOWS) finds the MAN- walk-in placeholders', async () => {
+    const { service, fns } = makeService();
+    await service.outletExecution(admin(), { siteCode: 'Provisional' });
+    expect(fns.site.findMany.mock.calls[0][0].where.code).toEqual({ startsWith: 'MAN-' });
+  });
 });
 
 describe('ReportsService.outletExecutionXlsxStream', () => {
@@ -1105,6 +1111,19 @@ describe('ReportsService.buildRecceDeck (slides)', () => {
     expect(deck.slides).toHaveLength(1);
     expect(hasImage(deck.slides[0])).toBe(false);
     expect(hasRectBox(deck.slides[0])).toBe(false); // box rides on the image; no image → no box
+    expect(slideText(deck.slides[0])).toContain('image unavailable');
+  });
+
+  it('DECODE-BOMB guard: a photo whose header claims > 40 MP is never decoded → caption-only slide', async () => {
+    const { service, fns, viewMedia } = makeService();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const bomb: Buffer = await (new Jimp({ width: 8, height: 8, color: 0x112233ff }) as any).getBuffer('image/png');
+    bomb.writeUInt32BE(20000, 16); // IHDR width
+    bomb.writeUInt32BE(20000, 20); // IHDR height
+    viewMedia.mockResolvedValue({ bytes: bomb, contentType: 'image/png', inline: true });
+    fns.site.findMany.mockResolvedValue([pptxSite()]);
+    const deck: any = await service.buildRecceDeck(admin(), 'A8');
+    expect(hasImage(deck.slides[0])).toBe(false);
     expect(slideText(deck.slides[0])).toContain('image unavailable');
   });
 

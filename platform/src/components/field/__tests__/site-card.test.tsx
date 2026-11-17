@@ -25,3 +25,17 @@ describe('SiteCard — D6 badge', () => {
     expect(screen.getByText('Sent back')).toBeInTheDocument();
   });
 });
+
+describe('SiteCard — outlet code', () => {
+  it('shows a real code as-is', () => {
+    render(<SiteCard site={site} onClick={() => {}} />);
+    expect(screen.getByText('S1')).toBeInTheDocument();
+  });
+
+  it('shows a provisional MAN- code as a "Provisional" pill, never the raw uuid', () => {
+    const MAN = 'MAN-d966530a-d8ac-4c1e-9b1a-1234567890ab';
+    render(<SiteCard site={{ ...site, code: MAN }} onClick={() => {}} />);
+    expect(screen.getByText('Provisional')).toBeInTheDocument();
+    expect(screen.queryByText(MAN)).toBeNull();
+  });
+});

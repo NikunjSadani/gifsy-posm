@@ -23,6 +23,7 @@
 
 // The ONE install-outcome predicate (pure function; its module's Prisma import is only for the where forms).
 import { isInstallHoOverruled } from '../common/install-outcome';
+import { reportOutletCode } from '../common/provisional-code';
 
 // ── Column + cell contract (authoritative — the FE builds to this verbatim) ────────────────────
 
@@ -688,7 +689,9 @@ export function buildRecceRow(
     asmId: text(site.asmIdCode),
     rsCode: text(site.rsCode),
     rsName: text(site.rsName),
-    outletCode: text(site.code),
+    // Shown/exported as "Provisional — Outlet ID pending" for a walk-in's MAN-<uuid> placeholder;
+    // the row's raw `outletCode` (below) stays the real key for selection / PPT export.
+    outletCode: text(reportOutletCode(site.code, site.status)),
     outletName: text(site.name),
     nameToPrint: text((recce?.observedOutletName ?? '').trim() || site.name),
     outletStatus: outletStatusCell(site.status),

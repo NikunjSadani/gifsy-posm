@@ -4,6 +4,7 @@ import { useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { X, Navigation, Phone, MapPin, Camera } from 'lucide-react';
 import { StatusChip } from '@/components/field/status-chip';
+import { OutletCode } from '@/components/ui/outlet-code';
 import { directionsUrl, siteCoords, type Site } from '@/lib/field/sites';
 
 /**
@@ -49,7 +50,7 @@ export function SiteSheet({ site, onClose }: { site: Site | null; onClose: () =>
         </button>
 
         <div className="flex items-center gap-2 mb-1">
-          <span className="text-xs font-mono font-semibold text-gray-500">{site.code}</span>
+          <OutletCode code={site.code} className="text-xs font-mono font-semibold text-gray-500" />
           <StatusChip status={site.status} />
         </div>
         <h2 className="text-lg font-bold text-gray-900 leading-tight">{site.name}</h2>

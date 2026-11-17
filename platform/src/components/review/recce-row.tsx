@@ -7,17 +7,24 @@ import { mediaSrc, recceFlags, photoCount } from '@/lib/review/api';
 import { formatRelativeTime } from '@/lib/utils';
 import { cn } from '@/lib/utils';
 import { useImageRetry } from '@/lib/use-image-retry';
+import { thumbSrc } from '@/lib/media-thumb';
+import { OutletCode } from '@/components/ui/outlet-code';
+import { displayOutletCode, isProvisionalCode } from '@/lib/provisional-code';
 
 /** Decorative queue thumbnail with ONE delayed retry on error (see useImageRetry). */
 function QueueThumb({ src }: { src: string }) {
-  const img = useImageRetry(src);
+  // 48 px tile → the cached ≤400 px `size=thumb` variant, never the full-size stream.
+  const img = useImageRetry(thumbSrc(src));
   return (
     // eslint-disable-next-line @next/next/no-img-element
     <img
       src={img.src}
       alt=""
       className="h-12 w-12 rounded-lg object-cover border-2 border-white bg-gray-100"
+      // Lazy + async decode: a 50-row queue holds up to 150 thumbnails (each a /media/view
+      // thumb-variant fetch) — only near-viewport rows may fetch, and decoding stays off the main thread.
       loading="lazy"
+      decoding="async"
       onError={img.onError}
     />
   );
@@ -53,7 +60,9 @@ export function RecceRow({
           type="checkbox"
           checked={selected}
           onChange={() => onToggle(item.id)}
-          aria-label={`Select ${item.site.code} for bulk approval`}
+          // A provisional code reads as the outlet name + "Provisional — Outlet ID pending" (never the
+          // raw MAN-<uuid>), so each row's checkbox stays uniquely named.
+          aria-label={`Select ${isProvisionalCode(item.site.code) ? `${item.site.name} (${displayOutletCode(item.site.code)})` : item.site.code} for bulk approval`}
           className="w-4 h-4 accent-[var(--brand-primary)] cursor-pointer"
         />
       </label>
@@ -73,7 +82,7 @@ export function RecceRow({
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 flex-wrap">
             <p className="text-sm font-semibold text-gray-900 truncate">{item.site.name}</p>
-            <span className="text-xs font-medium text-gray-400">{item.site.code}</span>
+            <OutletCode code={item.site.code} className="text-xs font-medium text-gray-400" />
             {item.version > 1 && (
               <span className="text-[10px] font-semibold text-purple-700 bg-purple-50 border border-purple-200 rounded-full px-1.5 py-px">
                 v{item.version}

@@ -5,7 +5,7 @@ import { Prisma, InstallationStatus, RecceStatus, HoReviewStatus, RecceMode } fr
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { tenantScope, vendorScope } from '../common/tenant-scope';
-import { PosmMediaService } from '../capture/posm-media.service';
+import { PosmMediaService, assertNoClaimedPhotos } from '../capture/posm-media.service';
 import { readMediaValue } from '../capture/visibility-types';
 import { haversineMeters, isValidGeo } from '../capture/geo-fence.helper';
 import { CaptureIntegrityService } from '../capture-integrity/capture-integrity.service';
@@ -269,6 +269,12 @@ export class InstallationService {
         throw new BadRequestException('A photo key does not belong to this tenant.');
       }
     }
+
+    // PHOTO-CLAIM guard: an install photo key already attached to ANY recce (incl. this install's own
+    // recce — the install must be a fresh photo) or any installation is refused (400 naming the line).
+    // An installation is always new (one per recce, no resubmit), so there are no "own" rows to allow.
+    const lineKeys = lines.map((l) => readMediaValue(l.photo).key as string);
+    assertNoClaimedPhotos(lineKeys, await this.media.findClaimedPhotoKeys(clientId, lineKeys, {}));
 
     const client = await this.prisma.client.findUnique({
       where: { id: clientId },

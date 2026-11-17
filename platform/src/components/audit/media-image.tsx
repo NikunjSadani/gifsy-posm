@@ -17,6 +17,7 @@ import { useFocusTrap } from '@/components/audit/use-focus-trap';
 import { MarkupOverlay } from '@/components/ui/markup-overlay';
 import { parseMarkup } from '@/lib/markup';
 import { useImageRetry } from '@/lib/use-image-retry';
+import { thumbSrc } from '@/lib/media-thumb';
 
 export function MediaImage({
   photo,
@@ -25,6 +26,7 @@ export function MediaImage({
   onEnlarge,
   markup,
   fitToWidth = false,
+  thumb = false,
 }: {
   photo: MediaRef | null;
   alt: string;
@@ -44,6 +46,12 @@ export function MediaImage({
    * natural-aspect → aligned columns; a fixed `aspect-*` would mismatch the marked-up one).
    */
   fitToWidth?: boolean;
+  /**
+   * Small list/queue tile (e.g. the 64 px audit-queue thumbnails): the `<img>` requests the cached
+   * ≤400 px `size=thumb` variant instead of the full stream. `onEnlarge` still receives the FULL src.
+   * Off by default — the before/after compare tiles are large and stay full-size.
+   */
+  thumb?: boolean;
 }) {
   const parsedMarkup = parseMarkup(markup);
   const natural = !!parsedMarkup || fitToWidth;
@@ -53,7 +61,7 @@ export function MediaImage({
   const src = photo ? toApiMediaUrl(photo.viewPath) : '';
   // ONE delayed retry on a transient failure (429 burst / cold instance / a 401 about to be healed),
   // then the honest "could not be loaded" state — see useImageRetry.
-  const img = useImageRetry(src);
+  const img = useImageRetry(thumb ? thumbSrc(src) : src);
 
   if (!photo) {
     return (
@@ -100,6 +108,7 @@ export function MediaImage({
         src={img.src}
         alt={alt}
         loading="lazy"
+        decoding="async"
         onLoad={() => setLoaded(true)}
         onError={img.onError}
         className={`${

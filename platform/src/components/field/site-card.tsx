@@ -2,6 +2,7 @@
 
 import { MapPin, ChevronRight } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { OutletCode } from '@/components/ui/outlet-code';
 import { StatusChip } from '@/components/field/status-chip';
 import { formatDistance, type Site } from '@/lib/field/sites';
 import { ASM_REJECTED_FINAL_LABEL, ASM_REJECTED_FINAL_CHIP } from '@/lib/field/recce-api';
@@ -49,7 +50,7 @@ export function SiteCard({
       <div className="min-w-0 flex-1">
         {/* flex-wrap: on a narrow phone the chip drops to its own line instead of squeezing the code. */}
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <span className="text-[11px] font-mono font-semibold text-gray-500 shrink-0">{site.code}</span>
+          <OutletCode code={site.code} className="text-[11px] font-mono font-semibold text-gray-500 shrink-0" pillClassName="shrink-0" />
           <StatusChip status={site.status} />
           {rejected && (
             <span

@@ -14,6 +14,7 @@ import {
   MapPin, User, AlertTriangle, Replace, ChevronRight as Arrow,
 } from 'lucide-react';
 import { Spinner } from '@/components/ui/spinner';
+import { OutletCode } from '@/components/ui/outlet-code';
 import { pageCount } from '@/components/audit/pagination';
 import { fetchHoQueue, kindLabel, type HoQueueItem } from '@/lib/ho-review/api';
 import { reasonLabel } from '@/lib/audit/api';
@@ -178,7 +179,7 @@ export default function HoReviewQueuePage() {
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <p className="text-sm font-bold text-gray-900 truncate">
-                        {item.site.name} <span className="font-mono text-xs text-gray-400">{item.site.code}</span>
+                        {item.site.name} <OutletCode code={item.site.code} className="font-mono text-xs text-gray-400" />
                       </p>
                       {/* Distinguish an element-change (reclassify) item from an audit-reject escalation. */}
                       <span

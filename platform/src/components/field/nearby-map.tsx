@@ -14,8 +14,9 @@
  * simply not plotted.
  */
 
-import { useEffect, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { MapContainer, TileLayer, Marker, Circle, useMap, useMapEvents } from 'react-leaflet';
+import { MapSizeSync } from '@/components/map/map-size-sync';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import {
@@ -61,14 +62,20 @@ function pinIcon(color: string, selected = false): L.DivIcon {
 function FitToRadius({ center, radiusMeters, trigger }: { center: [number, number] | null; radiusMeters: number; trigger: number }) {
   const map = useMap();
   const lastTrigger = useRef<number | null>(null);
-  useEffect(() => {
+  // A square of side 2r around the ring centre = the ring's bounds.
+  const fit = useCallback(() => {
     if (!center || trigger === 0) return; // 0 = no fit requested yet
-    if (lastTrigger.current === trigger) return; // already fitted for this request
-    lastTrigger.current = trigger;
-    // A square of side 2r around the ring centre = the ring's bounds.
     map.fitBounds(L.latLng(center[0], center[1]).toBounds(radiusMeters * 2), { padding: [16, 16] });
   }, [center, radiusMeters, trigger, map]);
-  return null;
+  useEffect(() => {
+    if (!center || trigger === 0) return;
+    if (lastTrigger.current === trigger) return; // already fitted for this request
+    lastTrigger.current = trigger;
+    fit();
+  }, [center, trigger, fit]);
+  // If the map mounted before its box had a size, the fit above was computed against 0 px (max zoom,
+  // off-centre) — redo the requested fit once the box gets a real size.
+  return <MapSizeSync onBecameVisible={fit} />;
 }
 
 /** Reports a USER pan (drag) so the page can cancel a pending automatic fit. */

@@ -19,6 +19,7 @@ import { posmTypesApi, type PosmTypeCreate, type PosmTypeUpdate } from '@/lib/ad
 import type { PosmType, PosmDimensions, PosmMeasurement } from '@/lib/admin/types';
 import { validatePosmType, isValid, type FieldErrors } from '@/lib/admin/validation';
 import { uploadMedia, mediaViewUrl } from '@/lib/field/media-upload';
+import { thumbSrc } from '@/lib/media-thumb';
 
 type Editing = { mode: 'create' } | { mode: 'edit'; posmType: PosmType } | null;
 
@@ -204,7 +205,13 @@ export default function PosmTypesPage() {
       render: (p) =>
         p.imageKey ? (
           // eslint-disable-next-line @next/next/no-img-element -- auth-gated media stream, not a static asset
-          <img src={mediaViewUrl(p.imageKey)} alt="" className="h-9 w-9 rounded object-cover border border-gray-200 bg-gray-50" />
+          <img
+            src={thumbSrc(mediaViewUrl(p.imageKey))}
+            alt=""
+            loading="lazy"
+            decoding="async"
+            className="h-9 w-9 rounded object-cover border border-gray-200 bg-gray-50"
+          />
         ) : (
           <div className="h-9 w-9 rounded bg-gray-100 flex items-center justify-center text-gray-300">
             <ImagePlus className="h-4 w-4" />
@@ -434,8 +441,9 @@ export default function PosmTypesPage() {
             <div className="flex items-start gap-3">
               {/* eslint-disable-next-line @next/next/no-img-element -- auth-gated media stream, not a static asset */}
               <img
-                src={mediaViewUrl(form.imageKey)}
+                src={thumbSrc(mediaViewUrl(form.imageKey))}
                 alt="Element reference"
+                decoding="async"
                 className="h-24 w-24 rounded-lg object-cover border border-gray-200 bg-gray-50"
               />
               <Button

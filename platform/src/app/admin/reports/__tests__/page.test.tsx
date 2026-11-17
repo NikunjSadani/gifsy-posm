@@ -36,6 +36,28 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
+describe('Email reports — no dev-only copy shown to real admins', () => {
+  it('the test-send note is honest (handed to the mailer ≠ delivered) and never mentions local dev', async () => {
+    fetchConfigMock.mockResolvedValue({ success: true, data: CONFIG });
+    fetchPreviewMock.mockResolvedValue({ success: true, data: PREVIEW });
+    render(<AdminReportsPage />);
+    expect(await screen.findByDisplayValue('ops@example.com')).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'A test send hands the digest to the mailer for the saved recipients. A success means it was handed over — not that it reached an inbox.',
+      ),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Send test now/ }));
+    expect(
+      await screen.findByText(
+        'This hands the digest to the mailer for the 1 saved recipient. A success means it was handed over — not that it was delivered.',
+      ),
+    ).toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent(/local dev|log-only/i);
+  });
+});
+
 describe('Email reports — Retry / Refresh', () => {
   it('config Retry shows "Loading settings…" (error cleared) before the refetch lands', async () => {
     fetchConfigMock.mockResolvedValueOnce({ success: false, error: 'Config down' });

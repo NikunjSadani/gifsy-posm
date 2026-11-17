@@ -30,7 +30,7 @@ const manualHit = (rows: Array<Record<string, any>>) => {
 /** Bound values of the n-th raw Outlet-ID query. */
 const rawValues = (n = 0) => mockPrisma.$queryRaw.mock.calls[n][0].values;
 
-const mockMedia = { recordImageHashes: jest.fn(), computeImageHash: jest.fn() };
+const mockMedia = { recordImageHashes: jest.fn(), computeImageHash: jest.fn(), findClaimedPhotoKeys: jest.fn().mockResolvedValue([]) };
 // isLowAccuracy / isClockSkewed use REAL logic so present()'s computed reviewer flags are
 // exercised (B5/B6), not stubbed away.
 const mockIntegrity = {
@@ -1417,4 +1417,95 @@ describe('RecceService', () => {
     expect(mockPrisma.$transaction).not.toHaveBeenCalled();
   });
 
+
+  // ── Photo-key CLAIM guard: a key already held by ANOTHER recce/installation is refused ──────────
+  describe('photo already attached to another submission', () => {
+    const CLAIM_MSG = 'The photo for Element 1 is already attached to another submission — capture a new photo.';
+    const happyCreateMocks = () => {
+      mockPrisma.site.findFirst.mockResolvedValue(activeSite);
+      mockPrisma.recce.findFirst.mockResolvedValue(null);
+      mockPrisma.posmType.findMany.mockResolvedValue([{ id: 'pt1', isActive: true }]);
+      mockPrisma.client.findUnique.mockResolvedValue({ settings: { geoFence: { enabled: false, radiusMeters: 100 } } });
+    };
+
+    it('APP create: a key held by ANOTHER VENDOR\'s recce → 400 naming the photo, no write', async () => {
+      happyCreateMocks();
+      mockMedia.findClaimedPhotoKeys.mockResolvedValueOnce([KEY]); // vendor B's recce row holds it
+      await expect(
+        service.create(vendorField, { siteId: 's1', posms: [line({ lat: 19.0761, lng: 72.8771 })] }),
+      ).rejects.toThrow(new BadRequestException(CLAIM_MSG));
+      // a fresh recce has no own rows → every holder counts
+      expect(mockMedia.findClaimedPhotoKeys).toHaveBeenCalledWith('kwality', [KEY], { ownRecceId: undefined });
+      expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('APP create: a key held by the SAME vendor\'s recce at ANOTHER outlet → also 400', async () => {
+      happyCreateMocks();
+      mockMedia.findClaimedPhotoKeys.mockResolvedValueOnce([KEY]); // same vendor, other outlet — still another submission
+      await expect(
+        service.create(vendorField, { siteId: 's1', posms: [line({ lat: 19.0761, lng: 72.8771 })] }),
+      ).rejects.toThrow(CLAIM_MSG);
+      expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('names the right Element line when only the second photo is claimed', async () => {
+      happyCreateMocks();
+      const two = [line({ lat: 19.0761, lng: 72.8771 }), { ...line({ lat: 19.0761, lng: 72.8771 }), photo: { key: 'posm-media/kwality/p2.jpg', geo: { lat: 19.0761, lng: 72.8771 } } }];
+      mockMedia.findClaimedPhotoKeys.mockResolvedValueOnce(['posm-media/kwality/p2.jpg']);
+      await expect(service.create(vendorField, { siteId: 's1', posms: two })).rejects.toThrow(
+        'The photo for Element 2 is already attached to another submission — capture a new photo.',
+      );
+    });
+
+    it('MANUAL recce (incl. attach-to-outlet): a claimed key → 400, no outlet/recce written', async () => {
+      manualPrepMocks();
+      mockMedia.findClaimedPhotoKeys.mockResolvedValueOnce([KEY]);
+      await expect(
+        service.createManual(vendorField, { outletName: 'New Shop', posms: [line({ lat: 19.0761, lng: 72.8771 })] }),
+      ).rejects.toThrow(CLAIM_MSG);
+      expect(mockMedia.findClaimedPhotoKeys).toHaveBeenCalledWith('kwality', [KEY], { ownRecceId: undefined });
+      expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+    });
+
+    it('RESUBMIT of the SAME recce re-using its OWN keys is allowed (own rows excluded from the lookup)', async () => {
+      mockPrisma.posmType.findMany.mockResolvedValue([{ id: 'pt1', isActive: true }]);
+      mockPrisma.client.findUnique.mockResolvedValue({ settings: { geoFence: { enabled: false, radiusMeters: 100 } } });
+      routeFindFirst({
+        id: 'r1', status: 'REJECTED', version: 2, recceMode: 'APP', hoReviewStatus: 'REJECTED',
+        site: { ...activeSite }, posms: [{ posmTypeId: 'pt1', dimensions: { width: 2, height: 3, unit: 'ft' } }],
+      });
+      const tx = {
+        recce: { findFirst: jest.fn().mockResolvedValue(null), update: jest.fn().mockResolvedValue({
+          id: 'r1', status: 'SUBMITTED', version: 3, receivedAt: new Date(),
+          site: { id: 's1', code: 'S1', name: 'Store', town: 'Mumbai', lat: 19.076, lng: 72.877 },
+          submittedBy: { id: 'u1', name: 'Field' },
+          posms: [{ id: 'rp1', slotNo: 1, posmTypeId: 'pt1', dimensions: {}, photo: { key: KEY }, markup: null, qualityFlags: null, posmType: { id: 'pt1', code: 'PT1', name: 'Board' } }],
+        }) },
+        reccePosm: { deleteMany: jest.fn().mockResolvedValue({ count: 1 }) },
+        auditLog: { create: jest.fn().mockResolvedValue({}) },
+      };
+      mockPrisma.$transaction.mockImplementation(async (cb: any) => cb(tx));
+      mockMedia.recordImageHashes.mockResolvedValue({ dupHashes: [] });
+      mockMedia.findClaimedPhotoKeys.mockResolvedValueOnce([]); // only r1's own rows hold KEY
+
+      await service.resubmit(vendorField, 'r1', { posms: [line({ lat: 19.0761, lng: 72.8771 })] });
+
+      expect(mockMedia.findClaimedPhotoKeys).toHaveBeenCalledWith('kwality', [KEY], { ownRecceId: 'r1' });
+      expect(tx.recce.update).toHaveBeenCalled();
+    });
+
+    it('RESUBMIT with a key held by a DIFFERENT recce → 400, nothing replaced', async () => {
+      mockPrisma.posmType.findMany.mockResolvedValue([{ id: 'pt1', isActive: true }]);
+      mockPrisma.client.findUnique.mockResolvedValue({ settings: { geoFence: { enabled: false, radiusMeters: 100 } } });
+      routeFindFirst({
+        id: 'r1', status: 'REJECTED', version: 2, recceMode: 'APP', hoReviewStatus: 'REJECTED',
+        site: { ...activeSite }, posms: [{ posmTypeId: 'pt1', dimensions: { width: 2, height: 3, unit: 'ft' } }],
+      });
+      mockMedia.findClaimedPhotoKeys.mockResolvedValueOnce([KEY]);
+      await expect(
+        service.resubmit(vendorField, 'r1', { posms: [line({ lat: 19.0761, lng: 72.8771 })] }),
+      ).rejects.toThrow(CLAIM_MSG);
+      expect(mockPrisma.$transaction).not.toHaveBeenCalled();
+    });
+  });
 });

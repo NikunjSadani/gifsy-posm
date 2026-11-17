@@ -25,16 +25,28 @@ import { useFocusTrap } from './use-focus-trap';
 /** The D6 warning shown in the ASM reject dialog. */
 export const ASM_REJECT_FINAL_WARNING =
   'Rejecting is final — no further app recce at this outlet (manual recces are still possible).';
+
+/**
+ * The warning shown when Head Office rejects a recce. Unlike the ASM's, an HO rejection is NOT
+ * final: RecceHoReviewService.reject sets status + hoReviewStatus REJECTED, and RecceService lets
+ * the field re-capture and resubmit exactly that recce (it re-enters HO review as PENDING).
+ */
+export const HO_REJECT_SEND_BACK_WARNING =
+  'The recce goes back to the field team to re-capture and resubmit — it returns to Head-Office review.';
+
 export function RejectDialog({
   open,
   siteLabel,
   loading = false,
+  variant = 'asm',
   onConfirm,
   onCancel,
 }: {
   open: boolean;
   siteLabel?: string;
   loading?: boolean;
+  /** Which review stage is rejecting. 'asm' (default) = final for the app flow; 'ho' = sent back. */
+  variant?: 'asm' | 'ho';
   onConfirm: (body: RejectBody) => void;
   onCancel: () => void;
 }) {
@@ -99,16 +111,26 @@ export function RejectDialog({
         )}
         <div
           role="note"
-          data-testid="reject-final-warning"
-          className="mt-3 flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-sm text-red-800"
+          data-testid={variant === 'ho' ? 'reject-sendback-warning' : 'reject-final-warning'}
+          className={
+            variant === 'ho'
+              ? 'mt-3 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-sm text-amber-900'
+              : 'mt-3 flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-sm text-red-800'
+          }
         >
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
-          <span>
-            <span className="font-semibold">{ASM_REJECT_FINAL_WARNING}</span>
-            <span className="block text-xs text-red-700/80 mt-0.5">
-              The vendor won’t be able to re-capture it or log a new app recce there.
+          {variant === 'ho' ? (
+            <span>
+              <span className="font-semibold">{HO_REJECT_SEND_BACK_WARNING}</span>
             </span>
-          </span>
+          ) : (
+            <span>
+              <span className="font-semibold">{ASM_REJECT_FINAL_WARNING}</span>
+              <span className="block text-xs text-red-700/80 mt-0.5">
+                The vendor won’t be able to re-capture it or log a new app recce there.
+              </span>
+            </span>
+          )}
         </div>
 
         <label htmlFor="reject-reason-code" className="block text-sm font-medium text-gray-700 mt-4 mb-1.5">

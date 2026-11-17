@@ -414,6 +414,22 @@ describe('buildOutletExecutionRows / buildRecceRow — a fully-populated 2-eleme
     expect(Object.keys(rows[0].cells).sort()).toEqual(CURATED_COLUMNS.map((c) => c.key).sort());
   });
 
+  it('a walk-in provisional MAN- code is exported as "Provisional — Outlet ID pending"; the row key stays raw', () => {
+    const s = fullSite();
+    s.code = 'MAN-d966530a-d8ac-4a78-aa13-6ceee222382a';
+    const r = buildOutletExecutionRows(s)[0];
+    expect(r.cells.outletCode).toEqual({ t: 'text', v: 'Provisional — Outlet ID pending · ref d966530a' });
+    expect(r.outletCode).toBe('MAN-d966530a-d8ac-4a78-aa13-6ceee222382a'); // selection / PPT key
+  });
+
+  it('an INACTIVE provisional outlet (orphan after HO attach) never claims an Outlet ID is pending', () => {
+    const s = fullSite();
+    s.code = 'MAN-d966530a-d8ac-4a78-aa13-6ceee222382a';
+    s.status = 'INACTIVE';
+    const r = buildOutletExecutionRows(s)[0];
+    expect(r.cells.outletCode).toEqual({ t: 'text', v: 'Provisional walk-in (inactive) · ref d966530a' });
+  });
+
   it('maps the outlet-master + "Name to be Printed" + upload date + status columns', () => {
     const { cells } = row();
     expect(cells.region).toEqual({ t: 'text', v: 'West' });

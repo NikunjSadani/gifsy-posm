@@ -23,12 +23,13 @@
  */
 
 import { Jimp, defaultFormats } from 'jimp';
+import { applyExifOrientation, decodeRefusal, JPEG_DECODE_OPTS, readJpegExifOrientation } from '../common/image-guard';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Decoder / encoder maps (built once from jimp's bundled default formats)
 // ─────────────────────────────────────────────────────────────────────────────
 
-type JimpImage = ReturnType<typeof Jimp.fromBitmap>;
+export type JimpImage = ReturnType<typeof Jimp.fromBitmap>;
 
 let DECODERS: Map<string, (buffer: Buffer) => Promise<{ data: Buffer; width: number; height: number }>> | null = null;
 function decoders() {
@@ -153,7 +154,7 @@ function drawGlyph(img: JimpImage, ch: string, x0: number, y0: number, scale: nu
  * BOTTOM edge. Font size scales with the image width; the caption is clipped to what fits on
  * one line. Mutates `img` in place.
  */
-export function drawWatermark(img: JimpImage, caption: string): void {
+export function drawWatermark(img: JimpImage, caption: string, opts: { maxLines?: number } = {}): void {
   const W = img.bitmap.width;
   const H = img.bitmap.height;
   if (W < 1 || H < 1) return;
@@ -162,25 +163,80 @@ export function drawWatermark(img: JimpImage, caption: string): void {
   const pad = 2 * scale;
   const charW = (GLYPH_W + 1) * scale; // 1 blank column between glyphs
   const textH = GLYPH_H * scale;
-  const stripH = Math.min(H, textH + 2 * pad);
+  const lineGap = scale;
+
+  const chars = normalizeCaption(caption);
+  const maxChars = Math.max(0, Math.floor((W - 2 * pad) / charW));
+  // Default (1 line) is the original behaviour, clipped to what fits — the full view is unchanged.
+  const lines = (opts.maxLines ?? 1) <= 1 ? [chars.slice(0, maxChars)] : wrapCaption(chars, maxChars, opts.maxLines!);
+
+  const stripH = Math.min(H, lines.length * textH + (lines.length - 1) * lineGap + 2 * pad);
   const y0 = H - stripH;
 
   // semi-opaque black strip (evidence band)
   fillRect(img, 0, y0, W, stripH, 0, 0, 0, 0.55);
 
-  const chars = normalizeCaption(caption);
-  const maxChars = Math.max(0, Math.floor((W - 2 * pad) / charW));
-  let x = pad;
-  const gy = y0 + pad;
-  for (const ch of chars.slice(0, maxChars)) {
-    drawGlyph(img, ch, x, gy, scale);
-    x += charW;
+  lines.forEach((line, n) => {
+    let x = pad;
+    const gy = y0 + pad + n * (textH + lineGap);
+    for (const ch of line) {
+      drawGlyph(img, ch, x, gy, scale);
+      x += charW;
+    }
+  });
+}
+
+/**
+ * Wrap a normalized caption into at most `maxLines` lines of ≤ `maxChars`, breaking at the
+ * ` | ` field separators where possible (a field longer than a line is hard-broken). Whatever
+ * still doesn't fit is clipped from the END of the last line.
+ */
+export function wrapCaption(chars: string, maxChars: number, maxLines: number): string[] {
+  if (maxChars <= 0) return [''];
+  if (chars.length <= maxChars) return [chars];
+  const fields = chars.split(' | ');
+  const lines: string[] = [];
+  let cur = '';
+  for (const f of fields) {
+    const next = cur ? `${cur} | ${f}` : f;
+    if (next.length <= maxChars) { cur = next; continue; }
+    if (cur) lines.push(cur);
+    let rest = f;
+    while (rest.length > maxChars) { lines.push(rest.slice(0, maxChars)); rest = rest.slice(maxChars); }
+    cur = rest;
   }
+  if (cur) lines.push(cur);
+  return lines.slice(0, Math.max(1, maxLines));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Public: decode → watermark → re-encode (same image type), on the fly
 // ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Decode `bytes` via the sniffed format's jimp decoder (no `Jimp.read` / file-type hop), UPRIGHT:
+ * a JPEG's EXIF Orientation is applied to the bitmap (the raw decoder path skips jimp's auto-rotate,
+ * and the re-encode drops EXIF, so without this a portrait phone JPEG would render sideways).
+ * Returns `null` for anything not decodable (non-image / webp / PDF / empty) or REFUSED by the
+ * decode-bomb guard (header dims > MAX_DECODE_MEGAPIXELS / unreadable — checked before any decode).
+ * May throw on a corrupt body — callers wrap it.
+ */
+export async function decodeImage(bytes: Buffer): Promise<{ img: JimpImage; mime: string } | null> {
+  const mime = sniffImageMime(bytes);
+  if (!mime) return null;
+  const decode = decoders().get(mime) as
+    | ((b: Buffer, o?: unknown) => Promise<{ data: Buffer; width: number; height: number }>)
+    | undefined;
+  if (!decode) return null;
+  if (decodeRefusal(bytes)) return null;
+  const bitmap = await decode(bytes, mime === 'image/jpeg' ? JPEG_DECODE_OPTS : undefined);
+  if (mime === 'image/jpeg') {
+    const bmp = { data: Buffer.from(bitmap.data.buffer, bitmap.data.byteOffset, bitmap.data.byteLength), width: bitmap.width, height: bitmap.height };
+    applyExifOrientation(bmp, readJpegExifOrientation(bytes));
+    return { img: Jimp.fromBitmap(bmp), mime };
+  }
+  return { img: Jimp.fromBitmap(bitmap), mime };
+}
 
 /**
  * Decode `bytes`, composite `caption`, and re-encode to the SAME image type. Returns the
@@ -190,13 +246,12 @@ export function drawWatermark(img: JimpImage, caption: string): void {
  */
 export async function watermarkImage(bytes: Buffer, caption: string): Promise<Buffer | null> {
   try {
-    const mime = sniffImageMime(bytes);
-    if (!mime) return null;
-    const decode = decoders().get(mime);
-    if (!decode) return null;
-    const bitmap = await decode(bytes);
-    const img = Jimp.fromBitmap(bitmap);
-    drawWatermark(img, caption);
+    const decoded = await decodeImage(bytes);
+    if (!decoded) return null;
+    const { img, mime } = decoded;
+    // Up to 2 lines: a caption that fits stays one line (unchanged look); a longer one (e.g. the
+    // India-time stamp on a ~1280 px photo) wraps at a ` | ` instead of clipping the time zone.
+    drawWatermark(img, caption, { maxLines: 2 });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     return await (img as any).getBuffer(mime);
   } catch {

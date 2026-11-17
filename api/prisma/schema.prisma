@@ -294,7 +294,7 @@ model PosmType {
 
 enum RecceStatus {
   SUBMITTED
-  APPROVED // ASM approved → unlocks installation
+  APPROVED // ASM approved → goes to HO review (installation needs hoReviewStatus APPROVED too)
   REJECTED
 }
 

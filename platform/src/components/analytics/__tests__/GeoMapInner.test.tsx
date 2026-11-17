@@ -16,6 +16,7 @@ const fakeMap = {
   setView: vi.fn(),
   fitBounds: vi.fn(),
   getContainer: () => document.body,
+  invalidateSize: vi.fn(),
 };
 
 type Handlers = Record<string, (e?: unknown) => void> | undefined;

@@ -6,6 +6,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { Msg91Service } from '../notifications/msg91.service';
 import { PosmMediaService } from '../capture/posm-media.service';
 import { sniffImageMime } from '../media/watermark.util';
+import { decodeRefusal, JPEG_DECODE_OPTS } from '../common/image-guard';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import {
   DEFAULT_SLIDE_LAYOUT,
@@ -28,6 +29,7 @@ import { ListOutletReportDto } from './dto/list-outlet-report.dto';
 import { tenantScope, vendorScope } from '../common/tenant-scope';
 import { ASM_REJECTED_WHERE } from '../common/asm-rejected';
 import { findSitesByOutletCodes, outletCodeKey, sameOutletCode } from '../common/outlet-code';
+import { displayOutletCode, PROVISIONAL_CODE_PREFIX } from '../common/provisional-code';
 import { streamXlsx, type HyperlinkCell } from '../common/xlsx';
 import type { Readable } from 'node:stream';
 import {
@@ -433,7 +435,7 @@ export class ReportsService {
           let g = byAsm.get(key);
           if (!g) { g = { email: asm.email, name: asm.name, ids: [], items: [] }; byAsm.set(key, g); }
           g.ids.push(r.id);
-          g.items.push({ label: `${r.site.name} (${r.site.code})${r.site.town ? ` — ${r.site.town}` : ''}`, days, hours });
+          g.items.push({ label: `${r.site.name} (${displayOutletCode(r.site.code)})${r.site.town ? ` — ${r.site.town}` : ''}`, days, hours });
         }
 
         // Idempotency window = the reminder-INTERVAL bucket (epoch-aligned), NOT the hour. Keying the
@@ -798,7 +800,13 @@ export class ReportsService {
     const where: Prisma.SiteWhereInput = {};
     const scope = tenantScope(user);
     if (scope !== undefined) where.clientId = scope;
-    if (q.siteCode) where.code = { contains: q.siteCode, mode: 'insensitive' };
+    if (q.siteCode) {
+      // The report shows walk-in placeholders as "Provisional — …", so typing "provisional" (what the
+      // user SEES) finds them — they're stored as `MAN-<uuid>`. Anything else matches the raw code.
+      where.code = /^\s*provisional/i.test(q.siteCode)
+        ? { startsWith: PROVISIONAL_CODE_PREFIX }
+        : { contains: q.siteCode, mode: 'insensitive' };
+    }
     if (q.town) where.town = { contains: q.town, mode: 'insensitive' };
     if (q.region) where.region = { contains: q.region, mode: 'insensitive' };
     if (q.state) where.state = { contains: q.state, mode: 'insensitive' };
@@ -1187,7 +1195,16 @@ export class ReportsService {
       if (!mime) return null;
       const decode = pptxDecoders().get(mime);
       if (!decode) return null;
-      const bitmap = await decode(bytes);
+      // Decode-bomb guard (header dims > cap / unreadable) → caption-only element, never decoded.
+      const refusal = decodeRefusal(bytes);
+      if (refusal) {
+        this.logger.warn(`pptx: skipping photo ${key} — ${refusal}`);
+        return null;
+      }
+      const bitmap = await (decode as (b: Buffer, o?: unknown) => Promise<{ data: Buffer; width: number; height: number }>)(
+        bytes,
+        mime === 'image/jpeg' ? JPEG_DECODE_OPTS : undefined,
+      );
       const img = Jimp.fromBitmap(bitmap);
       const natW = img.bitmap.width;
       const natH = img.bitmap.height;

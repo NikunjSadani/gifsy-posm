@@ -406,7 +406,7 @@ export default function NearbyPage() {
           {cappedNote && <p className="text-[11px] text-amber-700 mt-0.5">{cappedNote}</p>}
           {showOutside && (
             <Link href="/field/work" className="mt-0.5 block text-[11px] font-semibold text-[var(--brand-primary)] underline">
-              +{outside} more ready to install farther away — see My Work
+              +{outside} more ready to install farther away — see the Installation tab
             </Link>
           )}
           {loadError && lastGood && (

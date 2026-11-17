@@ -15,6 +15,7 @@ import { api } from '@/lib/api-client';
 import { Spinner } from '@/components/ui/spinner';
 import { Modal } from '@/components/ui/modal';
 import { mediaViewUrl } from '@/lib/field/media-upload';
+import { thumbSrc } from '@/lib/media-thumb';
 import { cn } from '@/lib/utils';
 
 /**
@@ -45,11 +46,14 @@ function ElementImage({
   className,
   iconClassName,
   placeholderLabel,
+  thumb = false,
 }: {
   item: CatalogueItem;
   className?: string;
   iconClassName?: string;
   placeholderLabel?: string;
+  /** List card (96 px): request the cached ≤400 px `size=thumb` variant, lazily. The detail sheet stays full. */
+  thumb?: boolean;
 }) {
   const [failed, setFailed] = useState(false);
   if (!item.imageKey || failed) {
@@ -60,9 +64,20 @@ function ElementImage({
       </div>
     );
   }
-  return (
+  const full = mediaViewUrl(item.imageKey);
+  return thumb ? (
     // eslint-disable-next-line @next/next/no-img-element -- auth-gated media stream, not a static asset
-    <img src={mediaViewUrl(item.imageKey)} alt={item.name} className={className} onError={() => setFailed(true)} />
+    <img
+      src={thumbSrc(full)}
+      alt={item.name}
+      className={className}
+      loading="lazy"
+      decoding="async"
+      onError={() => setFailed(true)}
+    />
+  ) : (
+    // eslint-disable-next-line @next/next/no-img-element -- auth-gated media stream, not a static asset
+    <img src={full} alt={item.name} className={className} onError={() => setFailed(true)} />
   );
 }
 
@@ -151,7 +166,7 @@ export default function CataloguePage() {
                 className="w-full text-left bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden flex hover:bg-gray-50 active:bg-gray-100 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)] focus-visible:ring-offset-2"
               >
                 <div className="h-24 w-24 shrink-0 bg-gray-50 flex items-center justify-center">
-                  <ElementImage key={p.imageKey ?? 'none'} item={p} className="h-full w-full object-cover" iconClassName="h-7 w-7 text-gray-300" />
+                  <ElementImage key={p.imageKey ?? 'none'} item={p} className="h-full w-full object-cover" iconClassName="h-7 w-7 text-gray-300" thumb />
                 </div>
                 <div className="flex-1 min-w-0 px-4 py-3 flex flex-col justify-center">
                   <p className="font-semibold text-gray-900 truncate">{p.name}</p>

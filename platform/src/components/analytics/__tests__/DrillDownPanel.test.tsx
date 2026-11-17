@@ -68,6 +68,28 @@ describe('DrillDownPanel paging + loading', () => {
   });
 });
 
+describe('DrillDownPanel — record thumbnails', () => {
+  it('each 64px record thumbnail requests the size=thumb variant, lazy + async-decoded', async () => {
+    fetchRecordsMock.mockResolvedValueOnce({
+      success: true,
+      data: {
+        items: [
+          {
+            id: 'r1', siteCode: 'S1', siteName: 'Shop 1', vendorName: 'V', status: 'APPROVED',
+            capturedAt: null, geoFenceOk: true, photos: ['/v1/media/view?key=a%2Fb.jpg', '/v1/media/view?key=c'],
+          },
+        ],
+        total: 1,
+      },
+    });
+    render(<DrillDownPanel target={T1} onClose={vi.fn()} />);
+    const img = await screen.findByRole('img', { name: 'Capture' });
+    expect(img.getAttribute('src')).toBe('/api/media/view?key=a%2Fb.jpg&size=thumb');
+    expect(img).toHaveAttribute('loading', 'lazy');
+    expect(img).toHaveAttribute('decoding', 'async');
+  });
+});
+
 describe('DrillDownPanel — out-of-order responses', () => {
   it('a slow earlier request landing after a newer one is dropped', async () => {
     let resolveSlow!: (v: unknown) => void;

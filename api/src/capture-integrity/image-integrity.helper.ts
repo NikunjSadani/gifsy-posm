@@ -38,6 +38,7 @@
  */
 
 import { Jimp, defaultFormats } from 'jimp';
+import { decodeRefusal, JPEG_DECODE_OPTS } from '../common/image-guard';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Tunable thresholds (single source of truth; imported by the service + specs)
@@ -157,7 +158,12 @@ export async function decodeLumaGrid(
     const mime = sniffMime(buffer);
     const decode = mime ? decoders().get(mime) : undefined;
     if (!decode) return null; // unknown / non-image format → unverifiable
-    const bitmap = await decode(buffer);
+    // Decode-bomb guard: header dimensions over the cap (or unreadable) → unverifiable, never decoded.
+    if (decodeRefusal(buffer)) return null;
+    const bitmap = await (decode as (b: Buffer, o?: unknown) => Promise<{ data: Buffer; width: number; height: number }>)(
+      buffer,
+      mime === 'image/jpeg' ? JPEG_DECODE_OPTS : undefined,
+    );
     const img = Jimp.fromBitmap(bitmap);
     img.resize({ w: grid, h: grid });
     const { data, width, height } = img.bitmap;

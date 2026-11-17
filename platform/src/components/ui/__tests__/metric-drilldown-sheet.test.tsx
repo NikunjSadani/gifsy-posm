@@ -68,6 +68,18 @@ describe('MetricDrilldownSheet', () => {
     expect(screen.getByText('2 records')).toBeInTheDocument();
   });
 
+  it('shows a provisional MAN- outlet code as a "Provisional" pill, never the raw uuid', async () => {
+    const MAN = 'MAN-d966530a-d8ac-4c1e-9b1a-1234567890ab';
+    const fetcher = vi.fn().mockResolvedValue({
+      success: true,
+      data: { ...PAGE, items: [{ ...ITEMS[0], outletCode: MAN }], total: 1 },
+    });
+    render(<MetricDrilldownSheet open title="Recce" onClose={() => {}} fetcher={fetcher} onItemHref={href} />);
+    expect(await screen.findByText('Shop One')).toBeInTheDocument();
+    expect(screen.getByText('Provisional')).toBeInTheDocument();
+    expect(screen.queryByText(MAN)).toBeNull();
+  });
+
   it('renders the enriched per-record detail: vendor, capture date, elements and W×H', async () => {
     render(<MetricDrilldownSheet open title="Recce" onClose={() => {}} fetcher={successFetcher()} onItemHref={href} />);
     await screen.findByText('Shop One');
@@ -160,9 +172,44 @@ describe('MetricDrilldownSheet', () => {
       />,
     );
     await screen.findByText('Shop One');
-    const link = screen.getByRole('link', { name: /export these records to excel/i });
-    expect(link).toHaveAttribute('href', '/api/analytics/drilldown.xlsx?metric=recce');
-    expect(link).toHaveAttribute('download');
+    expect(screen.getByRole('button', { name: /export these records to excel/i })).toBeEnabled();
+  });
+
+  it('Export fetches the exportHref and toasts success; a failure toasts the error (never silent)', async () => {
+    const toastMod = await import('react-hot-toast');
+    const ok = vi.spyOn(toastMod.default, 'success').mockImplementation(() => '');
+    const bad = vi.spyOn(toastMod.default, 'error').mockImplementation(() => '');
+    const created = vi.fn(() => 'blob:x');
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = created;
+    URL.revokeObjectURL = vi.fn();
+    // jsdom can't navigate to a blob: URL — record the save click instead.
+    const saveClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(new Blob(['x']), { status: 200, headers: { 'content-disposition': 'attachment; filename="r.xlsx"' } }))
+      .mockResolvedValueOnce(new Response('no', { status: 500 }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(
+      <MetricDrilldownSheet open title="Recce" onClose={() => {}} fetcher={successFetcher()} exportHref="/api/analytics/drilldown.xlsx?metric=recce" />,
+    );
+    await screen.findByText('Shop One');
+    const btn = screen.getByRole('button', { name: /export these records to excel/i });
+    fireEvent.click(btn);
+    await waitFor(() => expect(ok).toHaveBeenCalledWith('Your Excel file is downloading'));
+    expect(fetchMock).toHaveBeenCalledWith('/api/analytics/drilldown.xlsx?metric=recce', expect.objectContaining({ credentials: 'include' }));
+    expect(created).toHaveBeenCalled();
+    expect(saveClick).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(btn).toBeEnabled());
+    fireEvent.click(btn);
+    await waitFor(() => expect(bad).toHaveBeenCalledWith('Download failed (500). Please try again.'));
+    vi.unstubAllGlobals();
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+    ok.mockRestore();
+    bad.mockRestore();
+    saveClick.mockRestore();
   });
 
   it('hides the Export button when there are no records', async () => {
@@ -171,7 +218,7 @@ describe('MetricDrilldownSheet', () => {
       <MetricDrilldownSheet open title="Installed" onClose={() => {}} fetcher={fetcher} exportHref="/api/analytics/drilldown.xlsx?metric=installed" />,
     );
     await screen.findByText('No records');
-    expect(screen.queryByRole('link', { name: /export these records to excel/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /export these records to excel/i })).toBeNull();
   });
 
   it('renders the byElementType breakdown above the list', async () => {

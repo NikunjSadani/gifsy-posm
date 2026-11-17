@@ -412,7 +412,7 @@ describe('Nearby — honest per-tab counts, errors, and empty state', () => {
     fireEvent.click(screen.getByRole('tab', { name: 'Install' }));
     expect(screen.getByText('1 ready to install within 2 km')).toBeInTheDocument();
     expect(screen.queryByText(/Showing the/)).toBeNull();
-    expect(screen.getByRole('link', { name: /\+3 more ready to install farther away — see My Work/ }))
+    expect(screen.getByRole('link', { name: /\+3 more ready to install farther away — see the Installation tab/ }))
       .toHaveAttribute('href', '/field/work');
   });
 

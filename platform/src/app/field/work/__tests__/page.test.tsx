@@ -247,6 +247,20 @@ describe('MyWorkPage — App recce rejected by ASM (final)', () => {
     expect(screen.queryByText('App Rejected Outlet')).toBeNull();
   });
 
+  it('a final reject at a PROVISIONAL (MAN-) outlet offers no manual-recce link (would duplicate the walk-in)', async () => {
+    const provFinal = { ...APP_FINAL, id: 'r-prov', site: { id: 'site-prov', code: 'MAN-abc', name: 'Walk-in Shop', town: null } };
+    apiGet.mockImplementation((url: string) => {
+      const recces = url.includes('recceMode=MANUAL') ? [] : [provFinal];
+      return Promise.resolve({ success: true, data: { recces, total: recces.length, page: 1, limit: 200 } });
+    });
+    await act(async () => {
+      render(<MyWorkPage />);
+    });
+    expect(await screen.findByText('Walk-in Shop')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /Log a manual recce/ })).toBeNull();
+    expect(screen.getByText(/awaiting its Outlet ID from Head Office/)).toBeInTheDocument();
+  });
+
   it('shows the ASM free-text note when there is no reason code', async () => {
     apiGet.mockImplementation((url: string) => {
       const recces = url.includes('recceMode=MANUAL') ? [] : [{ ...APP_FINAL, rejectionReasonCode: null, rejectionReason: 'Shop closed down' }];

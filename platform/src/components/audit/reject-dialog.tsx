@@ -88,8 +88,8 @@ export function RejectDialog({
           <div className="min-w-0">
             <h2 className="text-base font-bold text-gray-900">Reject installation</h2>
             <p className="text-sm text-gray-600 mt-1">
-              This sends <span className="font-semibold">{siteLabel}</span> back as AUDIT_REJECTED.
-              Pick a reason.
+              This rejects the installation at <span className="font-semibold">{siteLabel}</span> and
+              sends it to Head Office for the final decision. Pick a reason.
             </p>
           </div>
         </div>

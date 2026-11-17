@@ -24,6 +24,8 @@ import {
   type AnalyticsRecord,
   type AnalyticsStage,
 } from '@/lib/analytics/api';
+import { thumbSrc } from '@/lib/media-thumb';
+import { OutletCode } from '@/components/ui/outlet-code';
 
 const PAGE_SIZE = 10;
 
@@ -38,7 +40,8 @@ export interface DrillTarget {
 function Thumb({ viewPath }: { viewPath: string }) {
   const [errored, setErrored] = useState(false);
   const [loaded, setLoaded] = useState(false);
-  const src = toAnalyticsMediaUrl(viewPath);
+  // 64 px tile → the cached ≤400 px `size=thumb` variant (the panel has no full-size viewer).
+  const src = thumbSrc(toAnalyticsMediaUrl(viewPath));
 
   if (errored) {
     return (
@@ -59,6 +62,7 @@ function Thumb({ viewPath }: { viewPath: string }) {
         src={src}
         alt="Capture"
         loading="lazy"
+        decoding="async"
         onLoad={() => setLoaded(true)}
         onError={() => setErrored(true)}
         className={`h-full w-full object-cover transition-opacity ${loaded ? 'opacity-100' : 'opacity-0'}`}
@@ -86,7 +90,7 @@ function RecordRow({ r }: { r: AnalyticsRecord }) {
       )}
       <div className="min-w-0 flex-1">
         <p className="text-sm font-semibold text-gray-900 truncate">
-          {r.siteName} <span className="ml-1 text-xs font-normal text-gray-400">{r.siteCode}</span>
+          {r.siteName} <OutletCode code={r.siteCode} className="ml-1 text-xs font-normal text-gray-400" pillClassName="ml-1" />
         </p>
         <p className="text-xs text-gray-500 truncate">{r.vendorName}</p>
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">

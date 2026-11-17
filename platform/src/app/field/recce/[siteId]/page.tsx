@@ -50,6 +50,8 @@ import {
   type RecceDetail,
 } from '@/lib/field/recce-api';
 import { fetchSite } from '@/lib/field/sites';
+import { OutletCode } from '@/components/ui/outlet-code';
+import { isProvisionalCode } from '@/lib/provisional-code';
 import { gatePosmTypesByGsb, isGsbHiddenForOutlet } from '@/lib/field/posm-gate';
 
 interface PosmTypeApi {
@@ -398,7 +400,7 @@ function ReccePageInner({ params }: { params: Promise<{ siteId: string }> }) {
       </h1>
       {outlet && (
         <p className="mt-1 text-sm text-gray-500">
-          {outlet.name} <span className="font-mono text-gray-400">· {outlet.code}</span>
+          {outlet.name} <span className="font-mono text-gray-400">· <OutletCode code={outlet.code} /></span>
         </p>
       )}
       {mode !== 'final' && (
@@ -450,13 +452,19 @@ function ReccePageInner({ params }: { params: Promise<{ siteId: string }> }) {
       )}
 
       {/* D6 is APP-only: a manual recce at this outlet is still allowed — keep that path open. */}
-      {mode === 'final' && !ctxLoading && (
+      {/* A provisional walk-in outlet has no real Outlet ID yet: a manual recce from here would mint a
+          SECOND provisional outlet for the same shop (a silent duplicate) — say so instead. */}
+      {mode === 'final' && !ctxLoading && isProvisionalCode(outlet?.code) && (
+        <p data-testid="final-manual-recce-provisional" className="mt-4 text-xs text-gray-500">
+          This outlet is still awaiting its Outlet ID from Head Office — ask Head Office before logging
+          another recce here.
+        </p>
+      )}
+      {mode === 'final' && !ctxLoading && !isProvisionalCode(outlet?.code) && (
         <button
           type="button"
           // Pass the outlet's code so the manual form prefills + attaches without retyping.
-          onClick={() =>
-            router.push(outlet?.code ? `/field/manual?outletId=${encodeURIComponent(outlet.code)}` : '/field/manual')
-          }
+          onClick={() => router.push(outlet?.code ? `/field/manual?outletId=${encodeURIComponent(outlet.code)}` : '/field/manual')}
           data-testid="final-manual-recce"
           className="mt-4 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-2xl border-2 border-[var(--brand-primary)] py-3 text-sm font-bold text-[var(--brand-primary)] active:scale-95 transition-transform"
         >

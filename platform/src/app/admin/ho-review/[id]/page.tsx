@@ -17,6 +17,8 @@ import Link from 'next/link';
 import toast from 'react-hot-toast';
 import { ArrowLeft, CheckCircle2, XCircle, MapPin, User, Clock, Camera, AlertTriangle, Replace } from 'lucide-react';
 import { Spinner } from '@/components/ui/spinner';
+import { OutletCode } from '@/components/ui/outlet-code';
+import { displayOutletCode } from '@/lib/provisional-code';
 import { BeforeAfter } from '@/components/audit/before-after';
 import { GeoBadge } from '@/components/audit/geo-badge';
 import { ConfirmDialog } from '@/components/audit/confirm-dialog';
@@ -91,7 +93,7 @@ export default function HoReviewDetailPage({ params }: { params: Promise<{ id: s
     return () => { cancelled = true; };
   }, [id]);
 
-  const siteLabel = item ? `${item.site.name} (${item.site.code})` : 'this installation';
+  const siteLabel = item ? `${item.site.name} (${displayOutletCode(item.site.code)})` : 'this installation';
 
   const doApprove = async () => {
     setSubmitting(true);
@@ -211,7 +213,7 @@ export default function HoReviewDetailPage({ params }: { params: Promise<{ id: s
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0">
                 <h1 className="text-lg font-bold text-gray-900">{item.site.name}</h1>
-                <p className="text-xs font-mono text-gray-400">{item.site.code}</p>
+                <p className="text-xs font-mono text-gray-400"><OutletCode code={item.site.code} /></p>
                 {item.site.town && <p className="text-sm text-gray-600 mt-0.5">{item.site.town}</p>}
               </div>
               <GeoBadge geoFenceOk={item.recceGeo.geoFenceOk} />

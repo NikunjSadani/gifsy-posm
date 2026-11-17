@@ -50,6 +50,12 @@ export class StorageService {
    * primitive must never write/read outside its root).
    */
   private localPath(key: string): string {
+    // Windows trims trailing dots/spaces from path segments ("x." ≡ "x", ".. " ≡ ".."), so such a
+    // key would alias a DIFFERENT object than the one the access checks matched. Refuse it (local
+    // driver only — GCS object names are literal, so legacy keys of that shape still work in prod).
+    if (key.split(/[\\/]/).some((seg) => /[. ]$/.test(seg) && seg !== '.' && seg !== '..')) {
+      throw new Error('Invalid object key');
+    }
     const p = path.resolve(this.localRoot, key);
     const root = path.resolve(this.localRoot);
     if (p !== root && !p.startsWith(root + path.sep)) {
@@ -63,8 +69,13 @@ export class StorageService {
    * e.g. generateKey('posm-media', 'recce.jpg') → 'posm-media/2026-08/uuid-recce.jpg'
    */
   generateKey(folder: string, filename: string): string {
-    const ext = path.extname(filename);
-    const base = path.basename(filename, ext).replace(/[^a-zA-Z0-9-_]/g, '_');
+    const rawExt = path.extname(filename);
+    const base = path.basename(filename, rawExt).replace(/[^a-zA-Z0-9-_]/g, '_');
+    // The extension is sanitized too (it used to be kept verbatim, so "x." / "x.jpg " produced keys
+    // ending in '.' / ' ' — which Windows silently trims, aliasing another object on the local
+    // driver). Only [A-Za-z0-9] survive; an empty result drops the extension.
+    const extBody = rawExt.slice(1).replace(/[^a-zA-Z0-9]/g, '');
+    const ext = extBody ? `.${extBody}` : '';
     const yearMonth = new Date().toISOString().slice(0, 7); // YYYY-MM
     return `${folder}/${yearMonth}/${randomUUID()}-${base}${ext}`;
   }
@@ -185,6 +196,40 @@ export class StorageService {
     } catch (err) {
       this.logger.warn(`downloadBytes: failed to read ${key}: ${(err as Error).message}`);
       return null;
+    }
+  }
+
+  /**
+   * Read an object's bytes + content-type if it EXISTS; `null` (quietly) when it doesn't. Unlike
+   * downloadBytes, a not-found is an expected outcome here (a derived-media cache probe) and is NOT
+   * logged; any other failure is thrown to the caller (which treats it as a cache miss and logs).
+   */
+  async readIfExists(key: string): Promise<{ bytes: Buffer; contentType: string } | null> {
+    if (this.local) {
+      const p = this.localPath(key);
+      let buf: Buffer;
+      try {
+        buf = await fs.readFile(p);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+        throw err;
+      }
+      let contentType = 'application/octet-stream';
+      try {
+        contentType = (await fs.readFile(`${p}.ct`, 'utf8')).trim() || contentType;
+      } catch {
+        /* no sidecar → default octet-stream */
+      }
+      return { bytes: buf, contentType };
+    }
+    const file = this.gcs().bucket(this.bucket).file(key);
+    try {
+      const [meta] = await file.getMetadata();
+      const [buf] = await file.download();
+      return { bytes: buf, contentType: meta.contentType || 'application/octet-stream' };
+    } catch (err) {
+      if ((err as { code?: number }).code === 404) return null;
+      throw err;
     }
   }
 

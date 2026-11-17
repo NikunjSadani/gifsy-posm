@@ -3,7 +3,7 @@
 /**
  * HO recce-review detail — the Head-Office decision desk for one ASM-approved recce. Shows the
  * captured recce photos (reusing the ASM review console's `PhotoViewer` + integrity signals) and
- * the two decisions: Approve (recce clears HO, installation unlocks) and Reject (uphold back to
+ * the two decisions: Approve (recce clears HO, installation unlocks) and Reject (send back to
  * the field for re-capture — status returns to REJECTED).
  *
  * Data source: GET /api/recce-ho-review/recces/:id (CLIENT_ADMIN / GIFSY_ADMIN-scoped). Only a
@@ -20,6 +20,8 @@ import {
   ShieldQuestion, AlertTriangle, ClipboardPen, Info, Link2,
 } from 'lucide-react';
 import { Spinner } from '@/components/ui/spinner';
+import { OutletCode } from '@/components/ui/outlet-code';
+import { displayOutletCode } from '@/lib/provisional-code';
 import { PhotoViewer } from '@/components/review/photo-viewer';
 import { ConfirmDialog } from '@/components/review/confirm-dialog';
 import { RejectDialog } from '@/components/review/reject-dialog';
@@ -117,7 +119,7 @@ export default function RecceHoReviewDetailPage({ params }: { params: Promise<{ 
     return () => clearTimeout(t);
   }, [shouldLookup, isManual, trimmedOutletId, item?.outletId, item?.site.id]);
 
-  const siteLabel = item ? `${item.site.name} (${item.site.code})` : 'this recce';
+  const siteLabel = item ? `${item.site.name} (${displayOutletCode(item.site.code)})` : 'this recce';
 
   const doApprove = async () => {
     if (outletIdMissing) return; // guarded by the disabled button; defensive
@@ -238,7 +240,7 @@ export default function RecceHoReviewDetailPage({ params }: { params: Promise<{ 
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
                   <h1 className="text-xl font-bold text-gray-900">{item.site.name}</h1>
-                  <span className="text-sm font-medium text-gray-400">{item.site.code}</span>
+                  <OutletCode code={item.site.code} className="text-sm font-medium text-gray-400" />
                   {isManual && (
                     <span className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-bold uppercase tracking-wide text-indigo-700">
                       <ClipboardPen className="h-3.5 w-3.5" />
@@ -424,7 +426,7 @@ export default function RecceHoReviewDetailPage({ params }: { params: Promise<{ 
                 data-testid="recce-ho-review-reject"
                 className="flex items-center gap-1.5 text-sm font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-xl px-4 py-2.5 active:scale-95 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                <XCircle className="h-4 w-4" /> Reject (uphold back to recce)
+                <XCircle className="h-4 w-4" /> Reject (send back to field)
               </button>
               <button
                 onClick={() => setConfirmApprove(true)}
@@ -447,7 +449,7 @@ export default function RecceHoReviewDetailPage({ params }: { params: Promise<{ 
                 {isManual ? (
                   <> with Outlet ID <span className="font-semibold">{trimmedOutletId}</span></>
                 ) : (
-                  <> ({item.site.code})</>
+                  <> ({displayOutletCode(item.site.code)})</>
                 )}{' '}
                 clears Head-Office review and unlocks installation for this outlet. This can&apos;t be
                 undone from here.
@@ -483,6 +485,7 @@ export default function RecceHoReviewDetailPage({ params }: { params: Promise<{ 
 
           <RejectDialog
             open={rejectOpen}
+            variant="ho"
             siteLabel={siteLabel}
             loading={submitting}
             onConfirm={(body) => void doReject(body)}

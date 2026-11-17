@@ -14,6 +14,7 @@ import {
   MapPin, User, Clock, Camera, ChevronRight as Arrow, ClipboardPen,
 } from 'lucide-react';
 import { Spinner } from '@/components/ui/spinner';
+import { OutletCode } from '@/components/ui/outlet-code';
 import { pageCount } from '@/components/audit/pagination';
 import { fetchHoRecceQueue, type HoRecceItem } from '@/lib/recce-ho-review/api';
 import { formatDateTime } from '@/lib/utils';
@@ -180,7 +181,7 @@ export default function RecceHoReviewQueuePage() {
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <p className="text-sm font-bold text-gray-900 truncate">
-                      {item.site.name} <span className="font-mono text-xs text-gray-400">{item.site.code}</span>
+                      {item.site.name} <OutletCode code={item.site.code} className="font-mono text-xs text-gray-400" />
                       {item.recceMode === 'MANUAL' && (
                         <span className="ml-1.5 inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 align-middle text-[10px] font-bold uppercase tracking-wide text-indigo-700">
                           <ClipboardPen className="h-3 w-3" />

@@ -418,8 +418,8 @@ export default function AdminReportsPage() {
               </p>
             )}
             <p className="text-xs text-gray-400">
-              A test send goes to the saved recipients via the mailer. In local dev the mailer is a
-              log-only bypass, so a success means it was dispatched — not that a message was delivered.
+              A test send hands the digest to the mailer for the saved recipients. A success means it
+              was handed over — not that it reached an inbox.
             </p>
           </section>
 
@@ -474,9 +474,9 @@ export default function AdminReportsPage() {
         open={confirmOpen}
         onOpenChange={(o) => !sending && setConfirmOpen(o)}
         title="Send test digest now?"
-        description={`This dispatches the digest to the ${savedRecipientCount} saved recipient${
+        description={`This hands the digest to the mailer for the ${savedRecipientCount} saved recipient${
           savedRecipientCount === 1 ? '' : 's'
-        } via the mailer. In local dev the mailer is a log-only bypass.`}
+        }. A success means it was handed over — not that it was delivered.`}
         confirmLabel={sending ? 'Sending…' : 'Send now'}
         destructive={false}
         loading={sending}

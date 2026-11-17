@@ -37,9 +37,11 @@ import {
 import { api } from '@/lib/api-client';
 import { CameraCapture } from '@/components/field/capture/CameraCapture';
 import { MarkupOverlay } from '@/components/ui/markup-overlay';
+import { OutletCode } from '@/components/ui/outlet-code';
 import { useFocusTrap } from '@/components/audit/use-focus-trap';
 import { useGeo, formatFix, type GeoFix } from '@/lib/field/geo';
 import { uploadMedia, mediaViewUrl } from '@/lib/field/media-upload';
+import { RecceReferenceThumb } from '@/components/field/recce-reference-thumb';
 
 // ── Minimal FE views of the recce GET response (present() shape) ──────────────
 interface RecceMediaRef {
@@ -171,7 +173,7 @@ export default function InstallPage({ params }: { params: Promise<{ recceId: str
       <h1 className="text-lg font-bold text-gray-900">Installation</h1>
       {recce && (
         <p className="mt-1 text-sm text-gray-500">
-          {recce.site.name} <span className="font-mono text-gray-400">· {recce.site.code}</span>
+          {recce.site.name} <span className="font-mono text-gray-400">· <OutletCode code={recce.site.code} /></span>
         </p>
       )}
 
@@ -344,8 +346,10 @@ function InstallPosmCapture({
             >
               {/* Natural-aspect image (block/h-auto/w-full) so MarkupOverlay's 0..1 box maps to the
                   photo's content box — the same contract the recce capture card uses. */}
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={beforeUrl} alt="Recce reference photo" className="block h-auto w-full" />
+              {/* ~150–180 px pane → the cached ≤400 px `size=thumb` variant (same aspect, so the 0..1
+                  markup still aligns), with one retry + a failed state; the full-screen viewer below
+                  keeps the FULL image. */}
+              <RecceReferenceThumb src={beforeUrl} />
               <MarkupOverlay markup={posm.markup} />
               {/* Visible tap-to-enlarge affordance — on touch there's no hover/cursor cue, and the
                   pane is small (~150px), so signal it explicitly. */}
