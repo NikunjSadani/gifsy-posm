@@ -1,0 +1,376 @@
+{
+  "generatedAt": "2026-11-16T15:14:45.390Z",
+  "threshold": 5,
+  "pairs": [
+    {
+      "before": "before-01.jpg",
+      "after": "after-01.jpg",
+      "shop": "Shree Sai General Stores",
+      "nearIdentical": false,
+      "hamming": 61,
+      "diffOk": true,
+      "beforeFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "afterFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "beforeBytes": 105484,
+      "afterBytes": 120818
+    },
+    {
+      "before": "before-02.jpg",
+      "after": "after-02.jpg",
+      "shop": "Om Namah Kirana",
+      "nearIdentical": false,
+      "hamming": 37,
+      "diffOk": true,
+      "beforeFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "afterFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "beforeBytes": 95945,
+      "afterBytes": 115026
+    },
+    {
+      "before": "before-03.jpg",
+      "after": "after-03.jpg",
+      "shop": "New Laxmi Provision Stores",
+      "nearIdentical": false,
+      "hamming": 37,
+      "diffOk": true,
+      "beforeFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "afterFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "beforeBytes": 103945,
+      "afterBytes": 122212
+    },
+    {
+      "before": "before-04.jpg",
+      "after": "after-04.jpg",
+      "shop": "Gupta Cold Drinks House",
+      "nearIdentical": false,
+      "hamming": 47,
+      "diffOk": true,
+      "beforeFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "afterFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "beforeBytes": 103229,
+      "afterBytes": 118594
+    },
+    {
+      "before": "before-05.jpg",
+      "after": "after-05.jpg",
+      "shop": "Jai Mata Di Dairy",
+      "nearIdentical": false,
+      "hamming": 37,
+      "diffOk": true,
+      "beforeFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "afterFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "beforeBytes": 97768,
+      "afterBytes": 119479
+    },
+    {
+      "before": "before-06.jpg",
+      "after": "after-06.jpg",
+      "shop": "Patel Super Mart",
+      "nearIdentical": false,
+      "hamming": 26,
+      "diffOk": true,
+      "beforeFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "afterFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "beforeBytes": 96244,
+      "afterBytes": 113579
+    },
+    {
+      "before": "before-07.jpg",
+      "after": "after-07.jpg",
+      "shop": "Royal Ice Cream Parlour",
+      "nearIdentical": false,
+      "hamming": 46,
+      "diffOk": true,
+      "beforeFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "afterFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "beforeBytes": 100334,
+      "afterBytes": 120791
+    },
+    {
+      "before": "before-08.jpg",
+      "after": "after-08.jpg",
+      "shop": "Sagar Snacks Corner",
+      "nearIdentical": false,
+      "hamming": 44,
+      "diffOk": true,
+      "beforeFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "afterFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "beforeBytes": 101500,
+      "afterBytes": 118244
+    },
+    {
+      "before": "before-09.jpg",
+      "after": "after-09.jpg",
+      "shop": "Krishna Medical & General",
+      "nearIdentical": false,
+      "hamming": 53,
+      "diffOk": true,
+      "beforeFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "afterFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "beforeBytes": 108244,
+      "afterBytes": 123170
+    },
+    {
+      "before": "before-10.jpg",
+      "after": "after-10.jpg",
+      "shop": "Ganesh Dairy Farm",
+      "nearIdentical": false,
+      "hamming": 47,
+      "diffOk": true,
+      "beforeFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "afterFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "beforeBytes": 99001,
+      "afterBytes": 118490
+    },
+    {
+      "before": "before-11.jpg",
+      "after": "after-11.jpg",
+      "shop": "Fresh Choice Mini Mart",
+      "nearIdentical": false,
+      "hamming": 42,
+      "diffOk": true,
+      "beforeFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "afterFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "beforeBytes": 100915,
+      "afterBytes": 120199
+    },
+    {
+      "before": "before-12.jpg",
+      "after": "after-12.jpg",
+      "shop": "Balaji Refreshments",
+      "nearIdentical": false,
+      "hamming": 27,
+      "diffOk": true,
+      "beforeFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "afterFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "beforeBytes": 98023,
+      "afterBytes": 116655
+    },
+    {
+      "before": "before-13.jpg",
+      "after": "after-13.jpg",
+      "shop": "Mahavir Kirana Bhandar",
+      "nearIdentical": true,
+      "hamming": 1,
+      "diffOk": false,
+      "beforeFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "afterFlags": {
+        "blur": false,
+        "blank": false,
+        "lowLight": false,
+        "overexposed": false,
+        "duplicate": false,
+        "lowAccuracy": false
+      },
+      "beforeBytes": 100505,
+      "afterBytes": 103923
+    }
+  ],
+  "catalogue": [
+    {
+      "code": "GSB",
+      "file": "catalogue-GSB.jpg",
+      "title": "Glow Sign Board"
+    },
+    {
+      "code": "NLB",
+      "file": "catalogue-NLB.jpg",
+      "title": "Non-lit Signage Board"
+    },
+    {
+      "code": "DNG",
+      "file": "catalogue-DNG.jpg",
+      "title": "Dangler"
+    },
+    {
+      "code": "SST",
+      "file": "catalogue-SST.jpg",
+      "title": "Shelf Strip"
+    },
+    {
+      "code": "FBS",
+      "file": "catalogue-FBS.jpg",
+      "title": "Freezer Branding Sticker"
+    },
+    {
+      "code": "STD",
+      "file": "catalogue-STD.jpg",
+      "title": "Standee"
+    }
+  ]
+}

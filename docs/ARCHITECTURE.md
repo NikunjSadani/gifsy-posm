@@ -452,8 +452,10 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
     pre-submit photo that later gets its caption (or changed provenance) is regenerated — never a stale
     un-watermarked copy. `RENDER_VERSION` (`v3` — v2: EXIF + 2-line thumb caption; v3: full view may wrap to 2 lines) invalidates all
     renditions when rendering changes. A full view with no caption (pre-submit / catalogue image / PDF)
-    is the original, never cached. **Superseded renditions are NOT cleaned up** by the app; no bucket
-    lifecycle rule exists for `posm-media-derived/` yet (one is possible/recommended — owner decision).
+    is the original, never cached. The app does not clean up superseded renditions; a **bucket
+    lifecycle rule deletes everything under `posm-media-derived/` 30 days after creation** (both
+    buckets, applied 2026-11-17; `terraform/storage.tf`). It is a cache, so a deleted rendition is
+    simply regenerated on its next view.
   - **Access on every request first:** `PosmMediaService.authorizeView` (key shape + tenant + vendor
     fleet) runs before any cached byte is served. Derived objects live OUTSIDE `posm-media/`, so they
     can't be requested as `key=` (404, same as unknown) nor submitted as a capture key. Refused key
@@ -698,7 +700,11 @@ Three environments (local, staging, production) on GCP project `gifsy-posm`, reg
   (migration `20261117120000_posm_photo_key_idx`; the media-view provenance lookup).
 - **Derived media renditions** live under `posm-media-derived/<clientId>/…` (see §6 `media`). Any future
   original-media deletion, retention job or bucket lifecycle rule for `posm-media/` MUST also cover
-  `posm-media-derived/` — otherwise watermarked/thumbnail copies of deleted photos would survive.
+  `posm-media-derived/` — otherwise watermarked/thumbnail copies of deleted photos would survive
+  (the 30-day `posm-media-derived/` lifecycle rule bounds that to ≤ 30 days).
+- ⚠️ **Live buckets ≠ terraform:** the `bulk-jobs/` 30-day delete rule in `terraform/storage.tf` is NOT
+  on either live bucket (terraform apply still pending as of 2026-11-17). The `posm-media-derived/`
+  rule was applied directly with gcloud, matching the code.
 - **A red test suite skips the deploy**, so always confirm the serving image SHA from Cloud Run — never a
   branch HEAD.
 

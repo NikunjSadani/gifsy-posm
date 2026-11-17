@@ -1,0 +1,1766 @@
+{
+  "generatedAt": "2026-11-17T12:40:53.461Z",
+  "howToReseed": "node C:/Users/nikun/gifsy-posm/training-videos/seed-demo.mjs",
+  "clientId": "cmtcriffz0000fcihcsz6qzp8",
+  "slug": "kwality",
+  "password": "Password123",
+  "geoFence": {
+    "enabled": true,
+    "radiusMeters": 100,
+    "note": "Capture is HARD-blocked >100 m from the outlet: set the browser geolocation to the outlet lat/lng (±20 m, accuracy ≤ 30) before shooting."
+  },
+  "users": {
+    "admin": {
+      "email": "admin@kwality.in",
+      "name": "Vikram Mehta",
+      "role": "CLIENT_ADMIN",
+      "title": "Kwality HO Admin",
+      "vendor": null,
+      "id": "ca9a0a669daf509e6a19c75e9"
+    },
+    "asm": {
+      "email": "asm@kwality.in",
+      "name": "Rahul Deshmukh",
+      "role": "ASM",
+      "title": "ASM — Mumbai West",
+      "vendor": null,
+      "id": "cbeebd1e9c0af3e9544778d93"
+    },
+    "asm2": {
+      "email": "asm.central@kwality.in",
+      "name": "Sneha Kulkarni",
+      "role": "ASM",
+      "title": "ASM — Mumbai Central & East",
+      "vendor": null,
+      "id": "c471e121f9431a2130fd543ec"
+    },
+    "asm3": {
+      "email": "asm.thane@kwality.in",
+      "name": "Amit Joshi",
+      "role": "ASM",
+      "title": "ASM — Thane & Navi Mumbai",
+      "vendor": null,
+      "id": "c7c4b6a26511b7a36ebf2e83e"
+    },
+    "auditor": {
+      "email": "auditor@kwality.in",
+      "name": "Priya Nair",
+      "role": "AUDITOR",
+      "title": "Auditor",
+      "vendor": null,
+      "id": "cf4e001035712b0dc1c8251bf"
+    },
+    "auditor2": {
+      "email": "auditor2@kwality.in",
+      "name": "Sanjay Iyer",
+      "role": "AUDITOR",
+      "title": "Auditor",
+      "vendor": null,
+      "id": "ca22d7afa1c987e357c8feb9d"
+    },
+    "fielda": {
+      "email": "fielda@kwality.in",
+      "name": "Rahul Patil",
+      "role": "VENDOR_FIELD",
+      "title": "Field Executive, Mitra Marketing",
+      "vendor": "MITRA",
+      "id": "cbfd8849063221b67ab68722f"
+    },
+    "fieldb": {
+      "email": "fieldb@kwality.in",
+      "name": "Imran Shaikh",
+      "role": "VENDOR_FIELD",
+      "title": "Field Executive, Mitra Marketing",
+      "vendor": "MITRA",
+      "id": "cfcc2a2a64bcb7a65acf0a194"
+    },
+    "fieldc": {
+      "email": "fieldc@kwality.in",
+      "name": "Ganesh Pawar",
+      "role": "VENDOR_FIELD",
+      "title": "Field Executive, Shree Signs",
+      "vendor": "SHREE",
+      "id": "c17a3e9f1c602881e3cd4a746"
+    },
+    "fieldd": {
+      "email": "fieldd@kwality.in",
+      "name": "Deepak Yadav",
+      "role": "VENDOR_FIELD",
+      "title": "Field Executive, Apex Displays",
+      "vendor": "APEX",
+      "id": "c0082b6335f9ed747f9f7ef51"
+    },
+    "vendorho": {
+      "email": "vendorho@kwality.in",
+      "name": "Kiran Shetty",
+      "role": "VENDOR_HO",
+      "title": "Vendor HO, Mitra Marketing",
+      "vendor": "MITRA",
+      "id": "c8318af19708da0c99b749a5c"
+    },
+    "vendorho2": {
+      "email": "vendorho.shree@kwality.in",
+      "name": "Manoj Agarwal",
+      "role": "VENDOR_HO",
+      "title": "Vendor HO, Shree Signs",
+      "vendor": "SHREE",
+      "id": "c0cb87a2413e9ad9c32a5affb"
+    },
+    "vendorho3": {
+      "email": "vendorho.apex@kwality.in",
+      "name": "Neha Bhatia",
+      "role": "VENDOR_HO",
+      "title": "Vendor HO, Apex Displays",
+      "vendor": "APEX",
+      "id": "cc230f81aa02e09696a87046e"
+    }
+  },
+  "vendors": [
+    {
+      "code": "MITRA",
+      "name": "Mitra Marketing",
+      "id": "c81c08acaf9c2bcd0fff089da"
+    },
+    {
+      "code": "SHREE",
+      "name": "Shree Signs",
+      "id": "c816d956d8fc2678d03cbe11b"
+    },
+    {
+      "code": "APEX",
+      "name": "Apex Displays",
+      "id": "c44bbfd2715dad65d0de85eeb"
+    }
+  ],
+  "elementTypes": [
+    {
+      "code": "GSB",
+      "name": "Glow Sign Board (GSB)",
+      "id": "c530faab5aaaf7b537b979600",
+      "measurement": "DIMENSION",
+      "maxAreaSqFt": 60,
+      "isGsb": true
+    },
+    {
+      "code": "NLB",
+      "name": "Non-lit Signage Board",
+      "id": "c3002a3cc109a802b6da21151",
+      "measurement": "DIMENSION",
+      "maxAreaSqFt": 48,
+      "isGsb": false
+    },
+    {
+      "code": "DNG",
+      "name": "Dangler",
+      "id": "ca522beb4630e3259a0fdde56",
+      "measurement": "UNIT",
+      "maxAreaSqFt": null,
+      "isGsb": false
+    },
+    {
+      "code": "SST",
+      "name": "Shelf Strip",
+      "id": "ce64843c3898ac34c05ebef76",
+      "measurement": "DIMENSION",
+      "maxAreaSqFt": 6,
+      "isGsb": false
+    },
+    {
+      "code": "FBS",
+      "name": "Freezer Branding Sticker",
+      "id": "c7d5795dd8865cad289ba9883",
+      "measurement": "DIMENSION",
+      "maxAreaSqFt": 12,
+      "isGsb": false
+    },
+    {
+      "code": "STD",
+      "name": "Standee",
+      "id": "c2791e4b63617ab15550fd1df",
+      "measurement": "UNIT",
+      "maxAreaSqFt": null,
+      "isGsb": false
+    }
+  ],
+  "rs": [
+    {
+      "code": "RS-MUM-014",
+      "name": "Shree Ganesh Distributors",
+      "vendor": "MITRA",
+      "asm": "asm@kwality.in",
+      "beats": [
+        "Chakala",
+        "Marol Naka",
+        "Saki Naka",
+        "JB Nagar",
+        "Andheri Station West",
+        "Lokhandwala"
+      ]
+    },
+    {
+      "code": "RS-MUM-009",
+      "name": "Mahalaxmi Agencies",
+      "vendor": "MITRA",
+      "asm": "asm@kwality.in",
+      "beats": [
+        "Goregaon East",
+        "Aarey Road",
+        "Malad West",
+        "Orlem",
+        "Evershine Nagar"
+      ]
+    },
+    {
+      "code": "RS-MUM-021",
+      "name": "Siddhivinayak Traders",
+      "vendor": "MITRA",
+      "asm": "asm@kwality.in",
+      "beats": [
+        "Borivali West",
+        "IC Colony",
+        "Kora Kendra",
+        "Dahisar Check Naka"
+      ]
+    },
+    {
+      "code": "RS-MUM-005",
+      "name": "Sea Breeze Distributors",
+      "vendor": "MITRA",
+      "asm": "asm@kwality.in",
+      "beats": [
+        "Hill Road",
+        "Pali Hill",
+        "Bandra East",
+        "Khar Danda"
+      ]
+    },
+    {
+      "code": "RS-MUM-031",
+      "name": "Jai Ambe Enterprises",
+      "vendor": "SHREE",
+      "asm": "asm.central@kwality.in",
+      "beats": [
+        "Dadar TT",
+        "Shivaji Park",
+        "Prabhadevi",
+        "Parel"
+      ]
+    },
+    {
+      "code": "RS-MUM-033",
+      "name": "Kurla Cold Chain Agencies",
+      "vendor": "SHREE",
+      "asm": "asm.central@kwality.in",
+      "beats": [
+        "Kurla West",
+        "Nehru Nagar",
+        "BKC Road"
+      ]
+    },
+    {
+      "code": "RS-MUM-038",
+      "name": "Navkar Distributors",
+      "vendor": "SHREE",
+      "asm": "asm.central@kwality.in",
+      "beats": [
+        "Ghatkopar East",
+        "Pant Nagar",
+        "Vikhroli Station"
+      ]
+    },
+    {
+      "code": "RS-MUM-041",
+      "name": "Sai Shraddha Agencies",
+      "vendor": "SHREE",
+      "asm": "asm.central@kwality.in",
+      "beats": [
+        "Chembur Camp",
+        "Tilak Nagar",
+        "Mulund West",
+        "Mulund East"
+      ]
+    },
+    {
+      "code": "RS-THN-003",
+      "name": "Thane Frozen Foods",
+      "vendor": "APEX",
+      "asm": "asm.thane@kwality.in",
+      "beats": [
+        "Naupada",
+        "Vartak Nagar",
+        "Majiwada",
+        "Kalwa Naka"
+      ]
+    },
+    {
+      "code": "RS-THN-007",
+      "name": "Kalyan Distributors",
+      "vendor": "APEX",
+      "asm": "asm.thane@kwality.in",
+      "beats": [
+        "Dombivli East",
+        "Dombivli West",
+        "Kalyan West"
+      ]
+    },
+    {
+      "code": "RS-NMB-002",
+      "name": "Vashi Cold Storage Agencies",
+      "vendor": "APEX",
+      "asm": "asm.thane@kwality.in",
+      "beats": [
+        "Vashi Sector 17",
+        "Sanpada",
+        "Airoli Sector 5"
+      ]
+    },
+    {
+      "code": "RS-NMB-006",
+      "name": "Kharghar Distributors",
+      "vendor": "APEX",
+      "asm": "asm.thane@kwality.in",
+      "beats": [
+        "Nerul West",
+        "CBD Belapur",
+        "Kharghar Sector 12",
+        "New Panvel"
+      ]
+    }
+  ],
+  "video1_fieldRecce": {
+    "login": "fielda@kwality.in",
+    "rsCode": "RS-MUM-014",
+    "rsName": "Shree Ganesh Distributors",
+    "beat": "Chakala",
+    "demoPoint": {
+      "lat": 19.1112,
+      "lng": 72.8652
+    },
+    "usage": "Each take consumes ONE outlet (recce is one-per-outlet). Use outlets in order: take 1 → [0], take 2 → [1], … The first 6 are within ~70 m of the demo point (inside the 100 m fence from the point itself). For the camera, show any before-NN.jpg frame.",
+    "nearbyNoRecceOutlets": [
+      {
+        "id": "c50c7b586bd0089831d09d39f",
+        "code": "KWO210005",
+        "name": "Gupta Mini Mart",
+        "lat": 19.1109577,
+        "lng": 72.8650344,
+        "rsCode": "RS-MUM-014",
+        "beat": "Chakala",
+        "gsbAllowed": false,
+        "metersFromDemoPoint": 32,
+        "suggestedCameraFrame": "before-06.jpg"
+      },
+      {
+        "id": "c11ef29d18e9a239673bf6e17",
+        "code": "KWO210004",
+        "name": "Ramdev Refreshments",
+        "lat": 19.1109091,
+        "lng": 72.8652716,
+        "rsCode": "RS-MUM-014",
+        "beat": "Chakala",
+        "gsbAllowed": true,
+        "metersFromDemoPoint": 33,
+        "suggestedCameraFrame": "before-05.jpg"
+      },
+      {
+        "id": "ce6aa98d8189323b8c6e48c3d",
+        "code": "KWO210006",
+        "name": "Hari Om Juice Centre",
+        "lat": 19.1110362,
+        "lng": 72.8647524,
+        "rsCode": "RS-MUM-014",
+        "beat": "Chakala",
+        "gsbAllowed": false,
+        "metersFromDemoPoint": 50,
+        "suggestedCameraFrame": "before-07.jpg"
+      },
+      {
+        "id": "c5eb0ac39e798b8586c5aad4b",
+        "code": "KWO210002",
+        "name": "Navkar Medical & General",
+        "lat": 19.1114319,
+        "lng": 72.8656666,
+        "rsCode": "RS-MUM-014",
+        "beat": "Chakala",
+        "gsbAllowed": false,
+        "metersFromDemoPoint": 55,
+        "suggestedCameraFrame": "before-03.jpg"
+      },
+      {
+        "id": "c18e30c1baeb2a4d80fdfe585",
+        "code": "KWO210001",
+        "name": "Bharat Mini Mart",
+        "lat": 19.1116929,
+        "lng": 72.8653055,
+        "rsCode": "RS-MUM-014",
+        "beat": "Chakala",
+        "gsbAllowed": true,
+        "metersFromDemoPoint": 56,
+        "suggestedCameraFrame": "before-02.jpg"
+      },
+      {
+        "id": "c58df96c8435bf1430749d917",
+        "code": "KWO210003",
+        "name": "Laxmi Mini Mart",
+        "lat": 19.1110335,
+        "lng": 72.8658135,
+        "rsCode": "RS-MUM-014",
+        "beat": "Chakala",
+        "gsbAllowed": false,
+        "metersFromDemoPoint": 67,
+        "suggestedCameraFrame": "before-04.jpg"
+      },
+      {
+        "id": "c99c0c2bf9dc7b72ae175e81a",
+        "code": "KWO210014",
+        "name": "Bharat Super Mart",
+        "lat": 19.1111233,
+        "lng": 72.8642339,
+        "rsCode": "RS-MUM-014",
+        "beat": "Chakala",
+        "gsbAllowed": false,
+        "metersFromDemoPoint": 102,
+        "suggestedCameraFrame": "before-03.jpg"
+      },
+      {
+        "id": "c5597bfe9b457eef0eacc9bbf",
+        "code": "KWO210011",
+        "name": "Kamdhenu Medical & General",
+        "lat": 19.1106309,
+        "lng": 72.8659846,
+        "rsCode": "RS-MUM-014",
+        "beat": "Chakala",
+        "gsbAllowed": false,
+        "metersFromDemoPoint": 104,
+        "suggestedCameraFrame": "before-12.jpg"
+      },
+      {
+        "id": "ce5fe6e065c18bb8001f0f0e1",
+        "code": "KWO210013",
+        "name": "Krishna Bakery",
+        "lat": 19.1104408,
+        "lng": 72.8645715,
+        "rsCode": "RS-MUM-014",
+        "beat": "Chakala",
+        "gsbAllowed": true,
+        "metersFromDemoPoint": 107,
+        "suggestedCameraFrame": "before-02.jpg"
+      },
+      {
+        "id": "c3a247f3264c6c0ff03200aaa",
+        "code": "KWO210012",
+        "name": "Hari Om Traders",
+        "lat": 19.1102737,
+        "lng": 72.8655325,
+        "rsCode": "RS-MUM-014",
+        "beat": "Chakala",
+        "gsbAllowed": false,
+        "metersFromDemoPoint": 109,
+        "suggestedCameraFrame": "before-01.jpg"
+      },
+      {
+        "id": "c8a0f0e9980a65eb810675d97",
+        "code": "KWO210015",
+        "name": "Jalaram General Stores",
+        "lat": 19.1124012,
+        "lng": 72.864247,
+        "rsCode": "RS-MUM-014",
+        "beat": "Chakala",
+        "gsbAllowed": false,
+        "metersFromDemoPoint": 167,
+        "suggestedCameraFrame": "before-04.jpg"
+      },
+      {
+        "id": "c21477eefbaffbf698ab5da7e",
+        "code": "KWO210017",
+        "name": "Navkar Traders",
+        "lat": 19.1121937,
+        "lng": 72.8665994,
+        "rsCode": "RS-MUM-014",
+        "beat": "Chakala",
+        "gsbAllowed": false,
+        "metersFromDemoPoint": 184,
+        "suggestedCameraFrame": "before-06.jpg"
+      },
+      {
+        "id": "c353dd2d4cb868fd1f10adec9",
+        "code": "KWO210018",
+        "name": "Mahavir General Stores",
+        "lat": 19.1110067,
+        "lng": 72.8670571,
+        "rsCode": "RS-MUM-014",
+        "beat": "Chakala",
+        "gsbAllowed": false,
+        "metersFromDemoPoint": 196,
+        "suggestedCameraFrame": "before-07.jpg"
+      },
+      {
+        "id": "cff082d6700f1b96e983dadcc",
+        "code": "KWO210016",
+        "name": "Ramdev Medical & General",
+        "lat": 19.1133479,
+        "lng": 72.8648492,
+        "rsCode": "RS-MUM-014",
+        "beat": "Chakala",
+        "gsbAllowed": true,
+        "metersFromDemoPoint": 242,
+        "suggestedCameraFrame": "before-05.jpg"
+      },
+      {
+        "id": "ca530cf468bf2d413f4e6b088",
+        "code": "KWO210007",
+        "name": "Siddhivinayak Bakery",
+        "lat": 19.112196,
+        "lng": 72.8630127,
+        "rsCode": "RS-MUM-014",
+        "beat": "Chakala",
+        "gsbAllowed": true,
+        "metersFromDemoPoint": 255,
+        "suggestedCameraFrame": "before-08.jpg"
+      },
+      {
+        "id": "c53fdd2da6579de249d0e110d",
+        "code": "KWO210008",
+        "name": "Mahalaxmi Juice Centre",
+        "lat": 19.1134952,
+        "lng": 72.8651543,
+        "rsCode": "RS-MUM-014",
+        "beat": "Chakala",
+        "gsbAllowed": false,
+        "metersFromDemoPoint": 255,
+        "suggestedCameraFrame": "before-09.jpg"
+      },
+      {
+        "id": "cdc03bbfcc7bf365743b782d6",
+        "code": "KWO210009",
+        "name": "Ambika Traders",
+        "lat": 19.1128968,
+        "lng": 72.8668565,
+        "rsCode": "RS-MUM-014",
+        "beat": "Chakala",
+        "gsbAllowed": false,
+        "metersFromDemoPoint": 257,
+        "suggestedCameraFrame": "before-10.jpg"
+      },
+      {
+        "id": "c7ca447062e253da2809a4aa7",
+        "code": "KWO210010",
+        "name": "Bharat Dairy & Sweets",
+        "lat": 19.1119695,
+        "lng": 72.8675798,
+        "rsCode": "RS-MUM-014",
+        "beat": "Chakala",
+        "gsbAllowed": true,
+        "metersFromDemoPoint": 264,
+        "suggestedCameraFrame": "before-11.jpg"
+      }
+    ]
+  },
+  "video2_asmApprove": {
+    "login": "asm@kwality.in",
+    "usage": "SUBMITTED app recces waiting for this ASM. Take n uses items [3n-3..3n-1]: approve the first, reject the second (rejection is FINAL for app recces), keep the third to open.",
+    "recces": [
+      {
+        "recceId": "c75b325441f85dc87699a752c",
+        "installId": null,
+        "site": {
+          "id": "c0bba082b37eea1266a4eeaf6",
+          "code": "KWO210156",
+          "name": "Sagar Cold Drinks",
+          "lat": 19.1237911,
+          "lng": 72.8412368,
+          "rsCode": "RS-MUM-014",
+          "beat": "JB Nagar",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "GSB",
+          "STD"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "05"
+      },
+      {
+        "recceId": "ca1f5cd9a6fddeaf3076df1ae",
+        "installId": null,
+        "site": {
+          "id": "cd70060c213297ae720ec1b93",
+          "code": "KWO210509",
+          "name": "Ramdev Dairy",
+          "lat": 19.0561935,
+          "lng": 72.8182932,
+          "rsCode": "RS-MUM-005",
+          "beat": "Khar Danda",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "FBS"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "11"
+      },
+      {
+        "recceId": "c3fe5b80c08a795539b3bfca7",
+        "installId": null,
+        "site": {
+          "id": "cdf7b7598c6320f5c1c3e38d8",
+          "code": "KWO210512",
+          "name": "Shree Super Mart",
+          "lat": 19.0642715,
+          "lng": 72.8281987,
+          "rsCode": "RS-MUM-005",
+          "beat": "Hill Road",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "NLB",
+          "DNG"
+        ],
+        "submittedBy": "fieldb@kwality.in",
+        "photoPair": "07"
+      },
+      {
+        "recceId": "c7228c40bdcc5d9688ef14689",
+        "installId": null,
+        "site": {
+          "id": "c89a3c77ebf7e2ee97362e23c",
+          "code": "KWO210500",
+          "name": "Jalaram Dairy",
+          "lat": 19.0623721,
+          "lng": 72.8350486,
+          "rsCode": "RS-MUM-005",
+          "beat": "Bandra East",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "NLB",
+          "STD"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "03"
+      },
+      {
+        "recceId": "cffd6343dc842a45c88f2be5d",
+        "installId": null,
+        "site": {
+          "id": "cdd23d417a7410554530f4962",
+          "code": "KWO210556",
+          "name": "Royal General Stores",
+          "lat": 19.0635499,
+          "lng": 72.8291062,
+          "rsCode": "RS-MUM-005",
+          "beat": "Hill Road",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "NLB"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "01"
+      },
+      {
+        "recceId": "c9567e83fae87fa6a146d3872",
+        "installId": null,
+        "site": {
+          "id": "c2ddf26d7daf1d6fbb40241f1",
+          "code": "KWO210092",
+          "name": "Balaji Refreshments",
+          "lat": 19.1149512,
+          "lng": 72.8526247,
+          "rsCode": "RS-MUM-014",
+          "beat": "Saki Naka",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "GSB"
+        ],
+        "submittedBy": "fieldb@kwality.in",
+        "photoPair": "10"
+      },
+      {
+        "recceId": "cb4d1534dcd1a42f84e0c3888",
+        "installId": null,
+        "site": {
+          "id": "c2fe8011fc715ec3856e2e1ee",
+          "code": "KWO210098",
+          "name": "Ramdev Departmental Store",
+          "lat": 19.1312052,
+          "lng": 72.8434398,
+          "rsCode": "RS-MUM-014",
+          "beat": "Lokhandwala",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "GSB"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "11"
+      },
+      {
+        "recceId": "c78060035ab96cb26df820ff1",
+        "installId": null,
+        "site": {
+          "id": "cba9ce7ee7f0bd664f021bd73",
+          "code": "KWO210135",
+          "name": "Sai Departmental Store",
+          "lat": 19.1137387,
+          "lng": 72.8505526,
+          "rsCode": "RS-MUM-014",
+          "beat": "Saki Naka",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "FBS",
+          "DNG"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "05"
+      },
+      {
+        "recceId": "c945650433f3b8a493c283c6b",
+        "installId": null,
+        "site": {
+          "id": "c84375c74f7fcf8ef9fa93c83",
+          "code": "KWO210041",
+          "name": "Gokul General Stores",
+          "lat": 19.1132469,
+          "lng": 72.852594,
+          "rsCode": "RS-MUM-014",
+          "beat": "Andheri Station West",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "NLB",
+          "FBS"
+        ],
+        "submittedBy": "fieldb@kwality.in",
+        "photoPair": "01"
+      },
+      {
+        "recceId": "c2c1252ff520bcbc58c00cd64",
+        "installId": null,
+        "site": {
+          "id": "ca0117a6a70ec058200687877",
+          "code": "KWO210554",
+          "name": "Ashapura Ice Cream Parlour",
+          "lat": 19.0623845,
+          "lng": 72.8259225,
+          "rsCode": "RS-MUM-005",
+          "beat": "Hill Road",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "FBS",
+          "DNG"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "02"
+      },
+      {
+        "recceId": "c71597cbcace3b73a6d66cd48",
+        "installId": null,
+        "site": {
+          "id": "c90a75ca356b267803323a5fa",
+          "code": "KWO210468",
+          "name": "Ambika Refreshments",
+          "lat": 19.0639675,
+          "lng": 72.8307501,
+          "rsCode": "RS-MUM-005",
+          "beat": "Hill Road",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "NLB",
+          "STD"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "11"
+      },
+      {
+        "recceId": "cb85f71c0476c888bcb7855e0",
+        "installId": null,
+        "site": {
+          "id": "cfaee5897017723d50df40d26",
+          "code": "KWO210039",
+          "name": "Mahavir Ice Cream Parlour",
+          "lat": 19.1238503,
+          "lng": 72.8406834,
+          "rsCode": "RS-MUM-014",
+          "beat": "JB Nagar",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "NLB",
+          "STD"
+        ],
+        "submittedBy": "fieldb@kwality.in",
+        "photoPair": "08"
+      }
+    ]
+  },
+  "video3_fieldInstall": {
+    "login": "fielda@kwality.in",
+    "demoPoint": {
+      "lat": 19.1112,
+      "lng": 72.8652
+    },
+    "usage": "ASM+HO-approved recces by fielda, not installed, 1.0–1.7 km from the demo point. Each take installs one: set geolocation to the outlet lat/lng, show cameraFrame for each element.",
+    "recces": [
+      {
+        "recceId": "c73e093c5bc5ed7f0a138499d",
+        "installId": null,
+        "site": {
+          "id": "c1259a24b8ff3bb36149d5547",
+          "code": "KWO210027",
+          "name": "Jalaram Cold Drinks",
+          "lat": 19.1095885,
+          "lng": 72.8555278,
+          "rsCode": "RS-MUM-014",
+          "beat": "Saki Naka",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "GSB"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "02",
+        "metersFromDemoPoint": 1032,
+        "cameraFrame": "after-02.jpg"
+      },
+      {
+        "recceId": "c36d51954219a6ed88b4fc961",
+        "installId": null,
+        "site": {
+          "id": "c515792c185cba8da7be80b8b",
+          "code": "KWO210029",
+          "name": "Jalaram Mini Mart",
+          "lat": 19.1192571,
+          "lng": 72.858045,
+          "rsCode": "RS-MUM-014",
+          "beat": "Saki Naka",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "NLB",
+          "DNG"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "12",
+        "metersFromDemoPoint": 1170,
+        "cameraFrame": "after-12.jpg"
+      },
+      {
+        "recceId": "c5a6297d1504b43ce08fc54a4",
+        "installId": null,
+        "site": {
+          "id": "c183a0052289caf3ce5775c2d",
+          "code": "KWO210021",
+          "name": "Shiv Departmental Store",
+          "lat": 19.1131428,
+          "lng": 72.8768609,
+          "rsCode": "RS-MUM-014",
+          "beat": "Saki Naka",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "GSB"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "10",
+        "metersFromDemoPoint": 1244,
+        "cameraFrame": "after-10.jpg"
+      },
+      {
+        "recceId": "c65a2430a5f9cb56ce09716b6",
+        "installId": null,
+        "site": {
+          "id": "c6b9b9b0462b9c980cc332273",
+          "code": "KWO210019",
+          "name": "Fresh General Stores",
+          "lat": 19.1224442,
+          "lng": 72.8695313,
+          "rsCode": "RS-MUM-014",
+          "beat": "Saki Naka",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "GSB",
+          "SST"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "01",
+        "metersFromDemoPoint": 1331,
+        "cameraFrame": "after-01.jpg"
+      },
+      {
+        "recceId": "c4ccb89c3a51875cdbc5c006e",
+        "installId": null,
+        "site": {
+          "id": "c0b7e71f52d3597578de500c9",
+          "code": "KWO210020",
+          "name": "Fresh Snacks Corner",
+          "lat": 19.1192915,
+          "lng": 72.8754055,
+          "rsCode": "RS-MUM-014",
+          "beat": "Marol Naka",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "NLB"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "11",
+        "metersFromDemoPoint": 1400,
+        "cameraFrame": "after-11.jpg"
+      },
+      {
+        "recceId": "c475f7b094193604d5e1f55cb",
+        "installId": null,
+        "site": {
+          "id": "cef79097fbaaa3e4cb88c6907",
+          "code": "KWO210023",
+          "name": "Krishna Kirana Stores",
+          "lat": 19.1013912,
+          "lng": 72.8739107,
+          "rsCode": "RS-MUM-014",
+          "beat": "Saki Naka",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "NLB",
+          "DNG"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "11",
+        "metersFromDemoPoint": 1424,
+        "cameraFrame": "after-11.jpg"
+      },
+      {
+        "recceId": "cbbf661542cbc13073d1445d0",
+        "installId": null,
+        "site": {
+          "id": "c3f57ea85190cbc35b887a09f",
+          "code": "KWO210025",
+          "name": "Shiv Dairy & Sweets",
+          "lat": 19.0990659,
+          "lng": 72.8605259,
+          "rsCode": "RS-MUM-014",
+          "beat": "Saki Naka",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "FBS"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "01",
+        "metersFromDemoPoint": 1436,
+        "cameraFrame": "after-01.jpg"
+      },
+      {
+        "recceId": "c96a99c627aa49aa97d144cf2",
+        "installId": null,
+        "site": {
+          "id": "c3996f67556e25a9ffa4b7989",
+          "code": "KWO210030",
+          "name": "Laxmi Refreshments",
+          "lat": 19.1239599,
+          "lng": 72.8628188,
+          "rsCode": "RS-MUM-014",
+          "beat": "Marol Naka",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "NLB"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "11",
+        "metersFromDemoPoint": 1441,
+        "cameraFrame": "after-11.jpg"
+      },
+      {
+        "recceId": "cbe53d315cd8a025b73fc9489",
+        "installId": null,
+        "site": {
+          "id": "cf9b059a866f871faeb10a6d6",
+          "code": "KWO210028",
+          "name": "Ramdev Bakery",
+          "lat": 19.1158838,
+          "lng": 72.8515807,
+          "rsCode": "RS-MUM-014",
+          "beat": "Marol Naka",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "FBS"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "11",
+        "metersFromDemoPoint": 1523,
+        "cameraFrame": "after-11.jpg"
+      },
+      {
+        "recceId": "c313c222fb50c39fae59990e6",
+        "installId": null,
+        "site": {
+          "id": "cfc4b7df9452fc3b9bc1a9715",
+          "code": "KWO210026",
+          "name": "Kamdhenu Refreshments",
+          "lat": 19.1018326,
+          "lng": 72.8533852,
+          "rsCode": "RS-MUM-014",
+          "beat": "Marol Naka",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "FBS"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "12",
+        "metersFromDemoPoint": 1620,
+        "cameraFrame": "after-12.jpg"
+      },
+      {
+        "recceId": "c06d6f1be242ae39186664895",
+        "installId": null,
+        "site": {
+          "id": "c482922ef0f39308db0dff4c4",
+          "code": "KWO210024",
+          "name": "Ambika Refreshments",
+          "lat": 19.0964837,
+          "lng": 72.8679462,
+          "rsCode": "RS-MUM-014",
+          "beat": "Marol Naka",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "NLB",
+          "STD"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "08",
+        "metersFromDemoPoint": 1662,
+        "cameraFrame": "after-08.jpg"
+      },
+      {
+        "recceId": "c741443b589fc0634d5c90e0a",
+        "installId": null,
+        "site": {
+          "id": "c9be0e2ea43c54deb978c6f4d",
+          "code": "KWO210022",
+          "name": "Mahavir Medical & General",
+          "lat": 19.106051,
+          "lng": 72.880172,
+          "rsCode": "RS-MUM-014",
+          "beat": "Marol Naka",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "FBS",
+          "SST"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "01",
+        "metersFromDemoPoint": 1674,
+        "cameraFrame": "after-01.jpg"
+      }
+    ]
+  },
+  "video4_audit": {
+    "login": "auditor@kwality.in",
+    "usage": "All SUBMITTED, awaiting audit. Take n uses item [n-1] of each list. similar = near-identical before/after (flag); distance = ~190 m recce↔install (amber pill, > fence radius); change = recced NLB, propose GSB (outlet is GSB-allowed) → goes to HO; normal = approve.",
+    "similar": [
+      {
+        "recceId": "c16bbaca905c2b20d7c936af4",
+        "installId": "c54ba329f11e8d63b4fac7075",
+        "site": {
+          "id": "c0b7548fbe950a0fd12f17343",
+          "code": "KWO211064",
+          "name": "New Super Mart",
+          "lat": 19.2133105,
+          "lng": 72.988707,
+          "rsCode": "RS-THN-003",
+          "beat": "Majiwada",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "NLB"
+        ],
+        "submittedBy": "fieldd@kwality.in",
+        "photoPair": "13",
+        "beforeAfterHamming": 1
+      },
+      {
+        "recceId": "c0615c1ac462ec28f4eb77bf7",
+        "installId": "cbb40671c88800a87fe67de80",
+        "site": {
+          "id": "ceff7e3689de06f56ef7cea3d",
+          "code": "KWO211074",
+          "name": "Fresh Bakery",
+          "lat": 19.2116468,
+          "lng": 72.9723813,
+          "rsCode": "RS-THN-003",
+          "beat": "Naupada",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "NLB"
+        ],
+        "submittedBy": "fieldd@kwality.in",
+        "photoPair": "13",
+        "beforeAfterHamming": 1
+      },
+      {
+        "recceId": "cc61626bf52e4d49aefa5f14f",
+        "installId": "cf261befb79b77d186458a02c",
+        "site": {
+          "id": "c1e321647aa40b8f7f6e1129e",
+          "code": "KWO211401",
+          "name": "Shiv Cold Drinks",
+          "lat": 19.0565576,
+          "lng": 73.0734893,
+          "rsCode": "RS-NMB-006",
+          "beat": "Kharghar Sector 12",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "NLB",
+          "FBS"
+        ],
+        "submittedBy": "fieldd@kwality.in",
+        "photoPair": "13",
+        "beforeAfterHamming": 1
+      }
+    ],
+    "distance": [
+      {
+        "recceId": "cb03a69f83bdc0c09c5912ed0",
+        "installId": "c2c26eb9dab71b11bd41484dc",
+        "site": {
+          "id": "c55e8cc0e04a305a400742e89",
+          "code": "KWO210372",
+          "name": "Navkar Bakery",
+          "lat": 19.2302903,
+          "lng": 72.8622184,
+          "rsCode": "RS-MUM-021",
+          "beat": "Dahisar Check Naka",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "GSB"
+        ],
+        "submittedBy": "fieldb@kwality.in",
+        "photoPair": "03",
+        "distanceFromRecceMeters": 185.61
+      },
+      {
+        "recceId": "c14d9c8504b691804b212990c",
+        "installId": "c73c1cd3b69499964203219ff",
+        "site": {
+          "id": "c1e4f5a6fde4ebb239ccde817",
+          "code": "KWO211232",
+          "name": "Siddhivinayak Bakery",
+          "lat": 19.2113972,
+          "lng": 73.0889415,
+          "rsCode": "RS-THN-007",
+          "beat": "Dombivli West",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "NLB",
+          "FBS"
+        ],
+        "submittedBy": "fieldd@kwality.in",
+        "photoPair": "09",
+        "distanceFromRecceMeters": 184.99
+      },
+      {
+        "recceId": "cf4437fab7dd256d6f5450d60",
+        "installId": "c4b21fe775c812959f3098eb8",
+        "site": {
+          "id": "c997d3e546e4ca8f5d37eefd4",
+          "code": "KWO210674",
+          "name": "Annapurna Provision Stores",
+          "lat": 19.0113879,
+          "lng": 72.8561266,
+          "rsCode": "RS-MUM-031",
+          "beat": "Shivaji Park",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "NLB"
+        ],
+        "submittedBy": "fieldc@kwality.in",
+        "photoPair": "09",
+        "distanceFromRecceMeters": 183.69
+      }
+    ],
+    "change": [
+      {
+        "recceId": "c749d90272c95aa40be6308ea",
+        "installId": "c1b0c8b1011cda67d36fc00b7",
+        "site": {
+          "id": "ca00ec25f102bdd823d4aea1f",
+          "code": "KWO210209",
+          "name": "Sagar Refreshments",
+          "lat": 19.19138,
+          "lng": 72.8504825,
+          "rsCode": "RS-MUM-009",
+          "beat": "Malad West",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "NLB"
+        ],
+        "submittedBy": "fieldb@kwality.in",
+        "photoPair": "04",
+        "proposeSlot": 1,
+        "proposeElement": "GSB",
+        "proposeElementId": "c530faab5aaaf7b537b979600"
+      },
+      {
+        "recceId": "c5a0f5191b553d5a0b88c790b",
+        "installId": "ce5a4530a6c977d466ddff650",
+        "site": {
+          "id": "c433e6a8c018bc013ecce4fc2",
+          "code": "KWO210823",
+          "name": "Bharat Juice Centre",
+          "lat": 19.0845635,
+          "lng": 72.9096151,
+          "rsCode": "RS-MUM-038",
+          "beat": "Vikhroli Station",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "NLB"
+        ],
+        "submittedBy": "fieldc@kwality.in",
+        "photoPair": "05",
+        "proposeSlot": 1,
+        "proposeElement": "GSB",
+        "proposeElementId": "c530faab5aaaf7b537b979600"
+      },
+      {
+        "recceId": "c1bf6a8ae67a87fbf43208083",
+        "installId": "ce83e5993f1589d9b0d619b92",
+        "site": {
+          "id": "c639a8ba9c1710256c71f70c8",
+          "code": "KWO210354",
+          "name": "Laxmi Refreshments",
+          "lat": 19.2372249,
+          "lng": 72.8591728,
+          "rsCode": "RS-MUM-021",
+          "beat": "Borivali West",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "NLB"
+        ],
+        "submittedBy": "fieldb@kwality.in",
+        "photoPair": "06",
+        "proposeSlot": 1,
+        "proposeElement": "GSB",
+        "proposeElementId": "c530faab5aaaf7b537b979600"
+      }
+    ],
+    "normal": [
+      {
+        "recceId": "c0b2f15e69fd0129ef1b2319e",
+        "installId": "c63e92c3425bba77d267bab4f",
+        "site": {
+          "id": "c884deeb23f04ae27e001c794",
+          "code": "KWO210767",
+          "name": "Royal Juice Centre",
+          "lat": 19.0690116,
+          "lng": 72.884488,
+          "rsCode": "RS-MUM-033",
+          "beat": "Kurla West",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "NLB"
+        ],
+        "submittedBy": "fieldc@kwality.in",
+        "photoPair": "08"
+      },
+      {
+        "recceId": "c9b033614d549340811695f3f",
+        "installId": "cfa0290c5abe726bfd20cf24d",
+        "site": {
+          "id": "cceb4cfa7df869bccd63dbf3d",
+          "code": "KWO211205",
+          "name": "Sai Juice Centre",
+          "lat": 19.2363168,
+          "lng": 73.1316892,
+          "rsCode": "RS-THN-007",
+          "beat": "Kalyan West",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "FBS",
+          "STD"
+        ],
+        "submittedBy": "fieldd@kwality.in",
+        "photoPair": "08"
+      },
+      {
+        "recceId": "c8204a73f2197db50142d607f",
+        "installId": "cd54946365a5e4eace60ad271",
+        "site": {
+          "id": "c9603f75f19c21d9eca741b15",
+          "code": "KWO210202",
+          "name": "Balaji Snacks Corner",
+          "lat": 19.1895453,
+          "lng": 72.8488669,
+          "rsCode": "RS-MUM-009",
+          "beat": "Malad West",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "GSB"
+        ],
+        "submittedBy": "fieldb@kwality.in",
+        "photoPair": "10"
+      }
+    ]
+  },
+  "video5_hoApprovals": {
+    "login": "admin@kwality.in",
+    "usage": "Take n uses items [3n-3..] of recceHoPending and [2n-2..] of auditRejectedHoPending, [n-1] of reclassifyPending / manualHoPending.",
+    "recceHoPending": [
+      {
+        "recceId": "ce15417053d69c5573ce8043d",
+        "installId": null,
+        "site": {
+          "id": "c7372f2cda309865fc42f3222",
+          "code": "KWO210990",
+          "name": "Sagar Kirana Stores",
+          "lat": 19.1779588,
+          "lng": 72.9385355,
+          "rsCode": "RS-MUM-041",
+          "beat": "Mulund West",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "NLB",
+          "DNG"
+        ],
+        "submittedBy": "fieldc@kwality.in",
+        "photoPair": "05"
+      },
+      {
+        "recceId": "c7c100cd601d18fba0fdc050a",
+        "installId": null,
+        "site": {
+          "id": "c9cdaf02b863029a985aeac8b",
+          "code": "KWO210172",
+          "name": "Annapurna Ice Cream Parlour",
+          "lat": 19.1638897,
+          "lng": 72.8486615,
+          "rsCode": "RS-MUM-009",
+          "beat": "Aarey Road",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "FBS",
+          "STD"
+        ],
+        "submittedBy": "fieldb@kwality.in",
+        "photoPair": "01"
+      },
+      {
+        "recceId": "cd970c61b2a4aedcf2ab18269",
+        "installId": null,
+        "site": {
+          "id": "cd08622671f3aa4d237f94d40",
+          "code": "KWO210267",
+          "name": "Om Departmental Store",
+          "lat": 19.1622838,
+          "lng": 72.8620736,
+          "rsCode": "RS-MUM-009",
+          "beat": "Goregaon East",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "FBS"
+        ],
+        "submittedBy": "fieldb@kwality.in",
+        "photoPair": "12"
+      },
+      {
+        "recceId": "c4b49e208b86db68cddfb958b",
+        "installId": null,
+        "site": {
+          "id": "ccfbab40fd63ef8a26bbdf860",
+          "code": "KWO210902",
+          "name": "Gokul Super Mart",
+          "lat": 19.1656532,
+          "lng": 72.9516318,
+          "rsCode": "RS-MUM-041",
+          "beat": "Mulund East",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "GSB",
+          "STD"
+        ],
+        "submittedBy": "fieldc@kwality.in",
+        "photoPair": "09"
+      },
+      {
+        "recceId": "c9f6718c0dc784447feef1d6a",
+        "installId": null,
+        "site": {
+          "id": "c87927da8700d13fcd71dbb7a",
+          "code": "KWO210255",
+          "name": "New Juice Centre",
+          "lat": 19.1644527,
+          "lng": 72.8664846,
+          "rsCode": "RS-MUM-009",
+          "beat": "Goregaon East",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "GSB",
+          "DNG"
+        ],
+        "submittedBy": "fieldb@kwality.in",
+        "photoPair": "07"
+      },
+      {
+        "recceId": "c9885075b98d9d7fdb7eb40f2",
+        "installId": null,
+        "site": {
+          "id": "cbdcd1874b3b2ebafb97e5a00",
+          "code": "KWO210570",
+          "name": "Annapurna Juice Centre",
+          "lat": 19.0141699,
+          "lng": 72.8426834,
+          "rsCode": "RS-MUM-031",
+          "beat": "Shivaji Park",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "NLB",
+          "DNG"
+        ],
+        "submittedBy": "fieldc@kwality.in",
+        "photoPair": "10"
+      },
+      {
+        "recceId": "cea5ad27154869decd1c12f10",
+        "installId": null,
+        "site": {
+          "id": "c2dfa5e005b0e7cdff3b046d3",
+          "code": "KWO210580",
+          "name": "Bharat Kirana Stores",
+          "lat": 19.023987,
+          "lng": 72.845965,
+          "rsCode": "RS-MUM-031",
+          "beat": "Dadar TT",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "FBS"
+        ],
+        "submittedBy": "fieldc@kwality.in",
+        "photoPair": "04"
+      },
+      {
+        "recceId": "c106d1e172cbaa3f816ee1fe0",
+        "installId": null,
+        "site": {
+          "id": "c3fe8917636638f826afe5771",
+          "code": "KWO210430",
+          "name": "Ramdev General Stores",
+          "lat": 19.2317922,
+          "lng": 72.8548196,
+          "rsCode": "RS-MUM-021",
+          "beat": "Borivali West",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "NLB"
+        ],
+        "submittedBy": "fieldb@kwality.in",
+        "photoPair": "08"
+      },
+      {
+        "recceId": "c1546b3c06924e1d7a7c48e6e",
+        "installId": null,
+        "site": {
+          "id": "c195b64059b8aaa3b62f722e4",
+          "code": "KWO211035",
+          "name": "Jain Departmental Store",
+          "lat": 19.2150674,
+          "lng": 72.987803,
+          "rsCode": "RS-THN-003",
+          "beat": "Majiwada",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "NLB"
+        ],
+        "submittedBy": "fieldd@kwality.in",
+        "photoPair": "04"
+      }
+    ],
+    "manualHoPending": [
+      {
+        "recceId": "cae416706ba8e395ed7b3c43f",
+        "installId": null,
+        "site": {
+          "id": "c3ac114de5361cfa39d460978",
+          "code": "MAN-d966530a-d8ac-4a78-aa13-6ceee222382a",
+          "name": "Hanuman Cold Drinks",
+          "lat": null,
+          "lng": null,
+          "rsCode": null,
+          "beat": null,
+          "gsbAllowed": false
+        },
+        "elements": [
+          "NLB",
+          "DNG"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "03"
+      },
+      {
+        "recceId": "c14a694b7848541512ee1385d",
+        "installId": null,
+        "site": {
+          "id": "c2b34a675a4c12688281c056d",
+          "code": "KWO-NEW-7781",
+          "name": "Sri Venkatesh Kirana",
+          "lat": null,
+          "lng": null,
+          "rsCode": null,
+          "beat": null,
+          "gsbAllowed": false
+        },
+        "elements": [
+          "NLB"
+        ],
+        "submittedBy": "fielda@kwality.in",
+        "photoPair": "06"
+      },
+      {
+        "recceId": "c9f2c2bfb65fee6f88b3767bb",
+        "installId": null,
+        "site": {
+          "id": "c0f5710adb57ed0713d98b914",
+          "code": "KWO-NEW-7782",
+          "name": "Tulsi Ice Cream Point",
+          "lat": null,
+          "lng": null,
+          "rsCode": null,
+          "beat": null,
+          "gsbAllowed": false
+        },
+        "elements": [
+          "FBS"
+        ],
+        "submittedBy": "fieldd@kwality.in",
+        "photoPair": "08"
+      }
+    ],
+    "auditRejectedHoPending": [
+      {
+        "recceId": "cfe3b156caa1b528562011d3e",
+        "installId": "c9586d018e7d7c20789594ab9",
+        "site": {
+          "id": "caf2b7d7eed910af1c0727444",
+          "code": "KWO211475",
+          "name": "Ramdev Refreshments",
+          "lat": 19.0216793,
+          "lng": 73.0392523,
+          "rsCode": "RS-NMB-006",
+          "beat": "CBD Belapur",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "FBS"
+        ],
+        "submittedBy": "fieldd@kwality.in",
+        "photoPair": "06"
+      },
+      {
+        "recceId": "c1105d3389bf742e4ed67a3fe",
+        "installId": "c2bca56022a6b094bb911f70e",
+        "site": {
+          "id": "cd310ab9ead78738d5d83e74b",
+          "code": "KWO210297",
+          "name": "Krishna Super Mart",
+          "lat": 19.1859593,
+          "lng": 72.8478133,
+          "rsCode": "RS-MUM-009",
+          "beat": "Evershine Nagar",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "NLB"
+        ],
+        "submittedBy": "fieldb@kwality.in",
+        "photoPair": "03"
+      },
+      {
+        "recceId": "c38abd01e0fd27b6798e6d2b5",
+        "installId": "cbf3c4381274fad952e1b913c",
+        "site": {
+          "id": "c8b312db4d1af1b72e293bd7d",
+          "code": "KWO211480",
+          "name": "Annapurna Snacks Corner",
+          "lat": 18.9994746,
+          "lng": 73.1256639,
+          "rsCode": "RS-NMB-006",
+          "beat": "New Panvel",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "FBS"
+        ],
+        "submittedBy": "fieldd@kwality.in",
+        "photoPair": "05"
+      },
+      {
+        "recceId": "cd0280bfc5f7f63dbe8504bea",
+        "installId": "cb17ac81cabcd5c4ef5c0e2af",
+        "site": {
+          "id": "c1fc56cf9f674e47353d3244c",
+          "code": "KWO210935",
+          "name": "Gokul Juice Centre",
+          "lat": 19.0477001,
+          "lng": 72.8873872,
+          "rsCode": "RS-MUM-041",
+          "beat": "Tilak Nagar",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "GSB"
+        ],
+        "submittedBy": "fieldc@kwality.in",
+        "photoPair": "02"
+      },
+      {
+        "recceId": "cb7af91de2081fbf6fe397c0d",
+        "installId": "c7b96ca37f9e6c0592694535c",
+        "site": {
+          "id": "cfe73e1e025197ff4815d4bb7",
+          "code": "KWO210669",
+          "name": "Ambika Departmental Store",
+          "lat": 19.0173534,
+          "lng": 72.8549323,
+          "rsCode": "RS-MUM-031",
+          "beat": "Dadar TT",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "FBS",
+          "SST"
+        ],
+        "submittedBy": "fieldc@kwality.in",
+        "photoPair": "05"
+      },
+      {
+        "recceId": "caca74037f96bf7aa670efa59",
+        "installId": "c38dde3d645f5f9c883313dc9",
+        "site": {
+          "id": "cc34a0fe452dcdc9fe79be67b",
+          "code": "KWO210722",
+          "name": "Bharat Dairy & Sweets",
+          "lat": 19.0641877,
+          "lng": 72.8755455,
+          "rsCode": "RS-MUM-033",
+          "beat": "Nehru Nagar",
+          "gsbAllowed": false
+        },
+        "elements": [
+          "NLB"
+        ],
+        "submittedBy": "fieldc@kwality.in",
+        "photoPair": "03"
+      }
+    ],
+    "reclassifyPending": [
+      {
+        "recceId": "ceed7bc9d9a3f7682fbe8210a",
+        "installId": "cda9d2f1924af66e5c20099d9",
+        "site": {
+          "id": "ce5f6318fc521119d5bc46dd3",
+          "code": "KWO211476",
+          "name": "New Ice Cream Parlour",
+          "lat": 19.0476751,
+          "lng": 73.0730327,
+          "rsCode": "RS-NMB-006",
+          "beat": "Kharghar Sector 12",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "NLB"
+        ],
+        "submittedBy": "fieldd@kwality.in",
+        "photoPair": "06"
+      },
+      {
+        "recceId": "cc1ec67b966040b5743cd72ed",
+        "installId": "c2cbf86e80ddeb0257665c95c",
+        "site": {
+          "id": "c17ff65d2782ceb7cc865e153",
+          "code": "KWO211492",
+          "name": "Navkar Kirana Stores",
+          "lat": 19.0333162,
+          "lng": 73.0167828,
+          "rsCode": "RS-NMB-006",
+          "beat": "Nerul West",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "NLB"
+        ],
+        "submittedBy": "fieldd@kwality.in",
+        "photoPair": "06"
+      },
+      {
+        "recceId": "c2632a6a07d14777f66080aac",
+        "installId": "ceab40dd158000a420ce878c3",
+        "site": {
+          "id": "c378d2c0a7e4b3dfc66536202",
+          "code": "KWO211365",
+          "name": "Hari Om Bakery",
+          "lat": 19.0731577,
+          "lng": 72.999049,
+          "rsCode": "RS-NMB-002",
+          "beat": "Sanpada",
+          "gsbAllowed": true
+        },
+        "elements": [
+          "NLB"
+        ],
+        "submittedBy": "fieldd@kwality.in",
+        "photoPair": "12"
+      }
+    ]
+  },
+  "video6_admin": {
+    "login": "admin@kwality.in",
+    "outletUploadFile": "training-videos/assets/outlet-upload-demo.xlsx",
+    "outletUploadNote": "300 rows: 297 valid NEW outlets (codes KWO3xxxxx) + 3 deliberate error rows (missing beat / unknown vendor / bad lat) so the error report is non-empty. Each re-take must reseed (codes become existing → updates).",
+    "deactivateFile": "training-videos/assets/outlet-deactivate-demo.xlsx",
+    "deactivateCodes": [
+      "KWO210700",
+      "KWO210736",
+      "KWO210718",
+      "KWO210706",
+      "KWO210688",
+      "KWO210682",
+      "KWO210693",
+      "KWO210690",
+      "KWO210701",
+      "KWO210694"
+    ],
+    "manualTasks": [
+      "c15fe58067e4c3028e8ce6d06",
+      "c6300c0e9f945d5626ad7bc7c"
+    ]
+  }
+}

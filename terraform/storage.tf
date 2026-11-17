@@ -51,6 +51,21 @@ resource "google_storage_bucket" "files" {
     }
   }
 
+  # Derived photo renditions (posm-media-derived/<clientId>/… — watermarked full views + 400px
+  # thumbnails). A pure CACHE: the media service regenerates any missing rendition on the next view,
+  # so deleting 30 days after creation only bounds storage (and clears renditions orphaned by a
+  # caption / RENDER_VERSION change). Never touches the original client photos under posm-media/.
+  # ⚠️ Also applied directly with gcloud on 2026-11-17 (both buckets) — terraform apply was pending.
+  lifecycle_rule {
+    condition {
+      age            = 30
+      matches_prefix = ["posm-media-derived/"]
+    }
+    action {
+      type = "Delete"
+    }
+  }
+
   # Abort stale resumable uploads.
   lifecycle_rule {
     condition {
