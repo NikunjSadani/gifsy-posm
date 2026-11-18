@@ -568,7 +568,7 @@ function ReccePageInner({ params }: { params: Promise<{ siteId: string }> }) {
               value={outletNameInput}
               onChange={(e) => setOutletNameEdit(e.target.value)}
               placeholder="Enter outlet name"
-              maxLength={200}
+              maxLength={300}
               className="w-full rounded-xl border-2 border-gray-200 px-3 py-3 text-sm text-gray-900 focus:border-[var(--brand-primary)] focus:outline-none"
             />
             <p className="mt-1.5 text-xs text-gray-400">Pre-filled from records — edit if the outlet name differs on site.</p>

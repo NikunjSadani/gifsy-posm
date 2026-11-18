@@ -65,6 +65,18 @@ export function boundingBox(c: { lat: number; lng: number }, radiusKm: number) {
   };
 }
 
+/**
+ * An OPTIONAL nullable outlet text field (phone/region/state/cluster/town/rsName/asmIdCode/channel/
+ * address/pincode): a blank or whitespace-only value is stored as NULL, never ''. The edit form sends
+ * a trimmed '' for a cleared field; storing '' would sort it FIRST under the Recce Report's
+ * `nulls: 'last'` ordering and read as "set". Non-blank values are stored as sent. Mirrors the bulk
+ * upload engine and the manual-recce outlet create, which already store NULL for blanks. Migration
+ * 20261118120000_normalize_blank_site_fields cleaned the '' rows written before this.
+ */
+export function blankToNull(v: string | null | undefined): string | null {
+  return v == null || v.trim() === '' ? null : v;
+}
+
 // The outlet BULK upload / bulk deactivate are background jobs (docs/plans/
 // OUTLET-UPLOAD-BACKGROUND-JOB-PLAN.md): POST /sites/bulk-upload|bulk-deactivate → BulkJobsService,
 // the parse/validate/save engine → ../bulk-jobs/site-bulk.engine.ts. Only the templates live here.
@@ -609,7 +621,7 @@ export class SitesService {
     exists: boolean;
     site?: {
       id: string; code: string; name: string; address: string | null; phone: string | null;
-      pincode: string | null; rsName: string | null; gsbAllowed: boolean;
+      pincode: string | null; beatName: string | null; rsName: string | null; gsbAllowed: boolean;
       /** D6: the APP flow at this outlet is closed by an ASM rejection (manual recces still allowed). */
       asmRejectedFinal: boolean;
     };
@@ -627,7 +639,7 @@ export class SitesService {
       where: { ...scope, id: { in: ids } },
       select: {
         id: true, clientId: true, code: true, name: true, address: true, phone: true,
-        pincode: true, rsName: true, gsbAllowed: true,
+        pincode: true, beatName: true, rsName: true, gsbAllowed: true,
       },
     });
     if (!site) return { exists: false };
@@ -660,20 +672,20 @@ export class SitesService {
           clientId,
           code,
           name: dto.name,
-          phone: dto.phone ?? null,
+          phone: blankToNull(dto.phone),
           lat: dto.lat ?? null,
           lng: dto.lng ?? null,
-          region: dto.region ?? null,
-          state: dto.state ?? null,
-          cluster: dto.cluster ?? null,
-          town: dto.town ?? null,
+          region: blankToNull(dto.region),
+          state: blankToNull(dto.state),
+          cluster: blankToNull(dto.cluster),
+          town: blankToNull(dto.town),
           rsCode: dto.rsCode ?? null,
-          rsName: dto.rsName ?? null,
-          asmIdCode: dto.asmIdCode ?? null,
+          rsName: blankToNull(dto.rsName),
+          asmIdCode: blankToNull(dto.asmIdCode),
           beatName: dto.beatName ?? null,
-          channel: dto.channel ?? null,
-          address: dto.address ?? null,
-          pincode: dto.pincode ?? null,
+          channel: blankToNull(dto.channel),
+          address: blankToNull(dto.address),
+          pincode: blankToNull(dto.pincode),
           vendorId: dto.vendorId ?? null,
           asmUserId: dto.asmUserId ?? null,
           gsbAllowed: dto.gsbAllowed ?? false,
@@ -709,20 +721,20 @@ export class SitesService {
       data.code = code;
     }
     if (dto.name !== undefined) data.name = dto.name;
-    if (dto.phone !== undefined) data.phone = dto.phone;
+    if (dto.phone !== undefined) data.phone = blankToNull(dto.phone);
     if (dto.lat !== undefined) data.lat = dto.lat;
     if (dto.lng !== undefined) data.lng = dto.lng;
-    if (dto.region !== undefined) data.region = dto.region;
-    if (dto.state !== undefined) data.state = dto.state;
-    if (dto.cluster !== undefined) data.cluster = dto.cluster;
-    if (dto.town !== undefined) data.town = dto.town;
+    if (dto.region !== undefined) data.region = blankToNull(dto.region);
+    if (dto.state !== undefined) data.state = blankToNull(dto.state);
+    if (dto.cluster !== undefined) data.cluster = blankToNull(dto.cluster);
+    if (dto.town !== undefined) data.town = blankToNull(dto.town);
     if (dto.rsCode !== undefined) data.rsCode = dto.rsCode;
-    if (dto.rsName !== undefined) data.rsName = dto.rsName;
-    if (dto.asmIdCode !== undefined) data.asmIdCode = dto.asmIdCode;
+    if (dto.rsName !== undefined) data.rsName = blankToNull(dto.rsName);
+    if (dto.asmIdCode !== undefined) data.asmIdCode = blankToNull(dto.asmIdCode);
     if (dto.beatName !== undefined) data.beatName = dto.beatName;
-    if (dto.channel !== undefined) data.channel = dto.channel;
-    if (dto.address !== undefined) data.address = dto.address;
-    if (dto.pincode !== undefined) data.pincode = dto.pincode;
+    if (dto.channel !== undefined) data.channel = blankToNull(dto.channel);
+    if (dto.address !== undefined) data.address = blankToNull(dto.address);
+    if (dto.pincode !== undefined) data.pincode = blankToNull(dto.pincode);
     if (dto.gsbAllowed !== undefined) data.gsbAllowed = dto.gsbAllowed;
     if (dto.vendorId !== undefined) {
       data.vendor = dto.vendorId ? { connect: { id: dto.vendorId } } : { disconnect: true };

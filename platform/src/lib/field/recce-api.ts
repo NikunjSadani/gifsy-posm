@@ -331,6 +331,10 @@ export interface ManualRecceInput {
   outletName: string;
   outletAddress?: string;
   outletPhone?: string;
+  /** Optional postal PIN code (max 20, as the outlet master). Saved only on a NEW outlet. */
+  outletPincode?: string;
+  /** Optional beat name (max 120, as the outlet master). Saved only on a NEW outlet. */
+  outletBeatName?: string;
   posms: CapturedReccePosm[];
 }
 
@@ -348,9 +352,13 @@ export function submitManualRecce(input: ManualRecceInput) {
   const outletId = input.outletId?.trim();
   const outletAddress = input.outletAddress?.trim();
   const outletPhone = input.outletPhone?.trim();
+  const outletPincode = input.outletPincode?.trim();
+  const outletBeatName = input.outletBeatName?.trim();
   if (outletId) body.outletId = outletId;
   if (outletAddress) body.outletAddress = outletAddress;
   if (outletPhone) body.outletPhone = outletPhone;
+  if (outletPincode) body.outletPincode = outletPincode;
+  if (outletBeatName) body.outletBeatName = outletBeatName;
   return api.post<{ id: string; status: RecceStatus; recceMode?: RecceMode }>('/api/recce/manual', body);
 }
 

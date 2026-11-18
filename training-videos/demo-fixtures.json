@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-11-17T12:40:53.461Z",
+  "generatedAt": "2026-11-18T07:04:42.932Z",
   "howToReseed": "node C:/Users/nikun/gifsy-posm/training-videos/seed-demo.mjs",
   "clientId": "cmtcriffz0000fcihcsz6qzp8",
   "slug": "kwality",
@@ -594,7 +594,7 @@
           "gsbAllowed": true
         },
         "elements": [
-          "FBS"
+          "NLB"
         ],
         "submittedBy": "fielda@kwality.in",
         "photoPair": "11"
@@ -613,8 +613,7 @@
           "gsbAllowed": false
         },
         "elements": [
-          "NLB",
-          "DNG"
+          "NLB"
         ],
         "submittedBy": "fieldb@kwality.in",
         "photoPair": "07"
@@ -653,7 +652,8 @@
           "gsbAllowed": false
         },
         "elements": [
-          "NLB"
+          "NLB",
+          "SST"
         ],
         "submittedBy": "fielda@kwality.in",
         "photoPair": "01"
@@ -672,7 +672,7 @@
           "gsbAllowed": true
         },
         "elements": [
-          "GSB"
+          "FBS"
         ],
         "submittedBy": "fieldb@kwality.in",
         "photoPair": "10"
@@ -691,7 +691,8 @@
           "gsbAllowed": true
         },
         "elements": [
-          "GSB"
+          "FBS",
+          "SST"
         ],
         "submittedBy": "fielda@kwality.in",
         "photoPair": "11"
@@ -710,8 +711,7 @@
           "gsbAllowed": false
         },
         "elements": [
-          "FBS",
-          "DNG"
+          "NLB"
         ],
         "submittedBy": "fielda@kwality.in",
         "photoPair": "05"
@@ -731,7 +731,7 @@
         },
         "elements": [
           "NLB",
-          "FBS"
+          "STD"
         ],
         "submittedBy": "fieldb@kwality.in",
         "photoPair": "01"
@@ -750,8 +750,7 @@
           "gsbAllowed": false
         },
         "elements": [
-          "FBS",
-          "DNG"
+          "NLB"
         ],
         "submittedBy": "fielda@kwality.in",
         "photoPair": "02"
@@ -770,8 +769,7 @@
           "gsbAllowed": false
         },
         "elements": [
-          "NLB",
-          "STD"
+          "FBS"
         ],
         "submittedBy": "fielda@kwality.in",
         "photoPair": "11"
@@ -820,7 +818,7 @@
           "gsbAllowed": true
         },
         "elements": [
-          "GSB"
+          "NLB"
         ],
         "submittedBy": "fielda@kwality.in",
         "photoPair": "02",
@@ -884,8 +882,7 @@
           "gsbAllowed": true
         },
         "elements": [
-          "GSB",
-          "SST"
+          "NLB"
         ],
         "submittedBy": "fielda@kwality.in",
         "photoPair": "01",
@@ -906,7 +903,8 @@
           "gsbAllowed": false
         },
         "elements": [
-          "NLB"
+          "NLB",
+          "STD"
         ],
         "submittedBy": "fielda@kwality.in",
         "photoPair": "11",
@@ -927,7 +925,7 @@
           "gsbAllowed": true
         },
         "elements": [
-          "NLB",
+          "GSB",
           "DNG"
         ],
         "submittedBy": "fielda@kwality.in",
@@ -949,7 +947,7 @@
           "gsbAllowed": true
         },
         "elements": [
-          "FBS"
+          "GSB"
         ],
         "submittedBy": "fielda@kwality.in",
         "photoPair": "01",
@@ -991,7 +989,8 @@
           "gsbAllowed": false
         },
         "elements": [
-          "FBS"
+          "NLB",
+          "STD"
         ],
         "submittedBy": "fielda@kwality.in",
         "photoPair": "11",
@@ -1012,7 +1011,7 @@
           "gsbAllowed": false
         },
         "elements": [
-          "FBS"
+          "NLB"
         ],
         "submittedBy": "fielda@kwality.in",
         "photoPair": "12",
@@ -1034,7 +1033,7 @@
         },
         "elements": [
           "NLB",
-          "STD"
+          "FBS"
         ],
         "submittedBy": "fielda@kwality.in",
         "photoPair": "08",
@@ -1055,8 +1054,7 @@
           "gsbAllowed": false
         },
         "elements": [
-          "FBS",
-          "SST"
+          "NLB"
         ],
         "submittedBy": "fielda@kwality.in",
         "photoPair": "01",
@@ -1191,7 +1189,7 @@
         ],
         "submittedBy": "fieldc@kwality.in",
         "photoPair": "09",
-        "distanceFromRecceMeters": 183.69
+        "distanceFromRecceMeters": 183.56
       }
     ],
     "change": [
@@ -1296,8 +1294,7 @@
           "gsbAllowed": false
         },
         "elements": [
-          "FBS",
-          "STD"
+          "FBS"
         ],
         "submittedBy": "fieldd@kwality.in",
         "photoPair": "08"
@@ -1316,7 +1313,8 @@
           "gsbAllowed": true
         },
         "elements": [
-          "GSB"
+          "GSB",
+          "FBS"
         ],
         "submittedBy": "fieldb@kwality.in",
         "photoPair": "10"
@@ -1361,8 +1359,7 @@
           "gsbAllowed": false
         },
         "elements": [
-          "FBS",
-          "STD"
+          "NLB"
         ],
         "submittedBy": "fieldb@kwality.in",
         "photoPair": "01"
@@ -1381,7 +1378,8 @@
           "gsbAllowed": false
         },
         "elements": [
-          "FBS"
+          "NLB",
+          "STD"
         ],
         "submittedBy": "fieldb@kwality.in",
         "photoPair": "12"
@@ -1400,8 +1398,7 @@
           "gsbAllowed": true
         },
         "elements": [
-          "GSB",
-          "STD"
+          "FBS"
         ],
         "submittedBy": "fieldc@kwality.in",
         "photoPair": "09"
@@ -1420,7 +1417,7 @@
           "gsbAllowed": true
         },
         "elements": [
-          "GSB",
+          "NLB",
           "DNG"
         ],
         "submittedBy": "fieldb@kwality.in",
@@ -1519,8 +1516,7 @@
           "gsbAllowed": false
         },
         "elements": [
-          "NLB",
-          "DNG"
+          "NLB"
         ],
         "submittedBy": "fielda@kwality.in",
         "photoPair": "03"
@@ -1539,7 +1535,8 @@
           "gsbAllowed": false
         },
         "elements": [
-          "NLB"
+          "NLB",
+          "SST"
         ],
         "submittedBy": "fielda@kwality.in",
         "photoPair": "06"
@@ -1558,7 +1555,7 @@
           "gsbAllowed": false
         },
         "elements": [
-          "FBS"
+          "NLB"
         ],
         "submittedBy": "fieldd@kwality.in",
         "photoPair": "08"
@@ -1579,7 +1576,7 @@
           "gsbAllowed": true
         },
         "elements": [
-          "FBS"
+          "GSB"
         ],
         "submittedBy": "fieldd@kwality.in",
         "photoPair": "06"
@@ -1617,7 +1614,8 @@
           "gsbAllowed": false
         },
         "elements": [
-          "FBS"
+          "NLB",
+          "STD"
         ],
         "submittedBy": "fieldd@kwality.in",
         "photoPair": "05"
@@ -1655,8 +1653,7 @@
           "gsbAllowed": false
         },
         "elements": [
-          "FBS",
-          "SST"
+          "NLB"
         ],
         "submittedBy": "fieldc@kwality.in",
         "photoPair": "05"
@@ -1675,7 +1672,7 @@
           "gsbAllowed": false
         },
         "elements": [
-          "NLB"
+          "FBS"
         ],
         "submittedBy": "fieldc@kwality.in",
         "photoPair": "03"
@@ -1734,7 +1731,7 @@
           "gsbAllowed": true
         },
         "elements": [
-          "NLB"
+          "SST"
         ],
         "submittedBy": "fieldd@kwality.in",
         "photoPair": "12"

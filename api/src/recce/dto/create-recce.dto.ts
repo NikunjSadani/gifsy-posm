@@ -149,11 +149,12 @@ export class CreateRecceDto {
 
   /**
    * Outlet name as observed by the rep (pre-filled from the master, editable). Optional; stored
-   * WITH the recce for reviewers to see. Never changes the outlet master.
+   * WITH the recce for reviewers to see. Never changes the outlet master. 300 = the outlet master's
+   * own name limit (CreateSiteDto/UpdateSiteDto.name), since the field is prefilled from it.
    */
   @IsOptional()
   @IsString()
-  @MaxLength(200, { message: 'Outlet name must be at most 200 characters' })
+  @MaxLength(300, { message: 'Outlet name must be at most 300 characters' })
   outletName?: string;
 
   @IsArray()

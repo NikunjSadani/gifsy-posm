@@ -16,7 +16,14 @@ import {
   type PlanElementInput,
   type SlidePlan,
 } from './outlet-pptx.helper';
-import { readPhoto, columnsForMode, type RepRecce, type ReportMode } from './outlet-execution.helper';
+import {
+  readPhoto,
+  columnsForMode,
+  type RepRecce,
+  type ReportMode,
+  type ReportSortDir,
+  type ReportSortKey,
+} from './outlet-execution.helper';
 import {
   EmailReportsConfig,
   DEFAULT_ASM_RECCE_REMINDER,
@@ -85,11 +92,11 @@ function pptxDecoders() {
 }
 
 /**
- * The ONE Prisma include that feeds the full 56-column Outlet Execution Report row builder (column
+ * The ONE Prisma include that feeds the full 59-column Outlet Execution Report row builder (column
  * overhaul 2026-11-06 — the report is always the full layout now, so there is a single include for
  * both modes). ONE ROW PER RECCE: load ALL of the outlet's recces (1 app + N manual). A Site
  * `findMany` with this `include` returns ALL Site scalars (region/state/cluster/asmIdCode/lat/lng/
- * createdAt/rsCode/rsName/status/…) so the outlet-master columns need no explicit select. `include`
+ * createdAt/rsCode/rsName/status/beatName/address/pincode/…) so the outlet-master columns need no explicit select. `include`
  * (not `select`) on the recce returns ALL Recce scalars — recceMode, status, hoReviewStatus,
  * observedOutletName, capturedAt/receivedAt, the ASM/HO approval stamps + rejection reasons — so the
  * RepRecce fields flow through. Loaded explicitly: the USER relations (submittedBy promoterCode,
@@ -131,15 +138,77 @@ const OUTLET_REPORT_INCLUDE = {
   },
 } satisfies Prisma.SiteInclude;
 
-/** The report include — the single full include (both modes load everything the 56-column layout
+/** The report include — the single full include (both modes load everything the 59-column layout
  *  needs; `mode` only drives the row filter in the helper). */
 function outletReportInclude(_mode: ReportMode): Prisma.SiteInclude {
   return OUTLET_REPORT_INCLUDE;
 }
 
-/** Normalise the DTO's `mode` query param to the report variant (default `recce`). */
+/** Normalise the DTO's `mode` query param to the report variant. An omitted mode is `all` (the
+ *  pre-toggle default: every outlet incl. "Not started"); the DTO 400s any unknown value. */
 function reportMode(mode: string | undefined): ReportMode {
-  return mode === 'installed' ? 'installed' : 'recce';
+  return mode === 'installed' ? 'installed' : mode === 'recce' ? 'recce' : 'all';
+}
+
+/**
+ * The per-mode outlet narrowing for the report's Site `where` — pushed into the query so `total`,
+ * paging and the "N outlets" header count ONLY the outlets the mode lists (the row builder applies
+ * the matching row filter, so the two can never disagree):
+ *   - `all`       → no narrowing (every outlet, incl. no-recce "Not started" ones);
+ *   - `recce`     → outlets with ≥1 recce;
+ *   - `installed` → outlets with ≥1 recce that has an installation.
+ */
+export function reportModeSiteWhere(mode: ReportMode): Prisma.SiteWhereInput {
+  if (mode === 'installed') return { recces: { some: { installation: { isNot: null } } } };
+  if (mode === 'recce') return { recces: { some: {} } };
+  return {};
+}
+
+/** The default report order (no `sortBy`): outlet code asc, then the unique `id` tiebreaker. */
+const DEFAULT_OUTLET_ORDER: Prisma.SiteOrderByWithRelationInput[] = [{ code: 'asc' }, { id: 'asc' }];
+
+/**
+ * The click-to-sort WHITELIST: report column key → the Site `orderBy` for a direction. The ONLY way a
+ * `sortBy` reaches Prisma (the DTO's `@IsIn` already 400s anything else; an unmapped key falls back to
+ * the default order here too). Nullable Site columns put blanks LAST in both directions (`nulls:
+ * 'last'`) so empty cells never flood page 1. `vendor` sorts by the related Vendor's name — Vendor.name
+ * is non-null so Prisma offers no `nulls` option there: Postgres places vendor-less outlets LAST for
+ * asc and FIRST for desc. `outletStatus` sorts by the SiteStatus enum's declaration order.
+ */
+const OUTLET_SORT_MAP: Record<ReportSortKey, (dir: ReportSortDir) => Prisma.SiteOrderByWithRelationInput> = {
+  region: (sort) => ({ region: { sort, nulls: 'last' } }),
+  state: (sort) => ({ state: { sort, nulls: 'last' } }),
+  cluster: (sort) => ({ cluster: { sort, nulls: 'last' } }),
+  asmId: (sort) => ({ asmIdCode: { sort, nulls: 'last' } }),
+  rsCode: (sort) => ({ rsCode: { sort, nulls: 'last' } }),
+  rsName: (sort) => ({ rsName: { sort, nulls: 'last' } }),
+  outletCode: (sort) => ({ code: sort }),
+  outletName: (sort) => ({ name: sort }),
+  beatName: (sort) => ({ beatName: { sort, nulls: 'last' } }),
+  outletStatus: (sort) => ({ status: sort }),
+  address: (sort) => ({ address: { sort, nulls: 'last' } }),
+  pincode: (sort) => ({ pincode: { sort, nulls: 'last' } }),
+  outletUploadDate: (sort) => ({ createdAt: sort }),
+  vendor: (sort) => ({ vendor: { name: sort } }),
+};
+
+/**
+ * The report's Site `orderBy` for the DTO's `sortBy`/`sortDir`. No (or an unmapped) `sortBy` → the
+ * default order EXACTLY (code asc, id asc). A sort ALWAYS ends with the unique `{ id: 'asc' }`
+ * tiebreaker (Site.code is unique only per tenant, and region/state/… repeat freely), so skip/take
+ * paging is deterministic and never skips or duplicates an outlet across pages. `outletCode` keeps a
+ * code tie (platform-wide view) ordered by id too.
+ */
+export function outletReportOrderBy(
+  sortBy: string | undefined,
+  sortDir: string | undefined,
+): Prisma.SiteOrderByWithRelationInput[] {
+  const build = sortBy && Object.prototype.hasOwnProperty.call(OUTLET_SORT_MAP, sortBy)
+    ? OUTLET_SORT_MAP[sortBy as ReportSortKey]
+    : undefined;
+  if (!build) return DEFAULT_OUTLET_ORDER.map((o) => ({ ...o }));
+  const dir: ReportSortDir = sortDir === 'desc' ? 'desc' : 'asc';
+  return [build(dir), { id: 'asc' }];
 }
 
 /** The raw digest counts for one tenant (all tenant-scoped, never cross-tenant). */
@@ -815,12 +884,10 @@ export class ReportsService {
     const fleetId = this.vendorFleetId(user);
     if (fleetId) where.vendorId = fleetId;
     else if (q.vendorId) where.vendorId = q.vendorId;
-    // Installed mode: restrict to outlets that have at least one installed recce, so `total` reflects
-    // outlets with installations and pages aren't padded with install-less outlets (the row builder
-    // then emits exactly those recces that HAVE an installation).
-    if (reportMode(q.mode) === 'installed') {
-      where.recces = { some: { installation: { isNot: null } } };
-    }
+    // Mode narrowing (All | Recce | Installed): restrict to the outlets the mode lists, so `total`
+    // and paging count exactly those outlets (the row builder then emits the matching rows). AND-ed
+    // onto the tenant / fleet / text scope above — it only ever NARROWS.
+    Object.assign(where, reportModeSiteWhere(reportMode(q.mode)));
     return where;
   }
 
@@ -836,18 +903,19 @@ export class ReportsService {
     const [sites, total] = await Promise.all([
       this.prisma.site.findMany({
         where,
-        // `id` tiebreaker (matching the xlsx export): Site.code is unique only PER tenant, so the
-        // un-assumed GIFSY platform-wide view can have two tenants share a code — without a unique
-        // tiebreaker, skip/take paging could skip or duplicate a row across pages.
-        orderBy: [{ code: 'asc' }, { id: 'asc' }],
+        // Click-to-sort (whitelisted) or the default code asc — ALWAYS with the unique `id`
+        // tiebreaker (matching the xlsx export): Site.code is unique only PER tenant and sortable
+        // outlet columns repeat freely, so without it skip/take could skip/duplicate across pages.
+        orderBy: outletReportOrderBy(q.sortBy, q.sortDir),
         skip,
         take,
         include: outletReportInclude(mode),
       }),
       this.prisma.site.count({ where }),
     ]);
-    // flatMap: each site expands to one row per recce (recce mode: app-only → 1, mixed → 1 + N,
-    // none → 1; installed mode: one per recce WITH an installation, else 0).
+    // flatMap: each site expands to one row per recce (all mode: app-only → 1, mixed → 1 + N,
+    // none → 1 "Not started"; recce mode: same minus the "Not started" row (such outlets are not
+    // loaded); installed mode: one per recce WITH an installation).
     const rows = sites.flatMap((s) => buildOutletExecutionRows(s as unknown as RepSite, mode));
     return { rows, total };
   }
@@ -916,8 +984,10 @@ export class ReportsService {
 
   /**
    * GET /v1/reports/outlet-execution.xlsx — EVERY matching row as a streamed .xlsx (no row cap).
-   * Rows are pulled in {@link OUTLET_EXPORT_BATCH}-sized pages by a stable `id` cursor (unique, so
-   * inserts during a long export can't skip or duplicate rows) and written straight to the response
+   * Rows follow the screen's click-to-sort (`sortBy`/`sortDir`, same whitelist as the JSON view) or the
+   * default code order. Default order: pulled in {@link OUTLET_EXPORT_BATCH}-sized pages by a stable
+   * `id` cursor (unique, so inserts during a long export can't skip or duplicate rows); a custom sort
+   * pages over an ordered id snapshot instead (see below). Either way rows are written straight to the response
    * stream, so peak memory is one batch regardless of tenant size. The explicit header list keeps a
    * zero-row export as a header-only sheet. Returns a Readable the controller hands to StreamableFile.
    */
@@ -939,24 +1009,66 @@ export class ReportsService {
     // app surface (the backend sits behind the Next proxy and can't reliably know it). Validated +
     // remapped per-cell in mediaHyperlinkTarget; an absent/invalid origin degrades to a relative link.
     const origin = q.origin;
-    let cursorId: string | undefined;
-    let exhausted = false;
-
-    const nextBatch = async (): Promise<Record<string, string | HyperlinkCell>[]> => {
-      if (exhausted) return [];
-      const sites = await this.prisma.site.findMany({
-        where,
-        orderBy: [{ code: 'asc' }, { id: 'asc' }],
-        take: OUTLET_EXPORT_BATCH,
-        ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
-        include,
-      });
-      if (sites.length < OUTLET_EXPORT_BATCH) exhausted = true;
-      if (sites.length > 0) cursorId = sites[sites.length - 1].id;
-      return sites
-        .flatMap((s) => buildOutletExecutionRows(s as unknown as RepSite, mode, onlyRecceIds))
+    const toRecords = (sites: unknown[]) =>
+      sites
+        .flatMap((s) => buildOutletExecutionRows(s as RepSite, mode, onlyRecceIds))
         .map((r) => this.rowToXlsxRecord(r, origin, columns));
-    };
+
+    let nextBatch: () => Promise<Record<string, string | HyperlinkCell>[]>;
+    if (!q.sortBy) {
+      // DEFAULT order (code asc, id asc) — unchanged: an `id` cursor over the same orderBy.
+      let cursorId: string | undefined;
+      let exhausted = false;
+      nextBatch = async () => {
+        // streamXlsx ends on the first EMPTY batch, so keep advancing the cursor until a batch yields
+        // rows or the cursor is exhausted — a whole batch of outlets can emit ZERO rows (e.g. the
+        // drill-down's record-strict `onlyRecceIds`), which must not cut the file short.
+        while (!exhausted) {
+          const sites = await this.prisma.site.findMany({
+            where,
+            orderBy: outletReportOrderBy(undefined, undefined),
+            take: OUTLET_EXPORT_BATCH,
+            ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
+            include,
+          });
+          if (sites.length < OUTLET_EXPORT_BATCH) exhausted = true;
+          if (sites.length > 0) cursorId = sites[sites.length - 1].id;
+          const records = toRecords(sites);
+          if (records.length > 0) return records;
+        }
+        return [];
+      };
+    } else {
+      // CLICK-TO-SORT order: an ID SNAPSHOT, not a cursor. Prisma's cursor paging compares the
+      // cursor row's orderBy values, which mis-pages on a NULL sort value (`= NULL` is never true →
+      // rows after a blank region/state/… would be silently skipped). So: ONE light query takes every
+      // matching Site id in the exact (whitelisted, id-tiebroken) sort order — ids only, no include,
+      // a few MB even for 100k outlets — then each batch loads its slice by `id in` and is re-ordered
+      // to the snapshot. Every outlet appears exactly once (no skip/dup even if rows are inserted or
+      // edited mid-export; a site deleted mid-export just drops out of its batch).
+      const orderBy = outletReportOrderBy(q.sortBy, q.sortDir);
+      let ids: string[] | null = null;
+      let offset = 0;
+      nextBatch = async () => {
+        if (ids === null) {
+          ids = (await this.prisma.site.findMany({ where, orderBy, select: { id: true } })).map((s) => s.id);
+        }
+        // streamXlsx ends on the first EMPTY batch, so keep pulling slices until one yields rows (a
+        // slice can come back empty if its outlets were deleted mid-export) or the snapshot is done.
+        while (offset < ids.length) {
+          const slice = ids.slice(offset, offset + OUTLET_EXPORT_BATCH);
+          offset += slice.length;
+          const loaded = await this.prisma.site.findMany({
+            where: { AND: [where, { id: { in: slice } }] },
+            include,
+          });
+          const byId = new Map(loaded.map((s) => [s.id, s]));
+          const records = toRecords(slice.map((id) => byId.get(id)).filter((s) => s !== undefined));
+          if (records.length > 0) return records;
+        }
+        return [];
+      };
+    }
 
     // The export includes EVERY column for the mode — the install group + excel-only audit groups
     // included (col.label is both the header and the per-row key streamXlsx projects onto).
@@ -985,7 +1097,7 @@ export class ReportsService {
   async outletExecutionPptx(
     user: JwtPayload,
     outletCodesRaw: string | undefined,
-    mode: ReportMode = 'recce',
+    mode: ReportMode = 'all',
   ): Promise<Buffer> {
     const pptx = await this.buildRecceDeck(user, outletCodesRaw, mode);
     // nodebuffer output → a Node Buffer ready for StreamableFile. (The media-encode step inside
@@ -1004,7 +1116,7 @@ export class ReportsService {
   async buildRecceDeck(
     user: JwtPayload,
     outletCodesRaw: string | undefined,
-    mode: ReportMode = 'recce',
+    mode: ReportMode = 'all',
   ): Promise<PptxGenJS> {
     const codes = this.parsePptxOutletCodes(outletCodesRaw);
 
@@ -1081,7 +1193,8 @@ export class ReportsService {
   private async buildOutletSlidePlan(
     user: JwtPayload,
     site: RepSite,
-    mode: ReportMode = 'recce',
+    // `all` and `recce` both render the recce slide; only `installed` renders the before/after slide.
+    mode: ReportMode = 'all',
   ): Promise<SlidePlan> {
     const recce = this.pickPrimaryRecce(site);
     if (!recce) {

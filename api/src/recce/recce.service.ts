@@ -271,6 +271,8 @@ export class RecceService {
               name: outletName,
               address: dto.outletAddress?.trim() || null,
               phone: dto.outletPhone?.trim() || null,
+              pincode: dto.outletPincode?.trim() || null,
+              beatName: dto.outletBeatName?.trim() || null,
               vendorId: v ?? null,
               status: 'ACTIVE',
             },

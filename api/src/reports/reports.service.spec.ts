@@ -5,9 +5,10 @@ import { Prisma } from '@prisma/client';
 import * as XLSX from 'xlsx';
 import type { Readable } from 'node:stream';
 import { Jimp } from 'jimp';
-import { ReportsService, PPTX_JPEG_QUALITY, PPTX_MAX_OUTLETS } from './reports.service';
-import { CURATED_COLUMNS, columnsForMode, type RepSite, type RepRecce } from './outlet-execution.helper';
+import { ReportsService, PPTX_JPEG_QUALITY, PPTX_MAX_OUTLETS, outletReportOrderBy } from './reports.service';
+import { CURATED_COLUMNS, REPORT_SORT_KEYS, columnsForMode, type RepSite, type RepRecce } from './outlet-execution.helper';
 import { UpdateEmailReportsConfigDto } from './dto/update-email-reports-config.dto';
+import { ListOutletReportDto } from './dto/list-outlet-report.dto';
 import {
   DEFAULT_EMAIL_REPORTS_CONFIG,
   mergeEmailReportsConfig,
@@ -659,6 +660,7 @@ const sampleSite = (): RepSite => ({
   id: 'siteA', code: 'A8', name: 'Kalyan Mega Mart',
   region: 'West', state: 'MH', cluster: 'Thane', town: 'Kalyan',
   rsCode: 'WB2.09', rsName: 'Das', asmIdCode: 'ASM-77', channel: 'GT',
+  beatName: 'Kalyan West Beat', address: '12 Station Rd, Kalyan', pincode: '421301',
   lat: 19.24, lng: 73.13, createdAt: new Date('2026-08-01T00:00:00Z'),
   status: 'ACTIVE',
   vendor: { name: 'Prime Fleet' },
@@ -674,7 +676,7 @@ const streamToBuffer = (s: Readable): Promise<Buffer> =>
   });
 
 describe('ReportsService.outletExecution (full-layout contract)', () => {
-  it('returns the full 56-column contract and one row per recce with cells', async () => {
+  it('returns the full 59-column contract and one row per recce with cells', async () => {
     const { service, fns } = makeService();
     fns.site.findMany.mockResolvedValue([sampleSite()]);
     fns.site.count.mockResolvedValue(1);
@@ -700,6 +702,13 @@ describe('ReportsService.outletExecution (full-layout contract)', () => {
     expect(res.rows[0].cells.region).toEqual({ t: 'text', v: 'West' });
     expect(res.rows[0].cells.asmId).toEqual({ t: 'text', v: 'ASM-77' });
     expect(res.rows[0].cells.nameToPrint).toEqual({ t: 'text', v: 'Kalyan MM (as seen)' });
+    // Beat Name / Address / Pincode: Site scalars that the report's `include` returns (no select).
+    expect(res.rows[0].cells.beatName).toEqual({ t: 'text', v: 'Kalyan West Beat' });
+    expect(res.rows[0].cells.address).toEqual({ t: 'text', v: '12 Station Rd, Kalyan' });
+    expect(res.rows[0].cells.pincode).toEqual({ t: 'text', v: '421301' });
+    const call = fns.site.findMany.mock.calls[0][0];
+    expect(call.include).toBeDefined();
+    expect(call.select).toBeUndefined(); // include ⇒ ALL Site scalars (beatName/address/pincode) load
   });
 
   it('keeps tenant scope + text filters on the Site query (unchanged)', async () => {
@@ -722,7 +731,28 @@ describe('ReportsService.outletExecution (full-layout contract)', () => {
 });
 
 describe('ReportsService.outletExecutionXlsxStream', () => {
-  it('writes the full 56-column headers IN ORDER and renders the recce photo cell as a hyperlink', async () => {
+  it('Beat Name / Address / Pincode reach the xlsx; a formula-leading address/beat/pincode is neutralised', async () => {
+    const { service, fns } = makeService();
+    const evil = { ...sampleSite(), beatName: '@SUM(A1)', address: '=HYPERLINK("http://x","y")', pincode: '+421301' };
+    const plain = { ...sampleSite(), id: 'siteB', code: 'B1', address: '-12 Lane', pincode: null };
+    fns.site.findMany.mockResolvedValueOnce([evil, plain]).mockResolvedValue([]);
+    const buf = await streamToBuffer(service.outletExecutionXlsxStream(admin(), {}));
+    const ws = XLSX.read(buf, { type: 'buffer' }).Sheets['Recce Report'];
+    const aoa = XLSX.utils.sheet_to_json<string[]>(ws, { header: 1, defval: '' });
+    const [h, r1, r2] = aoa;
+    expect(h.slice(h.indexOf('Name to be Printed'), h.indexOf('Name to be Printed') + 5)).toEqual([
+      'Name to be Printed', 'Beat Name', 'Outlet Status', 'Address', 'Pincode',
+    ]);
+    expect(r1[h.indexOf('Beat Name')]).toBe("'@SUM(A1)");
+    expect(r1[h.indexOf('Address')]).toBe(`'=HYPERLINK("http://x","y")`);
+    expect(r1[h.indexOf('Pincode')]).toBe("'+421301");
+    expect(r2[h.indexOf('Address')]).toBe("'-12 Lane");
+    expect(r2[h.indexOf('Pincode')]).toBe(''); // null → blank cell
+    // No cell anywhere was written as a live formula.
+    expect(Object.values(ws).some((c) => c && typeof c === 'object' && 'f' in (c as object))).toBe(false);
+  });
+
+  it('writes the full 59-column headers IN ORDER and renders the recce photo cell as a hyperlink', async () => {
     const { service, fns } = makeService();
     // One batch then exhausted (1 site < the 1000-batch size ends the stream).
     fns.site.findMany.mockResolvedValueOnce([sampleSite()]).mockResolvedValue([]);
@@ -1175,7 +1205,7 @@ describe('ReportsService.outletExecution (installation columns in the full layou
     fns.site.count.mockResolvedValue(1);
 
     const res = await service.outletExecution(admin(), { mode: 'installed' });
-    // Same 56-column contract regardless of mode.
+    // Same 59-column contract regardless of mode.
     expect(res.columns).toBe(CURATED_COLUMNS);
 
     // Installed mode restricts to outlets with an installed recce; the single full include loads the
@@ -1228,6 +1258,271 @@ describe('ReportsService.outletExecution (installation columns in the full layou
     // in BOTH modes (install columns are blank when the recce has no installation).
     expect(call.include.recces.include.installation.include).toBeDefined();
     expect(call.include.recces.include.posms.include.installPosm).toBe(true);
+  });
+});
+
+describe('ListOutletReportDto.mode validation', () => {
+  const errs = (mode: unknown) => validate(plainToInstance(ListOutletReportDto, { mode }));
+  it.each(['all', 'recce', 'installed'])('accepts %s', async (m) => {
+    expect(await errs(m)).toHaveLength(0);
+  });
+  it('accepts an omitted mode (→ all in the service)', async () => {
+    expect(await validate(plainToInstance(ListOutletReportDto, {}))).toHaveLength(0);
+  });
+  it('rejects an unknown mode (400, never silently widened)', async () => {
+    const e = await errs('everything');
+    expect(e).toHaveLength(1);
+    expect(e[0].property).toBe('mode');
+  });
+});
+
+describe('ReportsService.outletExecution — All | Recce | Installed toggle (Site where + total)', () => {
+  const noRecceSite = (): RepSite => ({ ...sampleSite(), id: 'siteN', code: 'N1', recces: [] });
+  const scoped = { siteCode: 'A8', town: 'Kalyan', region: 'West', state: 'MH', vendorId: 'v9' };
+
+  it.each([
+    ['omitted (→ all)', undefined, undefined],
+    ['all', 'all', undefined],
+    ['recce', 'recce', { some: {} }],
+    ['installed', 'installed', { some: { installation: { isNot: null } } }],
+  ] as const)('mode %s: the SAME narrowing on findMany + count, every scope filter kept', async (_l, mode, recces) => {
+    const { service, fns } = makeService();
+    fns.site.findMany.mockResolvedValue([]);
+    fns.site.count.mockResolvedValue(0);
+    await service.outletExecution(admin(), { ...scoped, ...(mode ? { mode } : {}) });
+    const where = fns.site.findMany.mock.calls[0][0].where;
+    expect(where.recces).toEqual(recces);
+    // The paging COUNT uses the identical where → `total` / "N outlets" / page count match the mode.
+    expect(fns.site.count.mock.calls[0][0].where).toEqual(where);
+    expect(where.clientId).toBe('c1');
+    expect(where.code).toEqual({ contains: 'A8', mode: 'insensitive' });
+    expect(where.town).toEqual({ contains: 'Kalyan', mode: 'insensitive' });
+    expect(where.region).toEqual({ contains: 'West', mode: 'insensitive' });
+    expect(where.state).toEqual({ contains: 'MH', mode: 'insensitive' });
+    expect(where.vendorId).toBe('v9');
+  });
+
+  it('a VENDOR_HO stays fleet-pinned in every mode (an injected vendorId is ignored)', async () => {
+    for (const mode of ['all', 'recce', 'installed'] as const) {
+      const { service, fns } = makeService();
+      fns.site.findMany.mockResolvedValue([]);
+      fns.site.count.mockResolvedValue(0);
+      await service.outletExecution(vendor(), { mode, vendorId: 'ATTACKER_FLEET', siteCode: 'Provisional' });
+      const where = fns.site.findMany.mock.calls[0][0].where;
+      expect(where.vendorId).toBe('vend1');
+      expect(where.clientId).toBe('c1');
+      expect(where.code).toEqual({ startsWith: 'MAN-' });
+    }
+  });
+
+  it('total is the narrowed outlet count; all → "Not started" row kept, recce → no "Not started" row', async () => {
+    const all = makeService();
+    all.fns.site.findMany.mockResolvedValue([sampleSite(), noRecceSite()]);
+    all.fns.site.count.mockResolvedValue(2);
+    const resAll = await all.service.outletExecution(admin(), { mode: 'all' });
+    expect(resAll.total).toBe(2);
+    expect(resAll.rows.map((r) => r.id)).toEqual(['recA', 'site-siteN']);
+
+    // Defence in depth: even if a no-recce site slipped through, `recce` mode emits no row for it.
+    const rec = makeService();
+    rec.fns.site.findMany.mockResolvedValue([sampleSite(), noRecceSite()]);
+    rec.fns.site.count.mockResolvedValue(1);
+    const resRecce = await rec.service.outletExecution(admin(), { mode: 'recce' });
+    expect(resRecce.total).toBe(1);
+    expect(resRecce.rows.map((r) => r.id)).toEqual(['recA']);
+  });
+
+  it('xlsx: the mode narrowing + siteIds/onlyRecceIds record-strict opts all AND together', async () => {
+    const { service, fns } = makeService();
+    fns.site.findMany.mockResolvedValueOnce([sampleSite(), noRecceSite()]).mockResolvedValue([]);
+    const buf = await streamToBuffer(
+      service.outletExecutionXlsxStream(admin(), { mode: 'all' }, { siteIds: new Set(['siteA', 'siteN']) }),
+    );
+    const where = fns.site.findMany.mock.calls[0][0].where;
+    expect(where.id).toEqual({ in: ['siteA', 'siteN'] });
+    expect(where.recces).toBeUndefined();
+    const wb = XLSX.read(buf, { type: 'buffer' });
+    expect(wb.SheetNames[0]).toBe('Recce Report');
+    // all + no record filter → the recce row AND the no-recce outlet's "Not started" row.
+    expect(XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1 })).toHaveLength(3);
+  });
+
+  it('xlsx sheet name per mode: all/recce → "Recce Report", installed → "Installation Report"', async () => {
+    for (const [mode, sheet] of [['all', 'Recce Report'], ['recce', 'Recce Report'], ['installed', 'Installation Report']] as const) {
+      const { service, fns } = makeService();
+      fns.site.findMany.mockResolvedValue([]);
+      const wb = XLSX.read(await streamToBuffer(service.outletExecutionXlsxStream(admin(), { mode })), { type: 'buffer' });
+      expect(wb.SheetNames[0]).toBe(sheet);
+      if (mode === 'recce') expect(fns.site.findMany.mock.calls[0][0].where.recces).toEqual({ some: {} });
+    }
+  });
+});
+
+describe('Recce Report click-to-sort (outlet-level columns, server-side)', () => {
+  const expected: Record<string, (d: 'asc' | 'desc') => unknown> = {
+    region: (sort) => ({ region: { sort, nulls: 'last' } }),
+    state: (sort) => ({ state: { sort, nulls: 'last' } }),
+    cluster: (sort) => ({ cluster: { sort, nulls: 'last' } }),
+    asmId: (sort) => ({ asmIdCode: { sort, nulls: 'last' } }),
+    rsCode: (sort) => ({ rsCode: { sort, nulls: 'last' } }),
+    rsName: (sort) => ({ rsName: { sort, nulls: 'last' } }),
+    outletCode: (sort) => ({ code: sort }),
+    outletName: (sort) => ({ name: sort }),
+    beatName: (sort) => ({ beatName: { sort, nulls: 'last' } }),
+    outletStatus: (sort) => ({ status: sort }),
+    address: (sort) => ({ address: { sort, nulls: 'last' } }),
+    pincode: (sort) => ({ pincode: { sort, nulls: 'last' } }),
+    outletUploadDate: (sort) => ({ createdAt: sort }),
+    vendor: (sort) => ({ vendor: { name: sort } }),
+  };
+
+  it('the whitelist covers exactly the sortable keys, each a real report column', () => {
+    expect([...REPORT_SORT_KEYS].sort()).toEqual(Object.keys(expected).sort());
+    const colKeys = CURATED_COLUMNS.map((c) => c.key);
+    for (const k of REPORT_SORT_KEYS) expect(colKeys).toContain(k);
+  });
+
+  it.each(Object.keys(expected).flatMap((k) => [[k, 'asc'], [k, 'desc']] as const))(
+    'sortBy=%s %s → mapped Site orderBy + id tiebreaker on the list query',
+    async (key, dir) => {
+      const { service, fns } = makeService();
+      await service.outletExecution(admin(), { sortBy: key as never, sortDir: dir });
+      expect(fns.site.findMany.mock.calls[0][0].orderBy).toEqual([expected[key](dir), { id: 'asc' }]);
+    },
+  );
+
+  it('no sortBy → the default order EXACTLY (code asc, id asc); sortDir alone is ignored', async () => {
+    const { service, fns } = makeService();
+    await service.outletExecution(admin(), {});
+    await service.outletExecution(admin(), { sortDir: 'desc' });
+    expect(fns.site.findMany.mock.calls[0][0].orderBy).toEqual([{ code: 'asc' }, { id: 'asc' }]);
+    expect(fns.site.findMany.mock.calls[1][0].orderBy).toEqual([{ code: 'asc' }, { id: 'asc' }]);
+  });
+
+  it('sortBy without sortDir defaults to asc; the id tiebreaker is ALWAYS last', () => {
+    expect(outletReportOrderBy('region', undefined)).toEqual([{ region: { sort: 'asc', nulls: 'last' } }, { id: 'asc' }]);
+    for (const k of REPORT_SORT_KEYS) {
+      const ob = outletReportOrderBy(k, 'desc');
+      expect(ob[ob.length - 1]).toEqual({ id: 'asc' });
+    }
+    // Defence in depth: an unmapped key (should never pass the DTO) falls back to the default.
+    expect(outletReportOrderBy('constructor', 'desc')).toEqual([{ code: 'asc' }, { id: 'asc' }]);
+    expect(outletReportOrderBy('recceStatus', 'asc')).toEqual([{ code: 'asc' }, { id: 'asc' }]);
+  });
+
+  it('DTO: accepts every sortable key + asc/desc; rejects a non-outlet column, raw field and bad dir', async () => {
+    const errs = (o: object) => validate(plainToInstance(ListOutletReportDto, o));
+    for (const k of REPORT_SORT_KEYS) expect(await errs({ sortBy: k, sortDir: 'desc' })).toHaveLength(0);
+    for (const bad of ['recceStatus', 'code', 'createdAt', 'id', 'vendor.name', '__proto__']) {
+      const e = await errs({ sortBy: bad });
+      expect(e).toHaveLength(1);
+      expect(e[0].property).toBe('sortBy');
+    }
+    const d = await errs({ sortBy: 'region', sortDir: 'up' });
+    expect(d).toHaveLength(1);
+    expect(d[0].property).toBe('sortDir');
+  });
+
+  it('xlsx DEFAULT order is unchanged: id cursor over code asc, id asc', async () => {
+    const { service, fns } = makeService();
+    fns.site.findMany.mockResolvedValueOnce([sampleSite()]).mockResolvedValue([]);
+    await streamToBuffer(service.outletExecutionXlsxStream(admin(), {}));
+    const call = fns.site.findMany.mock.calls[0][0];
+    expect(call.orderBy).toEqual([{ code: 'asc' }, { id: 'asc' }]);
+    expect(call.take).toBe(1000);
+  });
+
+  it('xlsx with a sort: ordered id snapshot (same where + orderBy) then batches re-ordered to the snapshot', async () => {
+    const { service, fns } = makeService();
+    const s = (id: string, code: string): RepSite => ({ ...sampleSite(), id, code, recces: [] });
+    // 1) the id snapshot in sort order (region desc ⇒ s3, s1, s2), 2) the batch load in DB order.
+    fns.site.findMany
+      .mockResolvedValueOnce([{ id: 's3' }, { id: 's1' }, { id: 's2' }])
+      .mockResolvedValueOnce([s('s1', 'C1'), s('s2', 'C2'), s('s3', 'C3')])
+      .mockResolvedValue([]);
+    const buf = await streamToBuffer(
+      service.outletExecutionXlsxStream(admin(), { sortBy: 'region', sortDir: 'desc', region: 'We' }),
+    );
+    const [snap, batch] = fns.site.findMany.mock.calls.map((c: any[]) => c[0]);
+    expect(snap.orderBy).toEqual([{ region: { sort: 'desc', nulls: 'last' } }, { id: 'asc' }]);
+    expect(snap.select).toEqual({ id: true });
+    expect(snap.where.region).toEqual({ contains: 'We', mode: 'insensitive' });
+    expect(snap.where.clientId).toBe('c1');
+    // The batch keeps the full scope AND narrows to the slice.
+    expect(batch.where.AND[0]).toBe(snap.where);
+    expect(batch.where.AND[1]).toEqual({ id: { in: ['s3', 's1', 's2'] } });
+    expect(fns.site.findMany).toHaveBeenCalledTimes(2); // 3 ids < one batch → no extra round-trip
+    const aoa = XLSX.utils.sheet_to_json<string[]>(XLSX.read(buf, { type: 'buffer' }).Sheets['Recce Report'], { header: 1 });
+    const codeCol = aoa[0].indexOf('Outlet Code');
+    expect(aoa.slice(1).map((r) => r[codeCol])).toEqual(['C3', 'C1', 'C2']);
+  });
+
+  it('xlsx sorted by pincode (snapshot path): nulls-last orderBy and the Beat/Address/Pincode cells are filled', async () => {
+    const { service, fns } = makeService();
+    const s = (id: string, pincode: string | null): RepSite => ({ ...sampleSite(), id, code: id, pincode, recces: [] });
+    fns.site.findMany
+      .mockResolvedValueOnce([{ id: 'p2' }, { id: 'p1' }, { id: 'pn' }])
+      .mockResolvedValueOnce([s('p1', '400001'), s('pn', null), s('p2', '560001')])
+      .mockResolvedValue([]);
+    const buf = await streamToBuffer(service.outletExecutionXlsxStream(admin(), { sortBy: 'pincode', sortDir: 'desc' }));
+    expect(fns.site.findMany.mock.calls[0][0].orderBy).toEqual([{ pincode: { sort: 'desc', nulls: 'last' } }, { id: 'asc' }]);
+    const aoa = XLSX.utils.sheet_to_json<string[]>(
+      XLSX.read(buf, { type: 'buffer' }).Sheets['Recce Report'], { header: 1, defval: '' },
+    );
+    const h = aoa[0];
+    expect(aoa.slice(1).map((r) => r[h.indexOf('Pincode')])).toEqual(['560001', '400001', '']);
+    expect(aoa.slice(1).every((r) => r[h.indexOf('Beat Name')] === 'Kalyan West Beat')).toBe(true);
+    expect(aoa.slice(1).every((r) => r[h.indexOf('Address')] === '12 Station Rd, Kalyan')).toBe(true);
+  });
+
+  it('xlsx with a sort pages >1 batch without skipping or duplicating, and skips a vanished slice', async () => {
+    const { service, fns } = makeService();
+    const ids = Array.from({ length: 2500 }, (_, i) => `id${String(i).padStart(4, '0')}`);
+    fns.site.findMany.mockImplementation(async (args: any) => {
+      if (args.select) return ids.map((id) => ({ id }));
+      const slice: string[] = args.where.AND[1].id.in;
+      // The 2nd slice's outlets were all deleted mid-export → empty; must NOT end the stream.
+      if (slice[0] === 'id1000') return [];
+      return slice.map((id) => ({ ...sampleSite(), id, code: id, recces: [] }));
+    });
+    const buf = await streamToBuffer(service.outletExecutionXlsxStream(admin(), { sortBy: 'outletName' }));
+    const aoa = XLSX.utils.sheet_to_json<string[]>(XLSX.read(buf, { type: 'buffer' }).Sheets['Recce Report'], { header: 1 });
+    const codeCol = aoa[0].indexOf('Outlet Code');
+    const codes = aoa.slice(1).map((r) => r[codeCol]);
+    expect(codes).toEqual([...ids.slice(0, 1000), ...ids.slice(2000)]);
+    expect(new Set(codes).size).toBe(codes.length);
+  });
+
+  it('xlsx DEFAULT order: a full 1,000-outlet batch with ZERO rows (onlyRecceIds) does not end the file early', async () => {
+    const { service, fns } = makeService();
+    const mk = (i: number): RepSite => ({
+      ...sampleSite(),
+      id: `s${String(i).padStart(4, '0')}`,
+      code: `C${String(i).padStart(4, '0')}`,
+      recces: [{ ...sampleRecce(), id: `rec${i}` }],
+    });
+    // Batch 1: 1,000 outlets none of whose recces are in onlyRecceIds → 0 rows; batch 2: 3 outlets, 2 match.
+    const batch1 = Array.from({ length: 1000 }, (_, i) => mk(i));
+    const batch2 = [mk(1000), mk(1001), mk(1002)];
+    fns.site.findMany.mockResolvedValueOnce(batch1).mockResolvedValueOnce(batch2).mockResolvedValue([]);
+    const buf = await streamToBuffer(
+      service.outletExecutionXlsxStream(admin(), {}, { onlyRecceIds: new Set(['rec1000', 'rec1002']) }),
+    );
+    expect(fns.site.findMany).toHaveBeenCalledTimes(2);
+    // The 2nd query continues the id cursor from the last outlet of batch 1.
+    expect(fns.site.findMany.mock.calls[1][0].cursor).toEqual({ id: 's0999' });
+    expect(fns.site.findMany.mock.calls[1][0].skip).toBe(1);
+    const aoa = XLSX.utils.sheet_to_json<string[]>(XLSX.read(buf, { type: 'buffer' }).Sheets['Recce Report'], { header: 1 });
+    const codeCol = aoa[0].indexOf('Outlet Code');
+    expect(aoa.slice(1).map((r) => r[codeCol])).toEqual(['C1000', 'C1002']);
+  });
+
+  it('the drill-down siteIds narrowing still applies under a sort', async () => {
+    const { service, fns } = makeService();
+    fns.site.findMany.mockResolvedValue([]);
+    await streamToBuffer(service.outletExecutionXlsxStream(admin(), { sortBy: 'vendor' }, { siteIds: new Set(['a']) }));
+    expect(fns.site.findMany.mock.calls[0][0].where.id).toEqual({ in: ['a'] });
+    expect(fns.site.findMany.mock.calls[0][0].orderBy).toEqual([{ vendor: { name: 'asc' } }, { id: 'asc' }]);
   });
 });
 

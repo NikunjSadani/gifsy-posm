@@ -26,12 +26,15 @@ function readSheet(report: Buffer, name: string): string[][] {
   return XLSX.utils.sheet_to_json<string[]>(ws, { header: 1, defval: '', raw: false }) as string[][];
 }
 
-type SiteRow = { id: string; code: string; name: string; status: 'ACTIVE' | 'INACTIVE' };
+type SiteRow = {
+  id: string; code: string; name: string; status: 'ACTIVE' | 'INACTIVE';
+  beatName?: string; address?: string; pincode?: string;
+};
 
 function makePrisma(seed: SiteRow[]) {
   const full = (s: SiteRow) => ({
-    ...s, clientId: 'c1', phone: null, lat: null, lng: null, town: null,
-    rsCode: null, vendorId: null, asmUserId: null,
+    clientId: 'c1', phone: null, lat: null, lng: null, town: null,
+    rsCode: null, vendorId: null, asmUserId: null, beatName: null, address: null, pincode: null, ...s,
   });
   // findSitesByOutletCodesBulk's two scans: (1) lower() the key array, (2) the tenant's outlets + lower(code).
   const lookup = jest.fn().mockImplementation((q: Prisma.Sql) => {
@@ -68,7 +71,10 @@ async function run(m: ReturnType<typeof makePrisma>, buffer: Buffer) {
 
 describe('SiteBulkEngine.prepareDeactivate (outlet bulk deactivate job)', () => {
   it('found + ACTIVE → set-based status INACTIVE (tenant-pinned, ACTIVE-guarded) + a DEACTIVATE audit per site', async () => {
-    const m = makePrisma([{ id: 's1', code: 'A1', name: 'Alpha', status: 'ACTIVE' }]);
+    const m = makePrisma([{
+      id: 's1', code: 'A1', name: 'Alpha', status: 'ACTIVE',
+      beatName: 'Beat 7', address: '=cmd|x', pincode: '560001',
+    }]);
     const res = await run(m, buildXlsxBuffer(['A1']));
     expect(res).toMatchObject({ totalRows: 1, updated: 1, skipped: 0, errorCount: 0 });
 
@@ -91,8 +97,9 @@ describe('SiteBulkEngine.prepareDeactivate (outlet bulk deactivate job)', () => 
 
     expect(m.auditCreate.mock.calls[0][0].data.metadata).toMatchObject({ event: 'SITE_BULK_DEACTIVATE', successCount: 1 });
     const rows = readSheet(res.report, 'Deactivated');
-    expect(rows[0]).toEqual(['code', 'name', 'action']);
-    expect(rows[1]).toEqual(['A1', 'Alpha', 'Deactivated']);
+    expect(rows[0]).toEqual(['code', 'name', 'beat_name', 'address', 'pincode', 'action']);
+    // The outlet's current beat/address/pincode; a formula-looking value is neutralised.
+    expect(rows[1]).toEqual(['A1', 'Alpha', 'Beat 7', "'=cmd|x", '560001', 'Deactivated']);
   });
 
   it('not-found code → an error row, no update', async () => {
@@ -110,7 +117,7 @@ describe('SiteBulkEngine.prepareDeactivate (outlet bulk deactivate job)', () => 
     const res = await run(m, buildXlsxBuffer(['B1']));
     expect(res).toMatchObject({ updated: 0, skipped: 1, errorCount: 0 });
     expect(m.txQueryRaw).not.toHaveBeenCalled();
-    expect(readSheet(res.report, 'Deactivated')[1]).toEqual(['B1', 'Beta', 'Already inactive']);
+    expect(readSheet(res.report, 'Deactivated')[1]).toEqual(['B1', 'Beta', '', '', '', 'Already inactive']);
   });
 
   it('case-insensitive + trimmed: " shop1 " deactivates the stored "SHOP1"; a case-variant repeat is a duplicate', async () => {
@@ -120,7 +127,7 @@ describe('SiteBulkEngine.prepareDeactivate (outlet bulk deactivate job)', () => 
     expect((m.lookup.mock.calls[1][0] as Prisma.Sql).values).toEqual(['c1']);
     expect(m.findMany.mock.calls[0][0].where).toEqual({ clientId: 'c1', id: { in: ['s2'] } });
     expect(res).toMatchObject({ updated: 1, errorCount: 1 });
-    expect(readSheet(res.report, 'Deactivated')[1]).toEqual(['SHOP1', 'Upper', 'Deactivated']);
+    expect(readSheet(res.report, 'Deactivated')[1]).toEqual(['SHOP1', 'Upper', '', '', '', 'Deactivated']);
     expect(readSheet(res.report, 'Errors')[1].at(-1)).toMatch(/duplicate code/i);
   });
 
@@ -137,8 +144,8 @@ describe('SiteBulkEngine.prepareDeactivate (outlet bulk deactivate job)', () => 
     expect(outcome).toMatchObject({ updated: 1, skipped: 1, errorCount: 0 }); // what actually happened
     expect(persisted).toBe(outcome); // the report persisted inside the tx is the FINAL one
     expect(readSheet(outcome.report, 'Deactivated').slice(1)).toEqual([
-      ['A1', 'Alpha', 'Already inactive'],
-      ['A2', 'Able', 'Deactivated'],
+      ['A1', 'Alpha', '', '', '', 'Already inactive'],
+      ['A2', 'Able', '', '', '', 'Deactivated'],
     ]);
     const audit = m.executeRaw.mock.calls[0][0] as Prisma.Sql;
     expect((audit.values as unknown[])[3]).toEqual(['s2']); // entityIds: only the outlet we flipped

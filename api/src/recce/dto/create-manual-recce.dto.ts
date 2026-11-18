@@ -15,7 +15,8 @@ import { ReccePosmLineDto } from './create-recce.dto';
  *  - `outletId` optional. If it matches an existing outlet the caller's vendor services → ATTACH
  *    (reuse that Site). If new → a Site is created with `code = outletId`. If blank → a Site is
  *    created with an internal provisional code (`MAN-…`); HO sets the real Outlet ID at approval.
- *  - `outletAddress` / `outletPhone` optional; written on a newly-created outlet.
+ *  - `outletAddress` / `outletPhone` / `outletPincode` / `outletBeatName` optional; written on a
+ *    newly-created outlet only (an ATTACH never overwrites the outlet master).
  *
  * The recce is created `recceMode=MANUAL, status=SUBMITTED, hoReviewStatus=PENDING` and goes
  * straight to HO (no ASM). Unlimited manual recces are allowed per outlet.
@@ -45,6 +46,18 @@ export class CreateManualRecceDto {
   @IsString()
   @MaxLength(30)
   outletPhone?: string;
+
+  /** Outlet postal PIN code — same limit as the Site DTOs (free text, max 20). */
+  @IsOptional()
+  @IsString()
+  @MaxLength(20)
+  outletPincode?: string;
+
+  /** Beat name — same limit as the Site DTOs (max 120); optional here (a walk-in may not know it). */
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  outletBeatName?: string;
 
   @IsArray()
   @ArrayMinSize(1, { message: 'A recce needs at least 1 Element line' })

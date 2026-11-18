@@ -106,7 +106,10 @@ export class ReportsController {
     const buf = await this.reports.outletExecutionPptx(
       user,
       query.outletCodes,
-      query.mode === 'installed' ? 'installed' : 'recce',
+      // DTO-validated (all | recce | installed; omitted → all). Only `installed` changes the slide
+      // layout (before/after); `all` + `recce` render the recce slide. The deck is built from the
+      // explicitly selected outlet codes, so the mode never narrows WHICH outlets get a slide.
+      query.mode ?? 'all',
     );
     const stamp = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
     return new StreamableFile(buf, {

@@ -18,11 +18,9 @@ export interface GeoFenceConfig {
 
 export interface CaptureConfig {
   geoFence: GeoFenceConfig;
-  /** Gifsy-controlled; shown read-only here and preserved on save. */
-  nearbyOutletsEnabled: boolean;
 }
 
-/** The editable geo-fence fields sent on save (nearby-outlets is intentionally omitted → preserved). */
+/** The editable geo-fence fields sent on save. */
 export interface CaptureConfigUpdate {
   geoFence: GeoFenceConfig;
 }

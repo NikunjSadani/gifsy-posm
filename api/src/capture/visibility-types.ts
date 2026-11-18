@@ -155,6 +155,4 @@ export interface GeoFencePolicy {
 export interface PosmCaptureConfig {
   /** Geo-fence policy on capture. */
   geoFence: GeoFencePolicy;
-  /** Whether the "nearby outlets" (OpenStreetMap) helper is enabled for this tenant. */
-  nearbyOutletsEnabled?: boolean;
 }

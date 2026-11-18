@@ -17,12 +17,24 @@
  * code, town, region, state, and — admin only — vendor) and the "Download .xlsx" / "Export PPT"
  * exports (all columns, all matching rows, the caller's own scope) are role-agnostic.
  *
- * A `mode` toggle ('recce' | 'installed') switches the server-driven column set + the before/after
- * PPT variant.
+ * A `mode` toggle (All | Recce | Installed; default All) narrows WHICH outlets the server lists (and
+ * the outlet total): All = every outlet incl. not-started, Recce = outlets with a recce, Installed =
+ * installed outlets (+ the before/after PPT variant).
  */
 
-import { useEffect, useMemo, useState } from 'react';
-import { Search, RefreshCw, Download, ChevronLeft, ChevronRight, FileSpreadsheet, Presentation } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Search,
+  RefreshCw,
+  Download,
+  ChevronLeft,
+  ChevronRight,
+  FileSpreadsheet,
+  Presentation,
+  ArrowUp,
+  ArrowDown,
+  ArrowUpDown,
+} from 'lucide-react';
 import toast from 'react-hot-toast';
 import { Spinner } from '@/components/ui/spinner';
 import { Lightbox } from '@/components/audit/media-image';
@@ -36,9 +48,13 @@ import {
   downloadOutletReportXlsx,
   downloadOutletReportPptx,
   PPTX_MAX_OUTLETS,
+  isSortableColumn,
+  nextSort,
   type OutletReportResult,
   type OutletReportFilters,
   type ReportMode,
+  type SortableColumnKey,
+  type SortDir,
 } from '@/lib/reports/outlet-execution';
 import { groupOutletColumns, flatColumns } from '@/lib/reports/outlet-columns';
 import { OutletCode } from '@/components/ui/outlet-code';
@@ -88,15 +104,30 @@ function useIsSmallViewport(): boolean {
   return small;
 }
 
+/** The All | Recce | Installed toggle, in display order. */
+const MODES: { value: ReportMode; label: string }[] = [
+  { value: 'all', label: 'All' },
+  { value: 'recce', label: 'Recce' },
+  { value: 'installed', label: 'Installed' },
+];
 const MODE_TITLES: Record<ReportMode, string> = {
+  all: 'Recce Report',
   recce: 'Recce Report',
   installed: 'Installation Report',
 };
 const MODE_SUBTITLES: Record<ReportMode, string> = {
+  all:
+    'Every outlet, one row per recce (an outlet can have more than one; not-started outlets included) — recce evidence, element status and approvals at a glance.',
   recce:
-    'One row per recce (an outlet can have more than one) — recce evidence, element status and approvals at a glance.',
+    'Only outlets with a recce, one row per recce — recce evidence, element status and approvals at a glance.',
   installed:
-    'One row per installation — recce vs installed evidence, element + install status, audit and before↔after geo at a glance.',
+    'Only installed outlets, one row per installation — recce vs installed evidence, element + install status, audit and before↔after geo at a glance.',
+};
+/** Honest empty state per mode — with vs without any active filter. */
+const MODE_EMPTY: Record<ReportMode, { filtered: string; none: string }> = {
+  all: { filtered: 'No outlets match your filters', none: 'No outlets yet' },
+  recce: { filtered: 'No recced outlets match your filters', none: 'No outlets with a recce yet' },
+  installed: { filtered: 'No installed outlets match your filters', none: 'No installed outlets yet' },
 };
 
 /**
@@ -113,9 +144,19 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
   const [vendorId, setVendorId] = useState('');
   const [page, setPage] = useState(1);
 
-  // Recce | Installed report variant. Switching refetches with `mode` and re-renders the server-driven
-  // columns (the installed variant adds the install group + the before/after PPT).
-  const [mode, setMode] = useState<ReportMode>('recce');
+  // All | Recce | Installed report variant (default All = every outlet, the pre-toggle view). Switching
+  // refetches with `mode` (the server narrows WHICH outlets are listed + the total) and jumps to page 1;
+  // Installed also switches the PPT to the before/after slide.
+  const [mode, setMode] = useState<ReportMode>('all');
+
+  // Click-to-sort on an OUTLET-LEVEL column (server-side, across every page; the .xlsx follows it).
+  // A header click cycles asc → desc → default (null = the server's outlet-code order). Kept across
+  // mode / filter changes; any change jumps back to page 1 (part of `pageResetKey` below).
+  const [sort, setSort] = useState<{ by: SortableColumnKey; dir: SortDir } | null>(null);
+  const sortParams = useMemo(
+    () => (sort ? { sortBy: sort.by, sortDir: sort.dir } : {}),
+    [sort],
+  );
 
   // Pinned-column widths shrink below the `sm` breakpoint so the two frozen identity columns stay
   // usable on a ~375px PWA phone.
@@ -148,6 +189,7 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
     [siteCode, town, region, stateF, vendorId],
   );
   const filtersKey = JSON.stringify(filters);
+  const hasActiveFilter = Object.values(filters).some((v) => !!v);
 
   useEffect(() => {
     // The vendors-master list backs the admin vendor filter only; a VENDOR_HO never fetches it
@@ -158,7 +200,7 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
 
   // A filter/mode change jumps back to page 1, and any filter/mode/page change or reload shows the
   // loading state again — both adjusted during render (not synchronously inside the fetch effect).
-  const pageResetKey = `${filtersKey}|${mode}`;
+  const pageResetKey = `${filtersKey}|${mode}|${sort ? `${sort.by}:${sort.dir}` : ''}`;
   const [prevPageResetKey, setPrevPageResetKey] = useState(pageResetKey);
   if (prevPageResetKey !== pageResetKey) {
     setPrevPageResetKey(pageResetKey);
@@ -174,7 +216,7 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
   useEffect(() => {
     let cancelled = false;
     const t = setTimeout(async () => {
-      const res = await fetchOutletReport({ ...filters, mode, page, limit: PAGE_SIZE });
+      const res = await fetchOutletReport({ ...filters, ...sortParams, mode, page, limit: PAGE_SIZE });
       if (cancelled) return;
       if (res.success) { setData(res.data); setError(null); }
       else { setError(res.error || 'Could not load the report.'); setData(null); }
@@ -182,11 +224,12 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
     }, 300);
     return () => { cancelled = true; clearTimeout(t); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filtersKey, mode, page, reloadKey]);
+  }, [filtersKey, mode, sortParams, page, reloadKey]);
 
   const onDownload = async () => {
     setDownloading(true);
-    const err = await downloadOutletReportXlsx({ ...filters, mode });
+    // The .xlsx follows the on-screen sort (same server-side order across every matching outlet).
+    const err = await downloadOutletReportXlsx({ ...filters, ...sortParams, mode });
     setDownloading(false);
     if (err) toast.error(err);
     else toast.success('Report downloaded');
@@ -203,9 +246,26 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
   };
 
   const columns = useMemo(() => data?.columns ?? [], [data]);
-  const rows = data?.rows ?? [];
+  const rows = useMemo(() => data?.rows ?? [], [data]);
   const total = data?.total ?? 0;
   const totalPages = pageCount(total, PAGE_SIZE);
+
+  // A REFETCH (sort / page / mode / filter / reload) once data exists keeps the table MOUNTED (dimmed,
+  // aria-busy, with an overlay spinner) so the horizontal scroll position and the focused sort button
+  // survive and the aria-sort change is announced. Only the FIRST load (no data yet) — or a retry after
+  // an error (data cleared) — shows the full-page spinner.
+  const refetching = loading && !!data;
+  const tableScrollRef = useRef<HTMLDivElement>(null);
+  // A new result (another page / a new sort order) starts at the top row, but keeps the horizontal
+  // scroll so the column the user was reading stays in view.
+  useEffect(() => {
+    if (tableScrollRef.current) tableScrollRef.current.scrollTop = 0;
+  }, [data]);
+
+  // PPT picks persist across pages / tabs / filters. Say honestly how many of them are NOT in the
+  // rows on screen (they are still exported) rather than exporting hidden outlets silently.
+  const visibleCodes = useMemo(() => new Set(rows.map((r) => r.outletCode)), [rows]);
+  const hiddenSelected = data ? Array.from(selected).filter((c) => !visibleCodes.has(c)).length : 0;
 
   // Grouped display model, driven entirely from the server columns (excel-only columns dropped).
   // `flat` is the left→right render order tagged with the pin index and group-boundary flag so the
@@ -227,14 +287,15 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
             {!loading && !error && <> {' · '}{total} outlet{total === 1 ? '' : 's'}</>}
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          {/* Recce | Installed segmented control. */}
+        {/* Wraps onto a second line on a ~375px phone instead of forcing a horizontal page scroll. */}
+        <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
+          {/* All | Recce | Installed segmented control. */}
           <div
             role="tablist"
             aria-label="Report variant"
             className="inline-flex items-center rounded-xl border border-gray-200 bg-gray-50 p-0.5"
           >
-            {(['recce', 'installed'] as const).map((m) => (
+            {MODES.map(({ value: m, label }) => (
               <button
                 key={m}
                 role="tab"
@@ -248,7 +309,7 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
                     : 'text-gray-500 hover:text-gray-700',
                 )}
               >
-                {m === 'recce' ? 'Recce' : 'Installed'}
+                {label}
               </button>
             ))}
           </div>
@@ -270,6 +331,15 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
             {exportingPptx ? <Spinner size="sm" /> : <Presentation className="h-4 w-4" />}
             Export PPT{selected.size > 0 ? ` (${selected.size})` : ''}
           </button>
+          {hiddenSelected > 0 && (
+            <span
+              data-testid="ppt-hidden-note"
+              title="These picks are on another page, tab or filter. They are still included in the PPT export."
+              className="text-xs font-medium text-amber-700"
+            >
+              {selected.size} selected ({hiddenSelected} not in this view, still exported)
+            </span>
+          )}
           <button
             onClick={onDownload}
             disabled={downloading}
@@ -304,9 +374,9 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
         )}
       </div>
 
-      {loading ? (
+      {loading && !data ? (
         <div className="flex justify-center py-20"><Spinner size="lg" /></div>
-      ) : error ? (
+      ) : error && !data ? (
         <div className="bg-white rounded-2xl border border-gray-100 shadow-sm text-center py-16 px-6">
           <div className="text-4xl mb-3">⚠️</div>
           <p className="text-sm text-gray-600">{error}</p>
@@ -315,17 +385,39 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
           </button>
         </div>
       ) : rows.length === 0 ? (
-        <div className="bg-white rounded-2xl border border-gray-100 shadow-sm text-center py-16 px-6">
+        <div
+          aria-busy={refetching || undefined}
+          className={cn(
+            'relative bg-white rounded-2xl border border-gray-100 shadow-sm text-center py-16 px-6 transition-opacity',
+            refetching && 'opacity-60',
+          )}
+        >
+          {refetching && (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2"><Spinner size="sm" /></div>
+          )}
           <div className="mx-auto mb-3 h-12 w-12 rounded-2xl bg-gray-100 flex items-center justify-center">
             <FileSpreadsheet className="h-6 w-6 text-gray-400" />
           </div>
           <p className="text-sm font-medium text-gray-700">
-            {mode === 'installed' ? 'No installations match your filters' : 'No recces match your filters'}
+            {hasActiveFilter ? MODE_EMPTY[mode].filtered : MODE_EMPTY[mode].none}
           </p>
         </div>
       ) : (
         <>
-          <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-auto max-h-[70vh]">
+          <div className="relative" aria-busy={refetching || undefined} data-testid="report-table-region">
+          {refetching && (
+            // Overlay spinner over the dimmed table; pointer-events-none so the table stays scrollable.
+            <div className="pointer-events-none absolute left-1/2 top-24 z-50 -translate-x-1/2 rounded-full bg-white/90 p-2 shadow">
+              <Spinner size="md" />
+            </div>
+          )}
+          <div
+            ref={tableScrollRef}
+            className={cn(
+              'bg-white rounded-2xl border border-gray-100 shadow-sm overflow-auto max-h-[70vh] transition-opacity',
+              refetching && 'opacity-60',
+            )}
+          >
             <table className="border-separate border-spacing-0 text-sm">
               <thead>
                 {/* Row 1 — group headers (each spans its columns). */}
@@ -359,6 +451,13 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
                     return (
                       <th
                         key={c.column.key}
+                        aria-sort={
+                          isSortableColumn(c.column.key)
+                            ? sort?.by === c.column.key
+                              ? sort.dir === 'asc' ? 'ascending' : 'descending'
+                              : 'none'
+                            : undefined
+                        }
                         style={
                           pinned
                             ? { left: pinLeft(pinWidths, c.pinIndex), width: pinWidth(pinWidths, c.pinIndex), minWidth: pinWidth(pinWidths, c.pinIndex), maxWidth: pinWidth(pinWidths, c.pinIndex) }
@@ -371,7 +470,40 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
                           c.groupStart && 'border-l border-l-gray-200',
                         )}
                       >
-                        {c.column.label}
+                        {isSortableColumn(c.column.key) ? (
+                          (() => {
+                            const key = c.column.key;
+                            const active = sort?.by === key ? sort.dir : null;
+                            const Icon = active === 'asc' ? ArrowUp : active === 'desc' ? ArrowDown : ArrowUpDown;
+                            const nextLabel =
+                              active === 'asc' ? 'descending' : active === 'desc' ? 'default order' : 'ascending';
+                            return (
+                              <button
+                                type="button"
+                                // aria-disabled (not `disabled`) while refetching: a natively disabled
+                                // button drops focus to <body>, so the user's place — and the aria-sort
+                                // announcement — would be lost. The click is a no-op until the fetch lands.
+                                onClick={() => { if (!loading) setSort((cur) => nextSort(cur, key)); }}
+                                aria-disabled={loading || undefined}
+                                aria-label={`Sort by ${c.column.label} (${nextLabel})`}
+                                title={`Sort by ${c.column.label} — click for ${nextLabel}`}
+                                className={cn(
+                                  'inline-flex max-w-full items-center gap-1 uppercase tracking-wide rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)] hover:text-gray-800 aria-disabled:cursor-wait',
+                                  active && 'text-gray-900',
+                                )}
+                              >
+                                <span className="truncate">{c.column.label}</span>
+                                <Icon
+                                  aria-hidden="true"
+                                  data-testid={`sort-icon-${key}`}
+                                  className={cn('h-3.5 w-3.5 shrink-0', active ? 'text-[var(--brand-primary)]' : 'text-gray-300')}
+                                />
+                              </button>
+                            );
+                          })()
+                        ) : (
+                          c.column.label
+                        )}
                       </th>
                     );
                   })}
@@ -446,6 +578,7 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
                 })}
               </tbody>
             </table>
+          </div>
           </div>
 
           {totalPages > 1 && (

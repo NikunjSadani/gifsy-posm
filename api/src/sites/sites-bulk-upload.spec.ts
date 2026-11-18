@@ -2,6 +2,7 @@ import * as XLSX from 'xlsx';
 import { Prisma } from '@prisma/client';
 import { SiteBulkEngine, BulkEngineInput } from '../bulk-jobs/site-bulk.engine';
 import { BulkInputError } from '../bulk-jobs/xlsx-stream-reader';
+import * as bulkReport from '../bulk-jobs/bulk-report';
 import { SITE_UPLOAD_HEADERS } from './sites.constants';
 import { isCuid } from '../common/cuid';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -47,14 +48,16 @@ function decode(sql: Prisma.Sql, cols: readonly string[], offset: number): Array
   return arrays[0].map((_, i) => Object.fromEntries(cols.map((c, k) => [c, arrays[k][i]])));
 }
 
-function makePrisma(opts: { existing?: Array<{ id: string; code: string }> } = {}) {
+type StoredSite = { id: string; code: string; beatName?: string; address?: string; pincode?: string };
+
+function makePrisma(opts: { existing?: StoredSite[] } = {}) {
   const existing = opts.existing ?? [];
   // findSitesByOutletCodesBulk's two scans: (1) lower() the key array, (2) the tenant's outlets + lower(code).
   const lookup = jest.fn().mockImplementation((q: Prisma.Sql) => {
     if (q.text.includes('unnest')) {
       return Promise.resolve([...new Set(((q.values as unknown[])[0] as string[]).map((c) => c.toLowerCase()))].map((k) => ({ k })));
     }
-    return Promise.resolve(existing.map((s) => ({ ...s, k: s.code.toLowerCase() })));
+    return Promise.resolve(existing.map((s) => ({ id: s.id, code: s.code, k: s.code.toLowerCase() })));
   });
   const vendorFindMany = jest.fn().mockImplementation(({ where }) =>
     Promise.resolve((where.code.in as string[]).includes('VC1') ? [{ id: 'v1', code: 'VC1' }] : []));
@@ -66,8 +69,22 @@ function makePrisma(opts: { existing?: Array<{ id: string; code: string }> } = {
     return Promise.resolve(all.filter((u) => (where.email.in as string[]).includes(u.email)));
   });
   const executeRaw = jest.fn().mockResolvedValue(1);
+  // The UPDATE … RETURNING: emulate COALESCE(new, stored) for the read-back report fields.
+  const storedById = new Map(existing.map((s) => [s.id, s]));
+  const txQueryRaw = jest.fn().mockImplementation((q: Prisma.Sql) => {
+    if (!q.text.trim().startsWith('UPDATE')) return Promise.resolve([]);
+    return Promise.resolve(decode(q, UPDATE_COLS, 0).map((v) => {
+      const s = storedById.get(v.id as string);
+      return {
+        id: v.id,
+        beatName: v.beatName ?? s?.beatName ?? null,
+        address: v.address ?? s?.address ?? null,
+        pincode: v.pincode ?? s?.pincode ?? null,
+      };
+    }));
+  });
   const auditCreate = jest.fn().mockResolvedValue({});
-  const tx = { $executeRaw: executeRaw, $queryRaw: jest.fn(), auditLog: { create: auditCreate } };
+  const tx = { $executeRaw: executeRaw, $queryRaw: txQueryRaw, auditLog: { create: auditCreate } };
   const $transaction = jest.fn().mockImplementation(async (fn: (t: unknown) => Promise<unknown>) => fn(tx));
   const prisma = {
     $queryRaw: lookup,
@@ -76,11 +93,15 @@ function makePrisma(opts: { existing?: Array<{ id: string; code: string }> } = {
     $transaction,
   } as unknown as PrismaService;
   const statements = () => executeRaw.mock.calls.map((c) => c[0] as Prisma.Sql);
+  const updateStatements = () => txQueryRaw.mock.calls.map((c) => c[0] as Prisma.Sql)
+    .filter((s) => s.text.trim().startsWith('UPDATE'));
   const inserts = () => statements().filter((s) => s.text.trim().startsWith('INSERT'))
     .flatMap((s) => decode(s, INSERT_COLS, 1));
-  const updates = () => statements().filter((s) => s.text.trim().startsWith('UPDATE'))
-    .flatMap((s) => decode(s, UPDATE_COLS, 0));
-  return { prisma, lookup, vendorFindMany, userFindMany, executeRaw, auditCreate, $transaction, inserts, updates };
+  const updates = () => updateStatements().flatMap((s) => decode(s, UPDATE_COLS, 0));
+  return {
+    prisma, lookup, vendorFindMany, userFindMany, executeRaw, txQueryRaw, auditCreate, $transaction,
+    inserts, updates, updateStatements,
+  };
 }
 
 const input = (buffer: Buffer, over: Partial<BulkEngineInput> = {}): BulkEngineInput => ({
@@ -148,11 +169,31 @@ describe('SiteBulkEngine.prepareUpload (outlet bulk upload job)', () => {
     ]));
     expect(res).toMatchObject({ created: 1, updated: 1, errorCount: 0 });
     const rows = readSheet(res.report, 'Imported');
-    expect(rows[0]).toEqual(['code', 'name', 'action']);
-    const byCode = new Map(rows.slice(1).map((r) => [r[0], r[2]]));
+    expect(rows[0]).toEqual(['code', 'name', 'beat_name', 'address', 'pincode', 'action']);
+    const byCode = new Map(rows.slice(1).map((r) => [r[0], r[5]]));
     expect(byCode.get('UPD1')).toBe('Updated');
     expect(byCode.get('NEW1')).toBe('Created');
     expect(readSheet(res.report, 'Errors')).toEqual([]); // no Errors sheet when nothing was rejected
+  });
+
+  it('Imported sheet: beat/address/pincode AS SAVED — a blank cell on an Updated row shows the stored value', async () => {
+    const m = makePrisma({
+      existing: [{ id: 'sU', code: 'UPD1', beatName: 'Old Beat', address: 'Old Addr', pincode: '560001' }],
+    });
+    const seen: Buffer[] = [];
+    const prepared = await new SiteBulkEngine(m.prisma).prepareUpload(input(buildXlsxBuffer([
+      { code: 'UPD1', name: 'U', address: 'New Addr' }, // beat_name + pincode blank → kept
+      { code: 'NEW1', name: 'N', rs_code: 'RS1', beat_name: 'Beat 1', address: '=HYPERLINK("x")', pincode: '400001' },
+    ])));
+    const outcome = await prepared.commit(async (o) => { seen.push(o.report); });
+    expect(seen[0]).toBe(outcome.report); // the persisted report IS the final (read-back) one
+    const rows = readSheet(outcome.report, 'Imported');
+    const byCode = new Map(rows.slice(1).map((r) => [r[0], r]));
+    expect(byCode.get('UPD1')).toEqual(['UPD1', 'U', 'Old Beat', 'New Addr', '560001', 'Updated']);
+    // Created row: inserted exactly as given; a formula-looking cell is neutralised in the xlsx.
+    expect(byCode.get('NEW1')).toEqual(['NEW1', 'N', 'Beat 1', `'=HYPERLINK("x")`, '400001', 'Created']);
+    // The UPDATE reads the saved values back.
+    expect(m.updateStatements()[0].text).toContain('RETURNING s."id", s."beatName", s."address", s."pincode"');
   });
 
   it('report is written COMPRESSED (zip entries deflated, not stored) and is far smaller than a stored one', async () => {
@@ -284,7 +325,7 @@ describe('SiteBulkEngine.prepareUpload (outlet bulk upload job)', () => {
     const [u] = m.updates();
     expect(u.name).toBe('New Name');
     for (const k of UPDATE_COLS.filter((c) => c !== 'id' && c !== 'name')) expect(u[k]).toBeNull();
-    const sql = m.executeRaw.mock.calls[0][0] as Prisma.Sql;
+    const sql = m.updateStatements()[0];
     expect(sql.text).toContain('"vendorId" = COALESCE(v."vendorId", s."vendorId")');
     expect(sql.text).toContain('"gsbAllowed" = COALESCE(v."gsbAllowed"::boolean, s."gsbAllowed")');
     expect(sql.text).toContain('s."clientId" = $'); // tenant-pinned update
@@ -385,6 +426,27 @@ describe('SiteBulkEngine.prepareUpload (outlet bulk upload job)', () => {
     expect(seen).toEqual(['audit', 'report:1']);
     expect(outcome).toMatchObject({ created: 1, updated: 0, errorCount: 0 });
     await expect(prepared.commit(async () => { throw new Error('GCS down'); })).rejects.toThrow('GCS down');
+  });
+
+  it('the report workbook is built ONCE per job (lazy plan report; final built after the writes)', async () => {
+    for (const existing of [[], [{ id: 'sU', code: 'UPD1', beatName: 'Old Beat' }]]) {
+      const m = makePrisma({ existing });
+      const spy = jest.spyOn(bulkReport, 'buildReportXlsx');
+      try {
+        const prepared = await new SiteBulkEngine(m.prisma).prepareUpload(input(buildXlsxBuffer([
+          { code: 'UPD1', name: 'U', rs_code: 'R', beat_name: 'B' },
+          { code: 'NEW1', name: 'N', rs_code: 'R', beat_name: 'B' },
+        ])));
+        expect(spy).not.toHaveBeenCalled(); // nothing built at parse time
+        const persisted: Buffer[] = [];
+        const outcome = await prepared.commit(async (o) => { persisted.push(o.report); });
+        expect(spy).toHaveBeenCalledTimes(1);
+        expect(persisted[0]).toBe(outcome.report);
+        expect(readSheet(outcome.report, 'Imported').length).toBe(3); // header + 2
+      } finally {
+        spy.mockRestore();
+      }
+    }
   });
 
   it('progress callback fires every 1,000 rows while parsing', async () => {

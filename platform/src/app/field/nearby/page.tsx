@@ -2,7 +2,9 @@
 
 /**
  * Nearby — a Leaflet/OpenStreetMap map of the vendor's outlets AROUND THE REP, colour-coded by
- * status, centred on the device location. Tapping a pin opens the shared site sheet. The map is
+ * status, centred on the device location. Tapping a pin opens the shared site sheet ("Start recce";
+ * "Start installation" for a ready-to-install outlet on the Install / All tabs, matching the
+ * Installation tab). The map is
  * loaded client-side only (`ssr:false`) since Leaflet needs `window`.
  *
  * DATA: ONE server-side nearby request (`fetchNearbySites`: outlets within the chosen radius, nearest
@@ -23,7 +25,7 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
-import { LocateFixed, Loader2, AlertCircle, RefreshCw } from 'lucide-react';
+import { LocateFixed, Loader2, AlertCircle, RefreshCw, Hammer } from 'lucide-react';
 import { SiteSheet } from '@/components/field/site-sheet';
 import {
   distanceMeters,
@@ -311,7 +313,10 @@ export default function NearbyPage() {
 
   // Clear a selection the active filter / a refresh has hidden, so the bottom sheet never lingers over
   // an outlet that is no longer on the map. Adjusted during render (guarded, so it converges).
-  if (selected && !visibleSites.some((s) => s.id === selected.id)) setSelected(null);
+  const selectedRow = selected ? visibleSites.find((s) => s.id === selected.id) : undefined;
+  if (selected && !selectedRow) setSelected(null);
+  // The selected pin is in the rep's ready-to-install set (the Install tab's flag) → install action.
+  const selectedReady = selectedRow?.readyToInstall === true;
 
   return (
     // Fill the viewport between the sticky header and the fixed bottom nav. Uses dvh (the DYNAMIC
@@ -495,7 +500,26 @@ export default function NearbyPage() {
         </div>
       )}
 
-      <SiteSheet site={selected} onClose={() => setSelected(null)} />
+      {/* A ready-to-install pin's sheet offers "Start installation" (like the Installation tab)
+          instead of "Start recce" — on the Install tab, and on All when the outlet is in the
+          ready-to-install set (`readyToInstall`, the same flag the Install tab filters on). An outlet
+          can be BOTH recce-to-do and ready (e.g. a rejected APP recce + an approved MANUAL one): All
+          prefers install; the Recce-to-do tab always keeps "Start recce" (that tab is the recce path).
+          The nearby row carries no recce id, so it goes to the per-outlet install route, which
+          forwards straight to capture for one recce or shows the picker for several. */}
+      <SiteSheet
+        site={selected}
+        onClose={() => setSelected(null)}
+        action={
+          selected && (filter === 'install' || (filter === 'all' && selectedReady))
+            ? {
+                label: 'Start installation',
+                href: `/field/install/select/${encodeURIComponent(selected.id)}`,
+                icon: Hammer,
+              }
+            : undefined
+        }
+      />
     </div>
   );
 }

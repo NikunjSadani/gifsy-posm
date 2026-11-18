@@ -15,15 +15,27 @@ type MapProps = {
   radiusMeters: number;
   recenterKey: number;
   onUserMove: () => void;
+  onSelect: (s: unknown) => void;
 };
-const { mapProps } = vi.hoisted(() => ({ mapProps: { current: null as null | MapProps } }));
+type SheetProps = { site: { id: string } | null; action?: { label: string; href: string } };
+const { mapProps, sheetProps } = vi.hoisted(() => ({
+  mapProps: { current: null as null | MapProps },
+  sheetProps: { current: null as null | SheetProps },
+}));
 vi.mock('next/dynamic', () => ({
   default: () => (props: MapProps) => {
     mapProps.current = props;
     return <div data-testid="map" />;
   },
 }));
-vi.mock('@/components/field/site-sheet', () => ({ SiteSheet: () => null }));
+// The sheet itself is unit-tested in components/field/__tests__/site-sheet.test.tsx; here we only
+// record which site + primary action the page hands it.
+vi.mock('@/components/field/site-sheet', () => ({
+  SiteSheet: (props: SheetProps) => {
+    sheetProps.current = props;
+    return null;
+  },
+}));
 vi.mock('next/link', () => ({
   default: ({ href, children, ...rest }: { href: string; children: React.ReactNode }) => (
     <a href={href} {...rest}>
@@ -444,5 +456,56 @@ describe('Nearby — honest per-tab counts, errors, and empty state', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Try 5 km' }));
     await act(async () => { vi.advanceTimersByTime(DEBOUNCE); });
     expect(fetchNearbyMock).toHaveBeenLastCalledWith({ lat: 19, lng: 72.8 }, 5);
+  });
+});
+
+// A pin's sheet: "Start installation" → the per-outlet install route (forwards to capture for one
+// recce, picker for several) for a READY outlet on the Install and All tabs; "Start recce" (the
+// sheet's default) otherwise, and always on the Recce-to-do tab.
+describe('Nearby — pin sheet action per tab', () => {
+  const INSTALL = { label: 'Start installation', href: '/field/install/select/s1' };
+
+  it('Install tab → "Start installation" → /field/install/select/:siteId', async () => {
+    const ready = nearbySite('s1', { readyToInstall: true });
+    fetchNearbyMock.mockResolvedValue(okResult([ready]));
+    await mount();
+    await fix(0);
+    fireEvent.click(screen.getByRole('tab', { name: 'Install' }));
+    act(() => mapProps.current!.onSelect(ready));
+    expect(sheetProps.current?.site?.id).toBe('s1');
+    expect(sheetProps.current?.action).toMatchObject(INSTALL);
+  });
+
+  it('All tab: a ready outlet → "Start installation"; a not-ready outlet → default "Start recce"', async () => {
+    const ready = nearbySite('s1', { readyToInstall: true });
+    const todo = nearbySite('s2', { recceToDo: true });
+    const plain = nearbySite('s3');
+    fetchNearbyMock.mockResolvedValue(okResult([ready, todo, plain]));
+    await mount();
+    await fix(0);
+
+    act(() => mapProps.current!.onSelect(ready));
+    expect(sheetProps.current?.action).toMatchObject(INSTALL);
+    act(() => mapProps.current!.onSelect(todo));
+    expect(sheetProps.current?.site?.id).toBe('s2');
+    expect(sheetProps.current?.action).toBeUndefined();
+    act(() => mapProps.current!.onSelect(plain));
+    expect(sheetProps.current?.action).toBeUndefined();
+  });
+
+  it('an outlet that is BOTH recce-to-do and ready: All → install; Recce-to-do tab → recce', async () => {
+    const both = nearbySite('s1', { recceToDo: true, readyToInstall: true });
+    fetchNearbyMock.mockResolvedValue(okResult([both]));
+    await mount();
+    await fix(0);
+
+    act(() => mapProps.current!.onSelect(both));
+    expect(sheetProps.current?.action).toMatchObject(INSTALL);
+
+    act(() => mapProps.current!.onSelect(null));
+    fireEvent.click(screen.getByRole('tab', { name: 'Recce to do' }));
+    act(() => mapProps.current!.onSelect(both));
+    expect(sheetProps.current?.site?.id).toBe('s1');
+    expect(sheetProps.current?.action).toBeUndefined();
   });
 });

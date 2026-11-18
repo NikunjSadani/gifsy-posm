@@ -156,13 +156,16 @@ the real Outlet ID overwrites `code` after the exists-check.
 All under the existing `/v1` prefix; all tenant-scoped + role-gated as noted.
 
 - **`POST /v1/recce/manual`** (VENDOR_FIELD) — body:
-  `{ outletId?: string, outletName: string, outletAddress?: string, outletPhone?: string,
+  `{ outletId?: string, outletName: string, outletAddress?: string (≤500), outletPhone?: string,
+     outletPincode?: string (≤20), outletBeatName?: string (≤120),
      posms: [ { posmTypeId, dimensions, photo:{key,geo}, markup } ] }`
+  (address/phone/pincode/beat are written on a NEW outlet only — an attach never overwrites the master.)
   → provisions-or-attaches the Site (vendor from caller), creates the Recce with
   `recceMode=MANUAL, status=SUBMITTED, hoReviewStatus=PENDING`. Returns the created recce (same shape as
   the app recce submit response + `recceMode`). `outletName` required → 400 if blank.
 - **`GET /v1/sites/lookup?outletId=…`** (VENDOR_FIELD + CLIENT_ADMIN/GIFSY_ADMIN) — returns
-  `{ exists: boolean, site?: { id, code, name, address, phone } }` for the warn-and-prefill UX (D6).
+  `{ exists: boolean, site?: { id, code, name, address, phone, pincode, beatName, rsName, gsbAllowed,
+  asmRejectedFinal } }` for the warn-and-prefill UX (D6).
 - **`GET /v1/recce-ho-review/recces?mode=all|app|manual`** — queue, widened per R4; each item gains
   `recceMode` + `outletId` (= site.code or null if provisional).
 - **`POST /v1/recce-ho-review/recces/:id/approve`** (CLIENT_ADMIN/GIFSY_ADMIN) — body now accepts

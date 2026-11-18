@@ -1,20 +1,48 @@
 'use client';
 
-import { useEffect } from 'react';
+import { useEffect, type ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
-import { X, Navigation, Phone, MapPin, Camera } from 'lucide-react';
+import { X, Navigation, Phone, MapPin, Camera, type LucideIcon } from 'lucide-react';
 import { StatusChip } from '@/components/field/status-chip';
 import { OutletCode } from '@/components/ui/outlet-code';
 import { directionsUrl, siteCoords, type Site } from '@/lib/field/sites';
 
 /**
+ * The outlet fields the sheet renders. A full `Site` (Recce to do / Nearby) satisfies it; the
+ * Installation list passes the lighter recce-row outlet (no status / phone / RS — those lines and the
+ * status chip are simply omitted).
+ */
+export type SiteSheetSite = Pick<Site, 'id' | 'code' | 'name' | 'town' | 'lat' | 'lng'> &
+  Partial<Pick<Site, 'status' | 'phone' | 'rsCode'>>;
+
+/** The sheet's primary action. Omitted → "Start recce" → `/field/recce/:siteId` (the recce flow). */
+export interface SiteSheetAction {
+  label: string;
+  href: string;
+  icon: LucideIcon;
+}
+
+/**
  * Bottom-sheet site detail — slides up over a scrim. Shows name / phone / address and two
- * actions: "Get directions" (a free Google Maps directions deep-link, no API key) and
- * "Start recce" (routes to the recce capture flow — stubbed for this slice).
+ * actions: "Get directions" (a free Google Maps directions deep-link, no API key) and the primary
+ * action — "Start recce" (the recce capture flow) by default, or a caller-supplied one (the
+ * Installation list's "Start installation").
  *
  * Directions are disabled when the site has no geotag (nothing to route to).
  */
-export function SiteSheet({ site, onClose }: { site: Site | null; onClose: () => void }) {
+export function SiteSheet({
+  site,
+  onClose,
+  action,
+  badge,
+}: {
+  site: SiteSheetSite | null;
+  onClose: () => void;
+  /** Primary action override; defaults to "Start recce". */
+  action?: SiteSheetAction;
+  /** Optional chip beside the outlet code (e.g. "Ready to install" when there is no site status). */
+  badge?: ReactNode;
+}) {
   const router = useRouter();
 
   // Close on Escape.
@@ -29,6 +57,12 @@ export function SiteSheet({ site, onClose }: { site: Site | null; onClose: () =>
 
   const dir = directionsUrl(site);
   const hasGeo = !!siteCoords(site);
+  const primary: SiteSheetAction = action ?? {
+    label: 'Start recce',
+    href: `/field/recce/${site.id}`,
+    icon: Camera,
+  };
+  const PrimaryIcon = primary.icon;
 
   return (
     <div className="fixed inset-0 z-[1000] flex items-end justify-center" role="dialog" aria-modal="true">
@@ -49,9 +83,10 @@ export function SiteSheet({ site, onClose }: { site: Site | null; onClose: () =>
           <X className="h-4 w-4 text-gray-600" />
         </button>
 
-        <div className="flex items-center gap-2 mb-1">
+        <div className="flex flex-wrap items-center gap-2 mb-1">
           <OutletCode code={site.code} className="text-xs font-mono font-semibold text-gray-500" />
-          <StatusChip status={site.status} />
+          {site.status && <StatusChip status={site.status} />}
+          {badge}
         </div>
         <h2 className="text-lg font-bold text-gray-900 leading-tight">{site.name}</h2>
 
@@ -95,11 +130,11 @@ export function SiteSheet({ site, onClose }: { site: Site | null; onClose: () =>
             </button>
           )}
           <button
-            onClick={() => router.push(`/field/recce/${site.id}`)}
+            onClick={() => router.push(primary.href)}
             className="flex items-center justify-center gap-2 bg-[var(--brand-primary)] hover:bg-[var(--brand-primary-dark)] text-white font-bold py-3.5 rounded-2xl active:scale-95 transition-all"
           >
-            <Camera className="h-4 w-4" />
-            Start recce
+            <PrimaryIcon className="h-4 w-4" />
+            {primary.label}
           </button>
         </div>
       </div>

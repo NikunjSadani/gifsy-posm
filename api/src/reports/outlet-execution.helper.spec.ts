@@ -38,7 +38,7 @@ const EL1_CAPTURED = '2026-09-01T05:30:00Z'; // 11:00 IST
 const EL2_CAPTURED = '2026-09-02T06:30:00Z'; // 12:00 IST next day
 const EL1_INSTALL_CAPTURED = '2026-09-05T05:30:00Z';
 
-// ── The exact 56-column contract (owner's Book3 spec §2), in order ───────────────────────────────
+// ── The exact 59-column contract (owner's Book3 spec §2 + Beat/Address/Pincode), in order ───────
 
 const EXPECTED_HEADERS = [
   'Region',
@@ -50,7 +50,10 @@ const EXPECTED_HEADERS = [
   'Outlet Code',
   'Outlet Name',
   'Name to be Printed',
+  'Beat Name',
   'Outlet Status',
+  'Address',
+  'Pincode',
   'Lat',
   'Long',
   'Outlet Upload Date',
@@ -99,13 +102,35 @@ const EXPECTED_HEADERS = [
   'Element 2 Install Image',
 ];
 
-describe('CURATED_COLUMNS — the 56-column Outlet Execution contract', () => {
+describe('CURATED_COLUMNS — the 59-column Outlet Execution contract', () => {
   it('lists the headers in EXACTLY the contract order', () => {
     expect(CURATED_COLUMNS.map((c) => c.label)).toEqual(EXPECTED_HEADERS);
   });
 
-  it('has 56 columns, none pinned, none excel-only (the full layout renders everywhere)', () => {
-    expect(CURATED_COLUMNS).toHaveLength(56);
+  it('places Beat Name / Address / Pincode exactly per the owner spec (2026-11-18)', () => {
+    const labels = CURATED_COLUMNS.map((c) => c.label);
+    const i = labels.indexOf('Outlet Name');
+    expect(labels.slice(i, i + 10)).toEqual([
+      'Outlet Name', 'Name to be Printed', 'Beat Name', 'Outlet Status', 'Address', 'Pincode',
+      'Lat', 'Long', 'Outlet Upload Date', 'Vendor',
+    ]);
+    const byKey = Object.fromEntries(CURATED_COLUMNS.map((c) => [c.key, c]));
+    expect(byKey.beatName).toMatchObject({ label: 'Beat Name', group: 'outlet' });
+    expect(byKey.address).toMatchObject({ label: 'Address', group: 'location' });
+    expect(byKey.pincode).toMatchObject({ label: 'Pincode', group: 'location' });
+  });
+
+  it('the outlet + location header groups stay contiguous (the grouped 2-row header never splits them)', () => {
+    const groups = CURATED_COLUMNS.map((c) => c.group);
+    for (const g of ['outlet', 'location'] as const) {
+      const first = groups.indexOf(g);
+      const last = groups.lastIndexOf(g);
+      expect(groups.slice(first, last + 1).every((x) => x === g)).toBe(true);
+    }
+  });
+
+  it('has 59 columns, none pinned, none excel-only (the full layout renders everywhere)', () => {
+    expect(CURATED_COLUMNS).toHaveLength(59);
     expect(CURATED_COLUMNS.every((c) => !c.pinned && !c.excelOnly)).toBe(true);
   });
 
@@ -398,6 +423,7 @@ const fullSite = (over: Partial<RepSite> = {}): RepSite => ({
   id: 'siteA', code: 'A8', name: 'Kalyan Mega Mart',
   region: 'West', state: 'MH', cluster: 'Thane', town: 'Kalyan',
   rsCode: 'WB2.09', rsName: 'Das', asmIdCode: 'ASM-77', channel: 'GT',
+  beatName: 'Kalyan West Beat', address: '12 Station Rd, Kalyan', pincode: '421301',
   lat: 19.2400, lng: 73.1300, createdAt: new Date('2026-08-01T00:00:00Z'),
   status: 'ACTIVE', vendor: { name: 'Prime Fleet' },
   recces: [fullRecce()],
@@ -407,7 +433,7 @@ const fullSite = (over: Partial<RepSite> = {}): RepSite => ({
 describe('buildOutletExecutionRows / buildRecceRow — a fully-populated 2-element installed row', () => {
   const row = () => buildOutletExecutionRows(fullSite())[0];
 
-  it('yields one row whose cells cover EXACTLY the 56 column keys', () => {
+  it('yields one row whose cells cover EXACTLY the 59 column keys', () => {
     const rows = buildOutletExecutionRows(fullSite());
     expect(rows).toHaveLength(1);
     expect(rows[0].id).toBe('recA');
@@ -441,7 +467,10 @@ describe('buildOutletExecutionRows / buildRecceRow — a fully-populated 2-eleme
     expect(cells.outletCode).toEqual({ t: 'text', v: 'A8' });
     expect(cells.outletName).toEqual({ t: 'text', v: 'Kalyan Mega Mart' });
     expect(cells.nameToPrint).toEqual({ t: 'text', v: 'As Observed Name' });
+    expect(cells.beatName).toEqual({ t: 'text', v: 'Kalyan West Beat' });
     expect(cells.outletStatus).toEqual({ t: 'status', v: 'Active', tone: 'approved' });
+    expect(cells.address).toEqual({ t: 'text', v: '12 Station Rd, Kalyan' });
+    expect(cells.pincode).toEqual({ t: 'text', v: '421301' });
     expect(cells.lat).toEqual({ t: 'text', v: '19.240000' });
     expect(cells.lng).toEqual({ t: 'text', v: '73.130000' });
     expect(cells.outletUploadDate).toEqual({ t: 'text', v: '01-08-2026' });
@@ -533,6 +562,29 @@ describe('buildOutletExecutionRows / buildRecceRow — a fully-populated 2-eleme
 });
 
 describe('buildRecceRow — edge cases', () => {
+  it('Beat Name / Address / Pincode render an EMPTY text cell when null or absent (never "null")', () => {
+    const nulled = fullSite({ beatName: null, address: null, pincode: null });
+    const a = buildRecceRow(nulled, nulled.recces[0]).cells;
+    expect(a.beatName).toEqual({ t: 'text', v: '' });
+    expect(a.address).toEqual({ t: 'text', v: '' });
+    expect(a.pincode).toEqual({ t: 'text', v: '' });
+    const absent = fullSite();
+    delete absent.beatName;
+    delete absent.address;
+    delete absent.pincode;
+    const b = buildRecceRow(absent, absent.recces[0]).cells;
+    expect(b.beatName).toEqual({ t: 'text', v: '' });
+    expect(b.address).toEqual({ t: 'text', v: '' });
+    expect(b.pincode).toEqual({ t: 'text', v: '' });
+  });
+
+  it('a no-recce ("Not started") row still carries Beat Name / Address / Pincode', () => {
+    const { cells } = buildOutletExecutionRows(fullSite({ recces: [] }))[0];
+    expect(cells.beatName).toEqual({ t: 'text', v: 'Kalyan West Beat' });
+    expect(cells.address).toEqual({ t: 'text', v: '12 Station Rd, Kalyan' });
+    expect(cells.pincode).toEqual({ t: 'text', v: '421301' });
+  });
+
   it('"Name to be Printed" falls back to the outlet name when the recce has no observed name', () => {
     const site = fullSite();
     site.recces[0].observedOutletName = null;
@@ -634,7 +686,7 @@ describe('buildOutletExecutionRows — onlyRecceIds record-strict filter', () =>
   it('a site with recces but none matching → no row; a no-recce outlet → no row when filtering', () => {
     expect(buildOutletExecutionRows(fullSite(), 'recce', new Set(['other']))).toHaveLength(0);
     expect(buildOutletExecutionRows(fullSite({ recces: [] }), 'recce', new Set(['x']))).toHaveLength(0);
-    expect(buildOutletExecutionRows(fullSite({ recces: [] }), 'recce')).toHaveLength(1);
+    expect(buildOutletExecutionRows(fullSite({ recces: [] }), 'all')).toHaveLength(1);
   });
 });
 
@@ -650,6 +702,30 @@ describe('buildOutletExecutionRows — installed-mode row filter (only recces WI
     const site = fullSite({ recces: [noInstall] });
     expect(buildOutletExecutionRows(site, 'installed')).toHaveLength(0);
     expect(buildOutletExecutionRows(site, 'recce')).toHaveLength(1);
+  });
+});
+
+describe('buildOutletExecutionRows — All | Recce | Installed toggle', () => {
+  it('default mode is `all`: a no-recce outlet yields exactly one "Not started" row', () => {
+    const rows = buildOutletExecutionRows(fullSite({ recces: [] }));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].id).toBe('site-siteA');
+    expect(rows[0].cells.recceStatus).toEqual({ t: 'status', v: 'Not started', tone: 'neutral' });
+    expect(buildOutletExecutionRows(fullSite({ recces: [] }), 'all')).toHaveLength(1);
+  });
+  it('`recce`: a no-recce outlet yields NO row (no "Not started" rows)', () => {
+    expect(buildOutletExecutionRows(fullSite({ recces: [] }), 'recce')).toHaveLength(0);
+  });
+  it('`recce` keeps every actual recce (installed or not); `all` lists the same recces', () => {
+    const noInstall: RepRecce = { ...fullRecce(), id: 'recNoInstall', installation: null };
+    const site = fullSite({ recces: [fullRecce(), noInstall] });
+    const ids = (m: 'all' | 'recce' | 'installed') => buildOutletExecutionRows(site, m).map((r) => r.id).sort();
+    expect(ids('all')).toEqual(['recA', 'recNoInstall']);
+    expect(ids('recce')).toEqual(['recA', 'recNoInstall']);
+    expect(ids('installed')).toEqual(['recA']);
+  });
+  it('`all` + onlyRecceIds stays record-strict (no "Not started" row)', () => {
+    expect(buildOutletExecutionRows(fullSite({ recces: [] }), 'all', new Set(['x']))).toHaveLength(0);
   });
 });
 

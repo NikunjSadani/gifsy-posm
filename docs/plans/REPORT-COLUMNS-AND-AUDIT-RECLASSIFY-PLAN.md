@@ -108,6 +108,11 @@ Header text is taken from the spec; `(NEW)` = not produced today. Per-element ph
 
 (~56 columns after the per-element splits + the per-element photo columns.)
 
+> **Update 2026-11-18:** +3 outlet columns — **Beat Name** (after "Name to be Printed"), **Address** and
+> **Pincode** (after "Outlet Status") — so the live layout is **59 columns**. The table above and the
+> "56" references below are the original 2026-11-06 plan and are left as history; the source of truth
+> for the current order is `CURATED_COLUMNS` in `api/src/reports/outlet-execution.helper.ts`.
+
 ---
 
 ## Workstream A — Report column overhaul

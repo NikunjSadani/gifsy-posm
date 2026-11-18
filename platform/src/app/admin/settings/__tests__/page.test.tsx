@@ -16,7 +16,6 @@ import CaptureSettingsPage from '../page';
 
 const config = {
   geoFence: { enabled: true, radiusMeters: 321, maxAccuracyMeters: 45 },
-  nearbyOutletsEnabled: false,
 };
 
 beforeEach(() => fetchMock.mockReset());

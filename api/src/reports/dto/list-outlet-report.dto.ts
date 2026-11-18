@@ -1,5 +1,13 @@
 import { IsOptional, IsString, IsInt, IsIn, Min, Max } from 'class-validator';
 import { Type } from 'class-transformer';
+import {
+  REPORT_MODES,
+  REPORT_SORT_DIRS,
+  REPORT_SORT_KEYS,
+  type ReportMode,
+  type ReportSortDir,
+  type ReportSortKey,
+} from '../outlet-execution.helper';
 
 /**
  * Filters for the Outlet Execution Report (GET /v1/reports/outlet-execution[.xlsx]). All optional;
@@ -36,14 +44,34 @@ export class ListOutletReportDto {
   outletCodes?: string;
 
   /**
-   * The report variant: `recce` (default) is the original recce report; `installed` adds the
-   * per-element install status + photo, install metadata and the install audit trail (JSON + .xlsx),
-   * and the before/after slide (.pptx). `@IsIn` rejects any OTHER value with a 400 — only an OMITTED
-   * `mode` defaults to `recce` (the service's `reportMode` normalises `undefined` → `recce`).
+   * The report variant (the screen's All | Recce | Installed toggle) — same full column layout for
+   * every value; it decides WHICH outlets/rows are listed:
+   *   - `all` (default) — every outlet incl. a "Not started" row for an outlet with no recce;
+   *   - `recce`         — only outlets with ≥1 recce, only actual recce rows;
+   *   - `installed`     — only outlets with ≥1 installed recce, only recces with an installation
+   *                       (+ the before/after slide for .pptx; `all`/`recce` use the recce slide).
+   * `@IsIn` rejects any OTHER value with a 400 (never silently widened) — only an OMITTED `mode`
+   * defaults to `all` (the service's `reportMode` normalises `undefined` → `all`, byte-identical to the
+   * pre-toggle default).
    */
   @IsOptional()
-  @IsIn(['recce', 'installed'])
-  mode?: 'recce' | 'installed';
+  @IsIn([...REPORT_MODES])
+  mode?: ReportMode;
+
+  /**
+   * Click-to-sort on an OUTLET-LEVEL column (server-side, across every page; the .xlsx download
+   * follows it). Whitelisted to {@link REPORT_SORT_KEYS} — any other value is a 400; the service maps
+   * the key to a fixed Prisma `orderBy` (raw input never reaches the query). Omitted ⇒ the default
+   * order (outlet code asc, id asc), byte-identical to the pre-sort behaviour. Ignored by .pptx.
+   */
+  @IsOptional()
+  @IsIn([...REPORT_SORT_KEYS])
+  sortBy?: ReportSortKey;
+
+  /** Sort direction for `sortBy` (default `asc`); ignored when `sortBy` is omitted. */
+  @IsOptional()
+  @IsIn([...REPORT_SORT_DIRS])
+  sortDir?: ReportSortDir;
 
   /**
    * The caller's browser origin (`window.location.origin`), sent ONLY by the .xlsx download so the

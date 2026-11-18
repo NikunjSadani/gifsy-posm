@@ -29,7 +29,6 @@ export default function CaptureSettingsPage() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [nearby, setNearby] = useState(false);
 
   const [enabled, setEnabled] = useState(false);
   const [radius, setRadius] = useState<NumOrEmpty>('');
@@ -40,7 +39,6 @@ export default function CaptureSettingsPage() {
     setEnabled(c.geoFence.enabled);
     setRadius(c.geoFence.radiusMeters);
     setAccuracy(c.geoFence.maxAccuracyMeters);
-    setNearby(c.nearbyOutletsEnabled);
   }, []);
 
   // Fetch only — state is set in the `.then` callback (asynchronously). The initial load relies
@@ -198,10 +196,6 @@ export default function CaptureSettingsPage() {
             </div>
             {errors.maxAccuracyMeters && <p className="mt-1.5 text-xs text-red-600">{errors.maxAccuracyMeters}</p>}
           </section>
-
-          <p className="text-xs text-gray-400">
-            Nearby-outlets helper is {nearby ? 'enabled' : 'disabled'} for your account (managed by Gifsy).
-          </p>
 
           <div className="flex justify-end">
             <button

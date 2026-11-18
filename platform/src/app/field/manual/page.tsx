@@ -6,7 +6,7 @@
  * capture as the app recce, and the recce goes STRAIGHT to HO (no ASM).
  *
  * D6 (attach-on-existing): typing an Outlet ID that already exists warns the exec, prefills
- * name/address/phone READ-ONLY from the master, and attaches this recce to that outlet (the
+ * name/beat/address/phone/pincode READ-ONLY from the master, and attaches this recce to that outlet (the
  * backend provisions-or-attaches at submit). A not-found Outlet ID leaves the fields editable.
  *
  * D3 (one screen, no scroll): the outlet form and each element card are accordion sections —
@@ -56,8 +56,11 @@ const EMPTY_STATE: PosmCaptureState = { started: false, line: null };
 /** Which accordion section is expanded: the outlet form, or element card 0 / 1. */
 type Expanded = 'outlet' | 0 | 1;
 
+// 44px tall (py-2.5 + 20px line + 2×2px border; min-h guards it) — the minimum comfortable tap target.
 const FIELD_CLASS =
-  'w-full rounded-xl border-2 border-gray-200 px-3 py-3 text-sm text-gray-900 focus:border-[var(--brand-primary)] focus:outline-none';
+  'w-full min-h-[44px] rounded-xl border-2 border-gray-200 px-3 py-2.5 text-sm text-gray-900 focus:border-[var(--brand-primary)] focus:outline-none';
+// One line, always (a wrapped label in a half-width column would misalign the paired inputs).
+const LABEL_CLASS = 'mb-1.5 block truncate text-xs font-medium text-gray-600';
 
 /** A `?outletId=` deep-link value worth prefilling: trimmed, non-blank, sane length; else ''. */
 function initialOutletIdParam(raw: string | null): string {
@@ -98,6 +101,8 @@ function ManualRecceInner() {
   const [outletId, setOutletId] = useState(seedOutletId);
   const [outletAddress, setOutletAddress] = useState('');
   const [outletPhone, setOutletPhone] = useState('');
+  const [outletPincode, setOutletPincode] = useState('');
+  const [outletBeatName, setOutletBeatName] = useState('');
 
   // Outlet-ID lookup (D6): debounced; `attached` is the matched master outlet (fields read-only).
   // A seeded Outlet ID starts its lookup on mount, so it starts in the "Checking…" state.
@@ -152,9 +157,9 @@ function ManualRecceInner() {
 
   // Set the attached outlet. When the attached outlet CHANGES, mirror the master's fields into the
   // (read-only) inputs so the submitted body and the on-screen values agree; when the attach is
-  // cleared (the exec edits/empties the Outlet ID), clear those three fields again — otherwise a NEW
-  // outlet would silently carry the previously-attached outlet's name/address/phone. A repeat miss
-  // (null → null) leaves the exec's typed fields alone.
+  // cleared (the exec edits/empties the Outlet ID), clear those fields again — otherwise a NEW
+  // outlet would silently carry the previously-attached outlet's name/address/phone/pincode/beat.
+  // A repeat miss (null → null) leaves the exec's typed fields alone.
   const attachedIdRef = useRef<string | undefined>(undefined);
   const applyAttached = useCallback((match: SiteLookupMatch | null) => {
     const prevId = attachedIdRef.current;
@@ -164,6 +169,8 @@ function ManualRecceInner() {
     setOutletName(match?.name ?? '');
     setOutletAddress(match?.address ?? '');
     setOutletPhone(match?.phone ?? '');
+    setOutletPincode(match?.pincode ?? '');
+    setOutletBeatName(match?.beatName ?? '');
   }, []);
 
   const onOutletIdChange = (value: string) => {
@@ -257,6 +264,8 @@ function ManualRecceInner() {
         outletName: outletName.trim(),
         outletAddress: outletAddress.trim() || undefined,
         outletPhone: outletPhone.trim() || undefined,
+        outletPincode: outletPincode.trim() || undefined,
+        outletBeatName: outletBeatName.trim() || undefined,
         posms: readyLines,
       });
       if (!res.success) {
@@ -329,18 +338,42 @@ function ManualRecceInner() {
                 <h3 className="text-sm font-bold text-gray-900">Outlet details</h3>
               </div>
 
-              {/* Outlet ID (optional) — drives the attach-on-existing lookup. */}
-              <label htmlFor="outlet-id" className="mb-1.5 block text-xs font-medium text-gray-600">
-                Outlet ID <span className="font-normal text-gray-400">(optional)</span>
-              </label>
-              <input
-                id="outlet-id"
-                value={outletId}
-                onChange={(e) => onOutletIdChange(e.target.value)}
-                placeholder="If you know it"
-                autoComplete="off"
-                className={`${FIELD_CLASS} mb-1.5`}
-              />
+              {/* Compact layout (D3, one screen at 360×800 incl. the attached note): the short optional
+                  fields pair up — Outlet ID + Phone on one row, Beat name + Pincode on another — so
+                  the six fields take four rows. Inputs stay 44px tall (tap target). */}
+              {/* Outlet ID (optional) — drives the attach-on-existing lookup. Phone shares its row. */}
+              <div className="mb-1.5 grid grid-cols-2 gap-3">
+                <div className="min-w-0">
+                  <label htmlFor="outlet-id" className={LABEL_CLASS}>
+                    Outlet ID <span className="font-normal text-gray-400">(opt.)</span>
+                  </label>
+                  <input
+                    id="outlet-id"
+                    value={outletId}
+                    onChange={(e) => onOutletIdChange(e.target.value)}
+                    placeholder="If you know it"
+                    autoComplete="off"
+                    className={FIELD_CLASS}
+                  />
+                </div>
+                <div className="min-w-0">
+                  <label htmlFor="outlet-phone" className={LABEL_CLASS}>
+                    Phone{' '}
+                    {attached ? <ReadOnlyTag /> : <span className="font-normal text-gray-400">(opt.)</span>}
+                  </label>
+                  <input
+                    id="outlet-phone"
+                    type="tel"
+                    inputMode="tel"
+                    value={outletPhone}
+                    onChange={(e) => setOutletPhone(e.target.value)}
+                    readOnly={!!attached}
+                    maxLength={30}
+                    placeholder="Outlet phone"
+                    className={`${FIELD_CLASS} ${attached ? 'bg-gray-50 text-gray-500' : ''}`}
+                  />
+                </div>
+              </div>
               <div className="mb-3 min-h-[1rem] text-xs" role="status" aria-live="polite">
                 {lookupLoading && (
                   <span className="inline-flex items-center gap-1.5 text-gray-400">
@@ -361,7 +394,7 @@ function ManualRecceInner() {
               </div>
 
               {/* Outlet Name (REQUIRED) — read-only when attached to an existing outlet. */}
-              <label htmlFor="outlet-name" className="mb-1.5 block text-xs font-medium text-gray-600">
+              <label htmlFor="outlet-name" className={LABEL_CLASS}>
                 Outlet name <span className="text-[var(--brand-primary)]">*</span>
                 {attached && <ReadOnlyTag />}
               </label>
@@ -370,12 +403,13 @@ function ManualRecceInner() {
                 value={outletName}
                 onChange={(e) => setOutletName(e.target.value)}
                 readOnly={!!attached}
+                maxLength={300}
                 placeholder="Outlet / shop name"
-                className={`${FIELD_CLASS} mb-4 ${attached ? 'bg-gray-50 text-gray-500' : ''}`}
+                className={`${FIELD_CLASS} mb-3 ${attached ? 'bg-gray-50 text-gray-500' : ''}`}
               />
 
               {/* Outlet Address (optional) */}
-              <label htmlFor="outlet-address" className="mb-1.5 block text-xs font-medium text-gray-600">
+              <label htmlFor="outlet-address" className={LABEL_CLASS}>
                 Address <span className="font-normal text-gray-400">(optional)</span>
                 {attached && <ReadOnlyTag />}
               </label>
@@ -384,31 +418,51 @@ function ManualRecceInner() {
                 value={outletAddress}
                 onChange={(e) => setOutletAddress(e.target.value)}
                 readOnly={!!attached}
+                maxLength={500}
                 placeholder="Outlet address"
-                className={`${FIELD_CLASS} mb-4 ${attached ? 'bg-gray-50 text-gray-500' : ''}`}
+                className={`${FIELD_CLASS} mb-3 ${attached ? 'bg-gray-50 text-gray-500' : ''}`}
               />
 
-              {/* Outlet Phone (optional) */}
-              <label htmlFor="outlet-phone" className="mb-1.5 block text-xs font-medium text-gray-600">
-                Phone <span className="font-normal text-gray-400">(optional)</span>
-                {attached && <ReadOnlyTag />}
-              </label>
-              <input
-                id="outlet-phone"
-                type="tel"
-                inputMode="tel"
-                value={outletPhone}
-                onChange={(e) => setOutletPhone(e.target.value)}
-                readOnly={!!attached}
-                placeholder="Outlet phone"
-                className={`${FIELD_CLASS} ${attached ? 'bg-gray-50 text-gray-500' : ''}`}
-              />
+              {/* Beat name + Pincode (both optional) share one row to keep the form one screen (D3). */}
+              <div className="grid grid-cols-2 gap-3">
+                <div className="min-w-0">
+                  <label htmlFor="outlet-beat" className={LABEL_CLASS}>
+                    Beat name{' '}
+                    {attached ? <ReadOnlyTag /> : <span className="font-normal text-gray-400">(opt.)</span>}
+                  </label>
+                  <input
+                    id="outlet-beat"
+                    value={outletBeatName}
+                    onChange={(e) => setOutletBeatName(e.target.value)}
+                    readOnly={!!attached}
+                    maxLength={120}
+                    placeholder="Beat name"
+                    className={`${FIELD_CLASS} ${attached ? 'bg-gray-50 text-gray-500' : ''}`}
+                  />
+                </div>
+                <div className="min-w-0">
+                  <label htmlFor="outlet-pincode" className={LABEL_CLASS}>
+                    Pincode{' '}
+                    {attached ? <ReadOnlyTag /> : <span className="font-normal text-gray-400">(opt.)</span>}
+                  </label>
+                  <input
+                    id="outlet-pincode"
+                    inputMode="numeric"
+                    value={outletPincode}
+                    onChange={(e) => setOutletPincode(e.target.value)}
+                    readOnly={!!attached}
+                    maxLength={20}
+                    placeholder="PIN code"
+                    className={`${FIELD_CLASS} ${attached ? 'bg-gray-50 text-gray-500' : ''}`}
+                  />
+                </div>
+              </div>
 
               <button
                 type="button"
                 onClick={() => setExpanded(0)}
                 disabled={!nameOk}
-                className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl border-2 border-[var(--brand-primary)] py-2.5 text-sm font-semibold text-[var(--brand-primary)] active:scale-[0.99] transition-transform disabled:cursor-not-allowed disabled:opacity-40"
+                className="mt-3 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border-2 border-[var(--brand-primary)] py-2.5 text-sm font-semibold text-[var(--brand-primary)] active:scale-[0.99] transition-transform disabled:cursor-not-allowed disabled:opacity-40"
               >
                 Next: capture Element
                 <ChevronRight className="h-4 w-4" />
@@ -426,7 +480,10 @@ function ManualRecceInner() {
           {/* ── Element cards (accordion sections) ──
               D3 (one screen, no scroll): while the outlet form is EXPANDED, the element section
               (collapsed card summaries + "Add second Element") is hidden with `display:none` so the
-              tallest outlet-entry state fits a 360×640 phone without page scroll. We hide rather
+              outlet-entry state — including the taller "Outlet ID already exists" attached note —
+              keeps "Next: capture Element" visible without page scroll on a 360×800 / 375×812 phone
+              (est. button bottom ≈ 570px normal / ≈ 600px attached in main, below a ~58px header and
+              above the ~72px bottom nav). 360×640 is NOT guaranteed. We hide rather
               than unmount so each PosmCaptureCard keeps its captured photo/markup state. It reappears
               the moment the exec taps "Next: capture Element" (expanded ≠ 'outlet'). */}
           <div className={expanded === 'outlet' ? 'hidden' : 'space-y-4'}>

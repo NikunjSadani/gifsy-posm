@@ -41,8 +41,10 @@ export const SITE_UPLOAD_REQUIRED_HEADERS = ['code', 'name'] as const;
  * Header row of the base64 SUCCESS report returned by a bulk upload — the rows that were
  * imported, each labelled `Created` (the code did not exist in the tenant before this batch)
  * or `Updated` (an existing code). Lets an admin confirm exactly what the upload changed.
+ * `beat_name` / `address` / `pincode` are the values AS SAVED — on an Updated row a blank cell keeps
+ * the stored value, so the report shows that stored value (read back from the UPDATE), not the blank.
  */
-export const SITE_SUCCESS_HEADERS = ['code', 'name', 'action'] as const;
+export const SITE_SUCCESS_HEADERS = ['code', 'name', 'beat_name', 'address', 'pincode', 'action'] as const;
 
 /**
  * Bulk-DEACTIVATE column contract. A single-sheet .xlsx whose ONLY required column is `code`
@@ -57,9 +59,10 @@ export const SITE_DEACTIVATE_ERROR_HEADERS = ['row_number', 'code', 'error_remar
 
 /**
  * Header row of the bulk-deactivate SUCCESS report — the codes acted on, each labelled
- * `Deactivated` (was ACTIVE, now INACTIVE) or `Already inactive` (a no-op success).
+ * `Deactivated` (was ACTIVE, now INACTIVE) or `Already inactive` (a no-op success), with the
+ * outlet's current `beat_name` / `address` / `pincode`.
  */
-export const SITE_DEACTIVATE_SUCCESS_HEADERS = ['code', 'name', 'action'] as const;
+export const SITE_DEACTIVATE_SUCCESS_HEADERS = ['code', 'name', 'beat_name', 'address', 'pincode', 'action'] as const;
 
 /**
  * Nearby query (`GET /v1/sites?near=<lat>,<lng>&radiusKm=<r>`) — the field Nearby map loads ONLY

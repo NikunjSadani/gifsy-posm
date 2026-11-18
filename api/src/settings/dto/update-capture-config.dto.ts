@@ -28,9 +28,4 @@ export class UpdateCaptureConfigDto {
   @ValidateNested()
   @Type(() => GeoFenceConfigDto)
   geoFence: GeoFenceConfigDto;
-
-  /** Optional; preserved as-is when omitted (it is otherwise a Gifsy-controlled toggle). */
-  @IsOptional()
-  @IsBoolean()
-  nearbyOutletsEnabled?: boolean;
 }

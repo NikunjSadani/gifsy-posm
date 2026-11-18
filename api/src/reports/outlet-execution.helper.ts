@@ -3,8 +3,8 @@
  * Report. No Nest/Prisma imports so it is trivially unit-testable; the service loads the Sites with
  * the right includes and hands each one here.
  *
- * COLUMN OVERHAUL (2026-11-06): the report is now ONE fixed ~56-column layout (the owner's
- * `Book3` contract — see docs/plans/REPORT-COLUMNS-AND-AUDIT-RECLASSIFY-PLAN.md §2). The same
+ * COLUMN OVERHAUL (2026-11-06): the report is now ONE fixed 59-column layout (the owner's
+ * `Book3` contract, + Beat Name / Address / Pincode added 2026-11-18 — see docs/plans/REPORT-COLUMNS-AND-AUDIT-RECLASSIFY-PLAN.md §2). The same
  * builder feeds the admin xlsx, the vendor-HO xlsx (fleet-scoped, same endpoint), the analytics
  * drill-down xlsx (which delegates here) AND the ASM approval-queue records export. There is no
  * longer a separate "recce" vs "installed" column set — every row carries both the recce columns
@@ -38,11 +38,45 @@ export type ColumnGroup =
   | 'overall'
   | 'audit';
 
-/** The report variant. Retained for signature compatibility with the service / PPT export; both
- *  values now resolve to the SAME full column layout (see {@link columnsForMode}). `installed`
- *  additionally filters the ROWS to recces that have an installation (see
- *  {@link buildOutletExecutionRows}). */
-export type ReportMode = 'recce' | 'installed';
+/** The report variant (the screen's All | Recce | Installed toggle). Every value resolves to the SAME
+ *  full column layout (see {@link columnsForMode}); the mode only decides WHICH outlets/rows are listed
+ *  (see {@link buildOutletExecutionRows} + the service's Site `where`):
+ *   - `all`       — every outlet, one row per recce, plus a "Not started" row for a no-recce outlet
+ *                   (the default; the pre-2026-11-18 "recce" behaviour);
+ *   - `recce`     — only outlets with at least one recce; only actual recce rows (no "Not started");
+ *   - `installed` — only outlets with at least one installed recce; only recces with an installation. */
+export type ReportMode = 'all' | 'recce' | 'installed';
+
+/** Every accepted report mode (the DTO's `@IsIn` list). */
+export const REPORT_MODES: readonly ReportMode[] = ['all', 'recce', 'installed'];
+
+/**
+ * The OUTLET-LEVEL report columns the screen can click-to-sort (server-side, across all pages; the
+ * .xlsx follows the same order). Each is a column `key` from {@link CURATED_COLUMNS} backed 1:1 by a
+ * Site field (or the vendor relation's name) — the service maps them to a Prisma `orderBy` through a
+ * fixed whitelist, so raw input never reaches the query. Recce / element / install / approval
+ * columns are per-RECCE facts (an outlet has many) and are deliberately NOT sortable: paging is by
+ * outlet. This is the DTO's `@IsIn` list (anything else → 400).
+ */
+export const REPORT_SORT_KEYS = [
+  'region',
+  'state',
+  'cluster',
+  'asmId',
+  'rsCode',
+  'rsName',
+  'outletCode',
+  'outletName',
+  'beatName',
+  'outletStatus',
+  'address',
+  'pincode',
+  'outletUploadDate',
+  'vendor',
+] as const;
+export type ReportSortKey = (typeof REPORT_SORT_KEYS)[number];
+export type ReportSortDir = 'asc' | 'desc';
+export const REPORT_SORT_DIRS: readonly ReportSortDir[] = ['asc', 'desc'];
 
 /** One column of the report. */
 export interface ReportColumn {
@@ -93,7 +127,10 @@ export const CURATED_COLUMNS: ReportColumn[] = [
   { key: 'outletCode', label: 'Outlet Code', group: 'outlet' },
   { key: 'outletName', label: 'Outlet Name', group: 'outlet' },
   { key: 'nameToPrint', label: 'Name to be Printed', group: 'outlet' },
+  { key: 'beatName', label: 'Beat Name', group: 'outlet' },
   { key: 'outletStatus', label: 'Outlet Status', group: 'location' },
+  { key: 'address', label: 'Address', group: 'location' },
+  { key: 'pincode', label: 'Pincode', group: 'location' },
   { key: 'lat', label: 'Lat', group: 'location' },
   { key: 'lng', label: 'Long', group: 'location' },
   { key: 'outletUploadDate', label: 'Outlet Upload Date', group: 'location' },
@@ -150,7 +187,7 @@ export const CURATED_COLUMNS: ReportColumn[] = [
 ];
 
 /**
- * The column contract. Both modes now return the SAME full layout {@link CURATED_COLUMNS}
+ * The column contract. Every mode returns the SAME full layout {@link CURATED_COLUMNS}
  * (the report is always the full layout). The `mode` is kept only for call-site compatibility
  * (and to drive the row filter in {@link buildOutletExecutionRows}).
  */
@@ -247,6 +284,11 @@ export interface RepSite {
   /** External ASM identifier (owner-supplied passthrough) → the "ASM Id" column. */
   asmIdCode?: string | null;
   channel?: string | null;
+  /** Outlet-master beat → "Beat Name"; postal address → "Address"; PIN → "Pincode". Optional (pure
+   *  fixtures); a null/absent value renders an empty text cell like the other optional text columns. */
+  beatName?: string | null;
+  address?: string | null;
+  pincode?: string | null;
   /** Outlet reference geotag (the geo-fence anchor) → "Lat"/"Long" + recce variation distance. */
   lat?: unknown;
   lng?: unknown;
@@ -627,7 +669,9 @@ function recceSortKey(r: RepRecce): [number, number, string] {
 /**
  * Build ALL report rows for a loaded Site — one row per recce (see the file header for the grain).
  *
- * `recce` mode (default): an outlet with no recce still yields one row (unchanged behaviour).
+ * `all` mode (default): an outlet with no recce still yields one ("Not started") row.
+ * `recce` mode: one row per ACTUAL recce — a no-recce outlet yields zero rows (the service's Site
+ * `where` already excludes such outlets; this keeps the row builder consistent on its own).
  * `installed` mode: ONE ROW PER RECCE THAT HAS AN INSTALLATION — recces without an installation are
  * filtered out, so an outlet with no installed recce yields zero rows.
  *
@@ -636,7 +680,7 @@ function recceSortKey(r: RepRecce): [number, number, string] {
  */
 export function buildOutletExecutionRows(
   site: RepSite,
-  mode: ReportMode = 'recce',
+  mode: ReportMode = 'all',
   onlyRecceIds?: ReadonlySet<string>,
 ): ReportRow[] {
   let recces = [...site.recces].sort((a, b) => {
@@ -651,20 +695,21 @@ export function buildOutletExecutionRows(
     recces = recces.filter((r) => !!r.installation);
     return recces.map((r) => buildRecceRow(site, r, mode));
   }
-  if (recces.length === 0) return onlyRecceIds ? [] : [buildRecceRow(site, null, mode)];
+  // Only `all` (unfiltered) emits the neutral "Not started" row for an outlet with no recce.
+  if (recces.length === 0) return onlyRecceIds || mode === 'recce' ? [] : [buildRecceRow(site, null, mode)];
   return recces.map((r) => buildRecceRow(site, r, mode));
 }
 
 /**
  * Build one report row for a single recce of a site (or `null` for a no-recce outlet). Every
  * per-recce cell reflects the row's OWN recce — never a sibling's. Element 1/2 map to recce POSM
- * slots 1/2, each with its own InstallPosm (1:1). The row carries ALL 56 columns; installation /
+ * slots 1/2, each with its own InstallPosm (1:1). The row carries ALL 59 columns; installation /
  * approval cells are blank when that stage has not happened.
  */
 export function buildRecceRow(
   site: RepSite,
   recce: RepRecce | null,
-  _mode: ReportMode = 'recce',
+  _mode: ReportMode = 'all',
 ): ReportRow {
   const bySlot = new Map<number, RepReccePosm & { id: string }>();
   for (const p of recce?.posms ?? []) bySlot.set(p.slotNo, p);
@@ -694,7 +739,10 @@ export function buildRecceRow(
     outletCode: text(reportOutletCode(site.code, site.status)),
     outletName: text(site.name),
     nameToPrint: text((recce?.observedOutletName ?? '').trim() || site.name),
+    beatName: text(site.beatName),
     outletStatus: outletStatusCell(site.status),
+    address: text(site.address),
+    pincode: text(site.pincode),
     lat: text(coordLabel(site.lat)),
     lng: text(coordLabel(site.lng)),
     outletUploadDate: text(fmtDate(site.createdAt ?? null)),

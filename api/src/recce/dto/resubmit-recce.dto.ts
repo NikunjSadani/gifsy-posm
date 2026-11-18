@@ -11,10 +11,13 @@ import { ReccePosmLineDto } from './create-recce.dto';
  * to SUBMITTED.
  */
 export class ResubmitRecceDto {
-  /** Outlet name as observed by the rep (pre-filled, editable); stored WITH the recce. Optional. */
+  /**
+   * Outlet name as observed by the rep (pre-filled, editable); stored WITH the recce. Optional.
+   * 300 = the outlet master's own name limit (CreateSiteDto/UpdateSiteDto.name).
+   */
   @IsOptional()
   @IsString()
-  @MaxLength(200, { message: 'Outlet name must be at most 200 characters' })
+  @MaxLength(300, { message: 'Outlet name must be at most 300 characters' })
   outletName?: string;
 
   @IsArray()

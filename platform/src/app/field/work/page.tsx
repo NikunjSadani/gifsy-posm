@@ -4,7 +4,8 @@
  * Installation — the vendor field user's own post-submit recce/install jobs, grouped by status
  * with the right action per recce:
  *
- *   APPROVED  → "Start installation" → /field/install/[recceId] (the ONLY nav path to install).
+ *   APPROVED  → tap the outlet → the shared outlet sheet (details + Directions + "Start installation",
+ *               like "Recce to do") → /field/install/[recceId], or the picker for >1 recce.
  *   SUBMITTED → read-only "Awaiting ASM/HO approval".
  *
  * A rejected recce splits by how it was captured:
@@ -27,7 +28,7 @@
  * filter "Recce to do" sets — narrows it; the chip offers "Change" and "Clear".
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
@@ -45,8 +46,10 @@ import {
   Ban,
   ClipboardPlus,
   X,
+  ChevronRight,
 } from 'lucide-react';
 import { SortToggle } from '@/components/field/sort-toggle';
+import { SiteSheet } from '@/components/field/site-sheet';
 import { OutletCode } from '@/components/ui/outlet-code';
 import { isProvisionalCode } from '@/lib/provisional-code';
 import {
@@ -104,6 +107,11 @@ export default function MyWorkPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
+  // The ready-to-install outlet whose sheet is open (tap a card → sheet → "Start installation").
+  const [selectedInstall, setSelectedInstall] = useState<InstallableOutlet | null>(null);
+
+  // Stable (SiteSheet's Escape listener re-binds on onClose identity).
+  const closeInstallSheet = useCallback(() => setSelectedInstall(null), []);
 
   // Sort-by-distance — the shared device-location hook (no second geolocation path), default Nearest.
   const { coords, loading: geoLoading, capture } = useGeo();
@@ -344,8 +352,8 @@ export default function MyWorkPage() {
           {groups.map((group) => {
             const meta = STATUS_META[group.key];
             const Icon = meta.icon;
-            // Ready-to-install collapses by OUTLET: an outlet with one installable recce links
-            // straight to capture (unchanged); an outlet with several (manual) opens the picker.
+            // Ready-to-install collapses by OUTLET: tapping one opens its sheet, whose "Start
+            // installation" goes to capture (one recce) or the picker (several, manual).
             const installOutlets =
               group.key === 'READY_TO_INSTALL' ? groupInstallableByOutlet(group.recces) : null;
             const headerCount = installOutlets ? installOutlets.length : group.recces.length;
@@ -374,6 +382,7 @@ export default function MyWorkPage() {
                           outlet={item}
                           distanceMeters={distanceMeters}
                           noLocation={hasFix && distanceMeters == null}
+                          onClick={() => setSelectedInstall(item)}
                         />
                       ))
                     : rankedRecces!.map(({ item, distanceMeters }) => (
@@ -391,6 +400,43 @@ export default function MyWorkPage() {
           })}
         </div>
       )}
+
+      {/* Outlet sheet for a ready-to-install outlet — the SAME sheet "Recce to do" uses, with the
+          primary action swapped to "Start installation" (routing unchanged: see installHref). */}
+      <SiteSheet
+        site={
+          selectedInstall
+            ? {
+                id: selectedInstall.site.id,
+                code: selectedInstall.site.code,
+                name: selectedInstall.site.name,
+                town: selectedInstall.site.town,
+                lat: selectedInstall.site.lat ?? null,
+                lng: selectedInstall.site.lng ?? null,
+              }
+            : null
+        }
+        onClose={closeInstallSheet}
+        badge={
+          <>
+            <ReadyToInstallChip />
+            {/* Several ready recces → "Start installation" opens a picker; say so up front. */}
+            {selectedInstall && selectedInstall.recces.length > 1 && (
+              <span
+                data-testid="install-sheet-recce-count"
+                className="inline-flex shrink-0 items-center rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700"
+              >
+                {selectedInstall.recces.length} recces ready
+              </span>
+            )}
+          </>
+        }
+        action={
+          selectedInstall
+            ? { label: 'Start installation', href: installHref(selectedInstall), icon: Hammer }
+            : undefined
+        }
+      />
     </div>
   );
 }
@@ -544,52 +590,80 @@ function RecceCard({
 }
 
 // ── One installable OUTLET (ready-to-install, collapsed by outlet) ─────────────
-// An outlet with a single installable recce links straight to its capture screen (unchanged app
-// behaviour); an outlet with several recces (only possible for manual) opens the recce picker.
+// Tapping the card opens the outlet sheet; its "Start installation" goes where the card's old inline
+// link went — a single installable recce → its capture screen; several (manual only) → the picker.
 function InstallOutletCard({
   outlet,
   distanceMeters,
   noLocation,
+  onClick,
 }: {
   outlet: InstallableOutlet;
   distanceMeters?: number | null;
   noLocation?: boolean;
+  onClick: () => void;
 }) {
   const { site, recces } = outlet;
   const many = recces.length > 1;
-  const href = many
-    ? `/field/install/select/${encodeURIComponent(site.id)}`
-    : `/field/install/${encodeURIComponent(recces[0].id)}`;
-  const meta = STATUS_META.READY_TO_INSTALL;
   const subtitle = many
     ? `${recces.length} recces ready`
     : `${recces[0].posmCount} Element${recces[0].posmCount === 1 ? '' : 's'}`;
 
+  // The whole card is the tap target (mirrors "Recce to do"'s SiteCard): it opens the outlet sheet
+  // (details + Directions + "Start installation"), never navigates directly. A <button> may not wrap
+  // a heading (invalid, and it hides the outlet from heading navigation), so the outlet name stays an
+  // <h3> holding the button, and the button's ::after is stretched over the whole (relative) card —
+  // every pixel of the ≥44px card still opens the sheet. The details line describes the button.
+  const detailsId = useId();
   return (
-    <div className="rounded-2xl border border-gray-100 bg-white p-4 shadow-sm">
-      <div className="flex items-start justify-between gap-3">
+    <div
+      data-testid={`install-outlet-card-${site.id}`}
+      className="relative flex w-full items-center gap-3 rounded-2xl border border-gray-100 bg-white p-4 text-left shadow-sm hover:border-gray-200 focus-within:ring-2 focus-within:ring-[var(--brand-primary)] active:scale-[0.98] transition-transform"
+    >
+      <div className="flex min-w-0 flex-1 items-start justify-between gap-3">
         <div className="min-w-0">
-          <h3 className="truncate text-sm font-bold text-gray-900">{site.name}</h3>
-          <p className="mt-0.5 text-xs text-gray-500">
+          <h3 className="truncate text-sm font-bold text-gray-900">
+            <button
+              type="button"
+              onClick={onClick}
+              aria-describedby={detailsId}
+              data-testid={`install-outlet-${site.id}`}
+              className="text-left after:absolute after:inset-0 after:rounded-2xl after:content-[''] focus:outline-none"
+            >
+              {site.name}
+            </button>
+          </h3>
+          <p id={detailsId} className="mt-0.5 text-xs text-gray-500">
             <OutletCode code={site.code} className="font-mono text-gray-400" />
             {site.town && <span> · {site.town}</span>}
             <span> · {subtitle}</span>
             <DistanceTag distanceMeters={distanceMeters} noLocation={noLocation} />
           </p>
         </div>
-        <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-gray-50 px-2.5 py-1 text-[11px] font-semibold text-gray-600">
-          <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ backgroundColor: meta.dot }} />
-          {meta.label}
-        </span>
+        <ReadyToInstallChip />
       </div>
-
-      <Link
-        href={href}
-        className="mt-3 flex w-full items-center justify-center gap-2 rounded-2xl bg-[var(--brand-primary)] py-3 text-sm font-bold text-white transition-all hover:bg-[var(--brand-primary-dark)] active:scale-95"
-      >
-        <Hammer className="h-4 w-4" />
-        {many ? 'Choose recce to install' : 'Start installation'}
-      </Link>
+      <ChevronRight className="h-5 w-5 shrink-0 text-gray-300" aria-hidden="true" />
     </div>
   );
+}
+
+// The "Ready to install" status chip — shared by the outlet card and its sheet so the two never drift.
+function ReadyToInstallChip() {
+  const meta = STATUS_META.READY_TO_INSTALL;
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-gray-50 px-2.5 py-1 text-[11px] font-semibold text-gray-600">
+      <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ backgroundColor: meta.dot }} />
+      {meta.label}
+    </span>
+  );
+}
+
+/**
+ * The install route an outlet's "Start installation" goes to — UNCHANGED from the old inline link:
+ * one installable recce → its capture screen; several (manual only) → the recce picker.
+ */
+function installHref(outlet: InstallableOutlet): string {
+  return outlet.recces.length > 1
+    ? `/field/install/select/${encodeURIComponent(outlet.site.id)}`
+    : `/field/install/${encodeURIComponent(outlet.recces[0].id)}`;
 }

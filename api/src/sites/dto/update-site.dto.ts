@@ -15,15 +15,16 @@ export class UpdateSiteDto {
   @MaxLength(100)
   code?: string;
 
+  // 300 / 30 match the manual walk-in recce limits (see CreateSiteDto.name).
   @IsOptional()
   @IsString()
   @IsNotEmpty()
-  @MaxLength(200)
+  @MaxLength(300)
   name?: string;
 
   @IsOptional()
   @IsString()
-  @MaxLength(20)
+  @MaxLength(30)
   phone?: string;
 
   @IsOptional()
@@ -89,9 +90,10 @@ export class UpdateSiteDto {
   @MaxLength(60)
   channel?: string;
 
+  // 500 = the manual walk-in recce's outletAddress limit (see CreateSiteDto.address).
   @IsOptional()
   @IsString()
-  @MaxLength(300)
+  @MaxLength(500)
   address?: string;
 
   /** Outlet postal PIN code. */

@@ -13,7 +13,6 @@ const isObject = (v: unknown): v is Record<string, unknown> =>
 
 export interface CaptureConfigResponse {
   geoFence: { enabled: boolean; radiusMeters: number; maxAccuracyMeters: number };
-  nearbyOutletsEnabled: boolean;
 }
 
 /**
@@ -58,10 +57,10 @@ export class SettingsService {
         geoFence.maxAccuracyMeters = dto.geoFence.maxAccuracyMeters;
       }
 
-      const posmCapture: Record<string, unknown> = { ...prevCapture, geoFence };
-      if (dto.nearbyOutletsEnabled !== undefined) {
-        posmCapture.nearbyOutletsEnabled = dto.nearbyOutletsEnabled;
-      }
+      // Drop the retired, never-enforced `nearbyOutletsEnabled` key on the next save.
+      const { nearbyOutletsEnabled: _retired, ...keptCapture } = prevCapture;
+      void _retired;
+      const posmCapture: Record<string, unknown> = { ...keptCapture, geoFence };
 
       const next = { ...settings, posmCapture } as Prisma.InputJsonValue;
       await tx.client.update({ where: { id: user.clientId }, data: { settings: next } });
@@ -80,7 +79,6 @@ export class SettingsService {
         radiusMeters: cfg.geoFence.radiusMeters,
         maxAccuracyMeters: readGpsAccuracyCapMeters(settings),
       },
-      nearbyOutletsEnabled: cfg.nearbyOutletsEnabled ?? false,
     };
   }
 }

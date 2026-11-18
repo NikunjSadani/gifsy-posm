@@ -1073,12 +1073,14 @@ export class AnalyticsService {
    * can never diverge), then handed to the reports' full-column xlsx stream — which ANDs its OWN
    * tenant/vendor scope on top, so the export can NEVER exceed the drill-down's scope. An install-
    * lane metric uses the installed-mode report (install + audit columns; those outlets are all
-   * installed, so none are dropped); every other lane uses the recce-mode report (all matched
-   * outlets, recce columns). Replaces the former thin 8-column drill-down export.
+   * installed, so none are dropped); every other lane uses the `all`-mode report (all matched
+   * outlets, incl. "Not started" rows for the outlet lane). Replaces the former thin 8-column drill-down export.
    */
   async drilldownXlsx(user: JwtPayload, q: DrilldownQueryDto): Promise<StreamableFile> {
     const plan = this.drilldownPlan(user, q); // throws (fail-closed) before any row is read
-    const mode = plan.kind === 'install' ? 'installed' : 'recce';
+    // `all` (NOT `recce`) for the non-install lanes: the "Total outlets" lane must keep its
+    // "Not started" row per no-recce outlet (the recce lanes are record-strict via onlyRecceIds anyway).
+    const mode = plan.kind === 'install' ? 'installed' : 'all';
     const { siteIds, recceIds } = await this.drilldownScope(plan);
     // Forward the FE-supplied origin so the report's photo hyperlinks are absolute (server-validated).
     const reportQ = { mode, origin: q.origin } as ListOutletReportDto;

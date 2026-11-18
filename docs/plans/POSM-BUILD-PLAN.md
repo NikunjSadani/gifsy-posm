@@ -26,7 +26,7 @@ A standalone, multi-tenant field-execution product: **recce → ASM approval →
 
 ## 3. Decisions locked
 - **Mock-GPS → Option A** (PWA-achievable). Verified in loyalty code: there is NO OS mock-provider detection; the platform uses geo-fence (inside/outside/**unverifiable**=flag), GPS-accuracy caps, dup-hash. `noGallery`/`capture=environment` are browser hints only. → Correct the proposal/Excel/demo wording before contracting.
-- **Nearby-outlets** = kept, on **free OpenStreetMap**, behind a **Gifsy enable/disable toggle** (tenant setting).
+- **Nearby-outlets** = kept, on **free OpenStreetMap**, behind a **Gifsy enable/disable toggle** (tenant setting). *(2026-11-18: the toggle was never enforced and has been REMOVED — Nearby is always available.)*
 - **Offline capture** = out (submit is online-only so server time + geo can't be faked — matches loyalty).
 - **Deferred (not this phase):** cost/budget/tracking suite (costing matrix, PO burn-down, budget-vs-actual, payout) + route ordering. Available as a later phase.
 - **Watermark** = IN (loyalty explicitly dropped it; POSM adds it).

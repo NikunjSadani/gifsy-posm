@@ -382,7 +382,7 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
 | Route | Notes |
 |---|---|
 | `GET /bulk-jobs/:id` | `{ id, kind, status, fileName, totalRows, processedRows, created, updated, skipped, errorCount, hasResult, errorMessage, createdAt, startedAt, finishedAt, createdByName }`; a job QUEUED > 3 min ("could not be started") or RUNNING > 15 min ("timed out") is persisted + returned FAILED |
-| `GET /bulk-jobs/:id/result` | the compressed report `.xlsx` (sheets `Errors` + `Imported`/`Deactivated`, same columns as the old base64 files); reports are kept **30 days** (bucket lifecycle on `bulk-jobs/`), then 404 |
+| `GET /bulk-jobs/:id/result` | the compressed report `.xlsx` (sheets `Errors` + `Imported`/`Deactivated`; the success sheets are `code, name, beat_name, address, pincode, action` — on `Imported` the values AS SAVED, read back from the UPDATE so a blank cell shows the kept stored value); reports are kept **30 days** (bucket lifecycle on `bulk-jobs/`), then 404 |
 | `GET /bulk-jobs?kind=SITE_UPLOAD\|SITE_DEACTIVATE&limit=10` | `{ jobs }`, newest first (limit 1–50) |
 | `POST /sites`, `PATCH /sites/:id`, `POST /sites/:id/deactivate` | admin | create/update/soft-delete (un-assumed GIFSY_ADMIN refused); code trimmed, case-insensitive clash → 409 |
 | `GET /sites/filter-options/{rs-codes,beats}` | admin + VENDOR_FIELD | dependent dropdowns |
@@ -430,7 +430,18 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
 - **`reports`** (floor admin): `GET/PUT /reports/config`, `GET /reports/preview`, `POST /reports/send-now`
   (throttled); digest "Recces rejected" = ASM rejections by `reviewedAt` + HO rejections by `hoReviewedAt`;
   Outlet Execution Report `GET /reports/outlet-execution(.xlsx/.pptx)` widened to VENDOR_HO
-  (fleet-confined). Hourly `@Cron` digest, idempotent via `EmailDigestLog`.
+  (fleet-confined). ONE fixed 59-column layout (`CURATED_COLUMNS`; Beat Name / Address / Pincode from
+  `Site.beatName/address/pincode` added 2026-11-18 after Name to be Printed / Outlet Status). Its `mode` (screen toggle **All | Recce | Installed**, default/omitted = `all`;
+  unknown → 400) narrows the Site `where` so `total`/paging match: `all` = every outlet incl. a
+  "Not started" row; `recce` = outlets with ≥1 recce (`recces.some`), recce rows only; `installed` =
+  outlets with ≥1 installed recce, installed recce rows only (+ before/after PPT slide; `all`/`recce` =
+  recce slide). The drill-down Excels call it with `all`/`installed`. Click-to-sort: `sortBy` (whitelist
+  `REPORT_SORT_KEYS` = outlet-level columns region/state/cluster/asmId/rsCode/rsName/outletCode/
+  outletName/beatName/outletStatus/address/pincode/outletUploadDate/vendor; else 400) + `sortDir` asc|desc → a fixed Site
+  `orderBy` (nullable fields `nulls: 'last'`) + `{ id: 'asc' }` tiebreaker, server-side across pages;
+  omitted = `code asc, id asc`. The .xlsx follows it (default: `id` cursor; custom sort: ordered id
+  snapshot, then `id in` batches re-ordered — no cursor on nullable sort keys). .pptx ignores it. Hourly `@Cron` digest, idempotent
+  via `EmailDigestLog`.
 - **`settings`** (floor admin): `GET/PUT /settings/capture` — per-tenant geo-fence config into
   `Client.settings.posmCapture`.
 - **`media`** (all authenticated): `POST /media/upload` (5 MB, magic-byte sniff, stores original bytes,

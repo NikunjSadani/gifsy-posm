@@ -273,6 +273,102 @@ describe('MyWorkPage — App recce rejected by ASM (final)', () => {
   });
 });
 
+// Tapping a ready-to-install outlet opens the SAME outlet sheet as "Recce to do" (details +
+// Directions + "Start installation") instead of navigating; the sheet's button keeps the old routing.
+describe('MyWorkPage — ready-to-install outlet opens the outlet sheet', () => {
+  const ready = (id: string, site: Row) =>
+    row({ id, status: 'APPROVED', recceMode: 'MANUAL', hoReviewStatus: 'APPROVED', installStatus: null, site });
+
+  async function renderWith(recces: Row[]) {
+    saved.value = null;
+    apiGet.mockImplementation(() => Promise.resolve({ success: true, data: { recces, total: recces.length, page: 1, limit: 200 } }));
+    await act(async () => {
+      render(<MyWorkPage />);
+    });
+  }
+
+  it('single recce: tap → sheet (no navigation); "Start installation" → /field/install/:recceId; Directions link', async () => {
+    await renderWith([ready('r1', { id: 'site-1', code: 'C1', name: 'Ready One', town: 'Pune', lat: 18.5, lng: 73.8 })]);
+    const card = await screen.findByTestId('install-outlet-site-1');
+    // The card itself is no longer a link straight to capture.
+    expect(screen.queryByRole('link', { name: /Start installation/ })).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    act(() => card.click());
+    expect(push).not.toHaveBeenCalled();
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveTextContent('Ready One');
+    expect(dialog).toHaveTextContent('Pune');
+    expect(dialog).toHaveTextContent('Ready to install');
+    expect(screen.queryByRole('button', { name: /Start recce/ })).toBeNull();
+    expect(screen.getByRole('link', { name: /Directions/ })).toHaveAttribute(
+      'href',
+      'https://www.google.com/maps/dir/?api=1&destination=18.5,73.8',
+    );
+
+    act(() => screen.getByRole('button', { name: /Start installation/ }).click());
+    expect(push).toHaveBeenCalledWith('/field/install/r1');
+  });
+
+  it('several recces at one outlet → "Start installation" goes to the picker (unchanged routing)', async () => {
+    const site = { id: 'site-m', code: 'CM', name: 'Multi Outlet', town: null, lat: 18.5, lng: 73.8 };
+    await renderWith([ready('ra', site), ready('rb', site)]);
+    act(() => screen.getByTestId('install-outlet-site-m').click());
+    // The sheet says a choice is coming; the button label stays "Start installation".
+    expect(screen.getByRole('dialog')).toContainElement(screen.getByTestId('install-sheet-recce-count'));
+    expect(screen.getByTestId('install-sheet-recce-count')).toHaveTextContent('2 recces ready');
+    act(() => screen.getByRole('button', { name: /Start installation/ }).click());
+    expect(push).toHaveBeenCalledWith('/field/install/select/site-m');
+  });
+
+  it('a single ready recce shows no "N recces ready" badge in the sheet', async () => {
+    await renderWith([ready('r1', { id: 'site-1', code: 'C1', name: 'Ready One', town: 'Pune', lat: 18.5, lng: 73.8 })]);
+    act(() => screen.getByTestId('install-outlet-site-1').click());
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(screen.queryByTestId('install-sheet-recce-count')).toBeNull();
+  });
+
+  it('card: the outlet name is a heading (not wrapped in a button); the tappable button lives inside it and is described by the details line', async () => {
+    await renderWith([ready('r1', { id: 'site-1', code: 'C1', name: 'Ready One', town: 'Pune', lat: 18.5, lng: 73.8 })]);
+    const heading = await screen.findByRole('heading', { level: 3, name: 'Ready One' });
+    const btn = screen.getByTestId('install-outlet-site-1');
+    expect(btn.tagName).toBe('BUTTON');
+    expect(heading).toContainElement(btn);
+    expect(btn.querySelector('h1,h2,h3,h4,h5,h6')).toBeNull();
+    expect(btn.closest('button')?.parentElement?.closest('button')).toBeNull(); // no nested buttons
+    // Whole card stays tappable: the button's ::after stretches over the relative card.
+    expect(btn.className).toMatch(/after:absolute/);
+    expect(btn.className).toMatch(/after:inset-0/);
+    expect(screen.getByTestId('install-outlet-card-site-1').className).toMatch(/\brelative\b/);
+    const details = document.getElementById(btn.getAttribute('aria-describedby') ?? '');
+    expect(details).toHaveTextContent('Pune');
+  });
+
+  it('no outlet geotag → Directions hidden, disabled "No location"; Escape closes the sheet', async () => {
+    await renderWith([ready('r2', { id: 'site-2', code: 'MAN-xyz', name: 'Walk-in Ready', town: null })]);
+    act(() => screen.getByTestId('install-outlet-site-2').click());
+    expect(screen.queryByRole('link', { name: /Directions/ })).toBeNull();
+    expect(screen.getByRole('button', { name: /No location/ })).toBeDisabled();
+    // Provisional code shows as the shared pill (card + sheet), never the raw MAN- code.
+    expect(screen.getAllByTestId('outlet-code-provisional').length).toBeGreaterThanOrEqual(2);
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('awaiting-HO rows stay read-only (no sheet, no install action)', async () => {
+    await renderWith([
+      row({ id: 'w1', status: 'APPROVED', recceMode: 'APP', hoReviewStatus: 'PENDING',
+        site: { id: 'site-w', code: 'CW', name: 'Waiting Outlet', town: null } }),
+    ]);
+    expect(await screen.findByText('Waiting Outlet')).toBeInTheDocument();
+    expect(screen.queryByTestId('install-outlet-site-w')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Start installation/ })).toBeNull();
+    expect(screen.getByText(/awaiting Head-Office approval before installation/)).toBeInTheDocument();
+  });
+});
+
 describe('MyWorkPage — final group: full reason + short chip', () => {
   it('shows code label AND free text, and a short chip with the full text as aria-label', async () => {
     const row2 = row({

@@ -1056,7 +1056,7 @@ describe('AnalyticsService.drilldownXlsx — full-column report, scoped to the d
     // and — record-strict — the matched recce ids so the export is EXACTLY those recces.
     expect(reportsStream).toHaveBeenCalledTimes(1);
     expect(reportsStream.mock.calls[0]![0]).toBe(u);
-    expect(reportsStream.mock.calls[0]![1]).toEqual({ mode: 'recce' });
+    expect(reportsStream.mock.calls[0]![1]).toEqual({ mode: 'all' });
     expect([...(reportsStream.mock.calls[0]![2]?.siteIds ?? [])].sort()).toEqual(['s1', 's2']);
     expect([...(reportsStream.mock.calls[0]![2]?.onlyRecceIds ?? [])].sort()).toEqual(['r1', 'r2', 'r3']);
   });
@@ -1067,7 +1067,8 @@ describe('AnalyticsService.drilldownXlsx — full-column report, scoped to the d
     fns.site.findMany.mockResolvedValueOnce([{ id: 's1' }, { id: 's2' }]);
     const svc = new AnalyticsService(prisma, reportsMock);
     await svc.drilldownXlsx(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), { metric: 'total-outlets' } as any);
-    expect(reportsStream.mock.calls[0]![1]).toEqual({ mode: 'recce' });
+    // `all` mode — NOT `recce`, which would drop the no-recce outlets' "Not started" rows.
+    expect(reportsStream.mock.calls[0]![1]).toEqual({ mode: 'all' });
     expect([...(reportsStream.mock.calls[0]![2]?.siteIds ?? [])].sort()).toEqual(['s1', 's2']);
     // No onlyRecceIds → one row per recce + a Not-started row per no-recce outlet (row count ≥ tile).
     expect(reportsStream.mock.calls[0]![2]?.onlyRecceIds).toBeUndefined();

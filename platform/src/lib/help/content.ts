@@ -95,7 +95,7 @@ export const HELP_CONTENT: Record<HelpRole, RoleGuide> = {
           'Travel to the outlet — you must be inside its geo-fence for the app to let you capture.',
           'For each Element slot, take one clear, distinct photo of where the Element will go.',
           'Review your photos, then submit. The recce goes to your ASM for approval.',
-          'You can track it under “My Work” — it will sit in “Awaiting approval” until the ASM acts.',
+          'You can track it on the “Installation” tab — it sits under “Awaiting ASM approval” until the ASM acts.',
         ],
       },
       {
@@ -111,8 +111,9 @@ export const HELP_CONTENT: Record<HelpRole, RoleGuide> = {
       {
         title: 'Do the installation after approval',
         steps: [
-          'In “My Work”, find the recce under “Ready to install” (approved by the ASM).',
-          'Tap “Start installation” — this is the only way into the install screen.',
+          'On the “Installation” tab, find the outlet under “Ready to install” (fully approved, including Head Office).',
+          'Tap the outlet to open its details (tap “Directions” if you need to get there), then tap “Start installation”. You can also start it from “Nearby” — on the Install or All tab, tap the outlet’s pin and then “Start installation”.',
+          'If the outlet has more than one approved recce, you’ll be asked to pick which one to install.',
           'Put up each Element at the outlet, inside the geo-fence.',
           'Photograph every installed Element with a fresh post-install photo (not the recce photo).',
           'Submit. Your installation now goes to the Auditor for final review.',

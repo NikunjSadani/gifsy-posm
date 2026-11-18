@@ -47,3 +47,25 @@ describe('CreateManualRecceDto.outletId — reserved prefix refused in any case 
     expect(errs.map((e) => e.property)).not.toContain('outletId');
   });
 });
+
+describe('CreateManualRecceDto — optional Pincode + Beat Name (same limits as the Site DTOs)', () => {
+  const base = { outletName: 'Shop', posms: [] };
+  const props = async (extra: Record<string, unknown>) =>
+    (await validate(plainToInstance(CreateManualRecceDto, { ...base, ...extra }))).map((e) => e.property);
+  it('both optional', async () => {
+    const p = await props({});
+    expect(p).not.toContain('outletPincode');
+    expect(p).not.toContain('outletBeatName');
+  });
+  it('pincode ≤ 20, beat name ≤ 120 accepted', async () => {
+    const p = await props({ outletPincode: '5'.repeat(20), outletBeatName: 'b'.repeat(120) });
+    expect(p).not.toContain('outletPincode');
+    expect(p).not.toContain('outletBeatName');
+  });
+  it('pincode 21 / beat name 121 / non-strings rejected', async () => {
+    expect(await props({ outletPincode: '5'.repeat(21), outletBeatName: 'b'.repeat(121) }))
+      .toEqual(expect.arrayContaining(['outletPincode', 'outletBeatName']));
+    expect(await props({ outletPincode: 560001, outletBeatName: 7 }))
+      .toEqual(expect.arrayContaining(['outletPincode', 'outletBeatName']));
+  });
+});

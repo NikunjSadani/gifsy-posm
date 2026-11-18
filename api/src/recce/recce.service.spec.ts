@@ -1013,13 +1013,18 @@ describe('RecceService', () => {
     };
     mockPrisma.$transaction.mockImplementation(async (cb: any) => cb(tx));
 
-    const res = await service.createManual(vendorField, { outletName: 'New Shop', outletAddress: '12 Main St', posms: [line({ lat: 19.0761, lng: 72.8771 })] });
+    const res = await service.createManual(vendorField, {
+      outletName: 'New Shop', outletAddress: '12 Main St', outletPincode: ' 560001 ', outletBeatName: ' Beat 4 ',
+      posms: [line({ lat: 19.0761, lng: 72.8771 })],
+    });
 
     const siteData = tx.site.create.mock.calls[0][0].data;
     expect(siteData.code.startsWith('MAN-')).toBe(true); // provisional sentinel
     expect(siteData.name).toBe('New Shop');
     expect(siteData.vendorId).toBe('vA'); // vendor derived from the caller
     expect(siteData.address).toBe('12 Main St');
+    expect(siteData.pincode).toBe('560001'); // trimmed
+    expect(siteData.beatName).toBe('Beat 4');
     const recceData = tx.recce.create.mock.calls[0][0].data;
     expect(recceData.recceMode).toBe('MANUAL');
     expect(recceData.status).toBe('SUBMITTED');
@@ -1045,9 +1050,16 @@ describe('RecceService', () => {
     };
     mockPrisma.$transaction.mockImplementation(async (cb: any) => cb(tx));
 
-    await service.createManual(vendorField, { outletId: 'OUT1', outletName: 'Existing', posms: [line({ lat: 19.0761, lng: 72.8771 })] });
+    await service.createManual(vendorField, {
+      outletId: 'OUT1', outletName: 'Existing', outletAddress: 'Typed addr', outletPincode: '999999', outletBeatName: 'Typed beat',
+      posms: [line({ lat: 19.0761, lng: 72.8771 })],
+    });
 
     expect(tx.site.create).not.toHaveBeenCalled(); // reused, not duplicated
+    // ATTACH never writes the outlet master — the typed address/pincode/beat are not saved over it
+    // (tx.site / prisma.site expose no update here, so any master write would have thrown).
+    expect(Object.keys(tx.site)).toEqual(['create']);
+    expect(Object.keys(mockPrisma.site)).toEqual(['findFirst']);
     expect(tx.recce.create.mock.calls[0][0].data.siteId).toBe('sExisting');
     // The attach lookup carried the vendor pin — a foreign outlet is invisible here.
     // Exact lower() match pinned to the tenant, then the vendor-scoped read of the resolved id.

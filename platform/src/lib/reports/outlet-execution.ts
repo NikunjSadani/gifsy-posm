@@ -13,8 +13,19 @@ import { BLOB_REVOKE_DELAY_MS } from '@/lib/download-file';
 /** The visual tone of a status chip (drives its color). */
 export type CellTone = 'approved' | 'pending' | 'rejected' | 'neutral';
 
-/** The report variant — `recce` (default) or the `installed` before/after variant. */
-export type ReportMode = 'recce' | 'installed';
+/** The report variant (the All | Recce | Installed toggle). Same columns for every value; it decides
+ *  WHICH outlets/rows the server lists:
+ *   - `all` (default) — every outlet, incl. a "Not started" row for an outlet with no recce;
+ *   - `recce`         — only outlets with ≥1 recce, only actual recce rows;
+ *   - `installed`     — only outlets with ≥1 installed recce (+ the before/after PPT slide). */
+export type ReportMode = 'all' | 'recce' | 'installed';
+
+/** The .xlsx filename stem per mode (`all` keeps the pre-toggle `recce-report` name). */
+export function xlsxFileStem(mode: ReportMode | undefined): string {
+  if (mode === 'installed') return 'installation-report';
+  if (mode === 'recce') return 'recce-only-report';
+  return 'recce-report';
+}
 
 /** The column groups, in their canonical left→right display order. `audit` columns are
  *  export-only (see `Column.excelOnly`) — the on-screen table skips them. `install` is present only
@@ -74,10 +85,52 @@ export interface OutletReportFilters {
   region?: string;
   state?: string;
   vendorId?: string;
-  /** The report variant. Omitted/`recce` → the recce report; `installed` → the installed variant. */
+  /** The report variant. Omitted/`all` → every outlet; `recce` / `installed` narrow the outlets. */
   mode?: ReportMode;
+  /** Click-to-sort column (an OUTLET-LEVEL key from {@link SORTABLE_COLUMN_KEYS}); omitted → the
+   *  server's default order (outlet code asc). Applied server-side across all pages + the .xlsx. */
+  sortBy?: SortableColumnKey;
+  sortDir?: SortDir;
   page?: number;
   limit?: number;
+}
+
+/**
+ * The outlet-level report columns the server can sort by (mirrors the API's `REPORT_SORT_KEYS`
+ * whitelist — any other key is a 400). Per-recce columns (recce / element / install / approval) are
+ * NOT sortable: paging is by outlet.
+ */
+export const SORTABLE_COLUMN_KEYS = [
+  'region',
+  'state',
+  'cluster',
+  'asmId',
+  'rsCode',
+  'rsName',
+  'outletCode',
+  'outletName',
+  'beatName',
+  'outletStatus',
+  'address',
+  'pincode',
+  'outletUploadDate',
+  'vendor',
+] as const;
+export type SortableColumnKey = (typeof SORTABLE_COLUMN_KEYS)[number];
+export type SortDir = 'asc' | 'desc';
+
+export function isSortableColumn(key: string): key is SortableColumnKey {
+  return (SORTABLE_COLUMN_KEYS as readonly string[]).includes(key);
+}
+
+/** The header-click cycle for one column: unsorted → asc → desc → back to the default order (null). */
+export function nextSort(
+  current: { by: SortableColumnKey; dir: SortDir } | null,
+  key: SortableColumnKey,
+): { by: SortableColumnKey; dir: SortDir } | null {
+  if (!current || current.by !== key) return { by: key, dir: 'asc' };
+  if (current.dir === 'asc') return { by: key, dir: 'desc' };
+  return null;
 }
 
 function toParams(f: OutletReportFilters): URLSearchParams {
@@ -87,7 +140,13 @@ function toParams(f: OutletReportFilters): URLSearchParams {
   if (f.region?.trim()) p.set('region', f.region.trim());
   if (f.state?.trim()) p.set('state', f.state.trim());
   if (f.vendorId) p.set('vendorId', f.vendorId);
-  if (f.mode === 'installed') p.set('mode', 'installed');
+  // `all` is the server default → omitted (byte-identical to the pre-toggle request).
+  if (f.mode === 'recce' || f.mode === 'installed') p.set('mode', f.mode);
+  // No sort → no params (byte-identical to the pre-sort request; the server keeps code asc).
+  if (f.sortBy && isSortableColumn(f.sortBy)) {
+    p.set('sortBy', f.sortBy);
+    p.set('sortDir', f.sortDir === 'desc' ? 'desc' : 'asc');
+  }
   return p;
 }
 
@@ -164,7 +223,7 @@ export async function downloadOutletReportXlsx(f: OutletReportFilters = {}): Pro
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${f.mode === 'installed' ? 'installation' : 'recce'}-report-${istDateStamp()}.xlsx`;
+    a.download = `${xlsxFileStem(f.mode)}-${istDateStamp()}.xlsx`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -184,7 +243,9 @@ export async function downloadOutletReportXlsx(f: OutletReportFilters = {}): Pro
  */
 export async function downloadOutletReportPptx(
   outletCodes: string[],
-  mode: ReportMode = 'recce',
+  // `all` + `recce` → the recce slide; `installed` → the before/after slide. The deck covers exactly
+  // the selected outlets either way.
+  mode: ReportMode = 'all',
 ): Promise<string | null> {
   const codes = Array.from(new Set(outletCodes.map((c) => c.trim()).filter(Boolean)));
   if (codes.length === 0) return 'Select at least one outlet for a PPT export.';

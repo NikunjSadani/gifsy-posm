@@ -357,7 +357,7 @@ async function main() {
   const devSettings = (devClient?.settings && typeof devClient.settings === 'object') ? devClient.settings : {};
   const settings = {
     ...devSettings,
-    posmCapture: { ...(devSettings.posmCapture || {}), geoFence: { enabled: true, radiusMeters: 100, maxAccuracyMeters: 100 }, nearbyOutletsEnabled: true },
+    posmCapture: { ...(devSettings.posmCapture || {}), geoFence: { enabled: true, radiusMeters: 100, maxAccuracyMeters: 100 } },
     emailReports: {
       enabled: false, // never let the demo API's hourly cron email anyone
       recipients: ['admin@kwality.in', 'ho.reports@kwality.in'],
@@ -368,7 +368,7 @@ async function main() {
   await prisma.client.create({
     data: {
       id: CLIENT_ID, slug: 'kwality', name: devClient?.name || "Kwality Wall's",
-      features: devClient?.features ?? { posmEnabled: true, nearbyOutletsEnabled: true },
+      features: devClient?.features ?? { posmEnabled: true },
       branding: devClient?.branding ?? {},
       settings,
       createdAt: new Date(NOW.getTime() - 75 * DAY),

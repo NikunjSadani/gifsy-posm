@@ -301,6 +301,8 @@ describe('submit body carries markup', () => {
     expect('outletId' in body).toBe(false);
     expect('outletAddress' in body).toBe(false);
     expect('outletPhone' in body).toBe(false);
+    expect('outletPincode' in body).toBe(false);
+    expect('outletBeatName' in body).toBe(false);
     expect((body.posms as unknown[]).length).toBe(1);
   });
 
@@ -310,12 +312,23 @@ describe('submit body carries markup', () => {
       outletName: 'Shop B',
       outletAddress: ' 12 Main St ',
       outletPhone: ' 999 ',
+      outletPincode: ' 560001 ',
+      outletBeatName: ' Beat 4 ',
       posms: [line()],
     });
     const [, body] = post.mock.calls[0] as [string, Record<string, unknown>];
     expect(body.outletId).toBe('OUT-1');
     expect(body.outletAddress).toBe('12 Main St');
     expect(body.outletPhone).toBe('999');
+    expect(body.outletPincode).toBe('560001');
+    expect(body.outletBeatName).toBe('Beat 4');
+  });
+
+  it('manual submit omits whitespace-only pincode / beat name', () => {
+    void submitManualRecce({ outletName: 'S', outletPincode: '   ', outletBeatName: ' ', posms: [line()] });
+    const [, body] = post.mock.calls[0] as [string, Record<string, unknown>];
+    expect('outletPincode' in body).toBe(false);
+    expect('outletBeatName' in body).toBe(false);
   });
 });
 

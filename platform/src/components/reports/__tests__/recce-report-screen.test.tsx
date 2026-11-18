@@ -6,7 +6,9 @@ import { render, screen, cleanup, waitFor, fireEvent } from '@testing-library/re
 const fetchOutletReport = vi.fn();
 const downloadOutletReportXlsx = vi.fn();
 const downloadOutletReportPptx = vi.fn();
-vi.mock('@/lib/reports/outlet-execution', () => ({
+vi.mock('@/lib/reports/outlet-execution', async (importOriginal) => ({
+  // Pure helpers (sortable-column whitelist + click cycle) stay real; only the network calls are mocked.
+  ...(await importOriginal<typeof import('@/lib/reports/outlet-execution')>()),
   fetchOutletReport: (...a: unknown[]) => fetchOutletReport(...a),
   downloadOutletReportXlsx: (...a: unknown[]) => downloadOutletReportXlsx(...a),
   downloadOutletReportPptx: (...a: unknown[]) => downloadOutletReportPptx(...a),
@@ -35,6 +37,11 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
 });
+
+// A refetch keeps the table mounted (dimmed + overlay spinner), so the old rows / page label stay on
+// screen until the new page lands. Wait for every "Loading" spinner to go before asserting on a result.
+const settled = () =>
+  waitFor(() => expect(screen.queryAllByLabelText('Loading')).toHaveLength(0), { timeout: 5000 });
 
 describe('RecceReportScreen (shared, role-agnostic)', () => {
   it('admin mount shows the vendor filter and fetches the vendors-master list', async () => {
@@ -84,12 +91,15 @@ describe('RecceReportScreen paging + loading', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Next/ }));
     expect(screen.getByLabelText('Loading')).toBeInTheDocument();
-    await screen.findByText('Page 2 of 3', undefined, { timeout: 5000 });
-    expect(lastQuery()).toMatchObject({ page: 2, mode: 'recce' });
+    await settled();
+    expect(screen.getByText('Page 2 of 3')).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'Select outlet P2 for PPT export' })).toBeInTheDocument();
+    expect(lastQuery()).toMatchObject({ page: 2, mode: 'all' });
 
     fireEvent.change(screen.getByPlaceholderText('Town'), { target: { value: 'Pune' } });
     expect(screen.getByLabelText('Loading')).toBeInTheDocument();
-    await screen.findByText('Page 1 of 3', undefined, { timeout: 5000 });
+    await settled();
+    expect(screen.getByText('Page 1 of 3')).toBeInTheDocument();
     expect(lastQuery()).toMatchObject({ page: 1, town: 'Pune' });
     expect(fetchOutletReport).not.toHaveBeenCalledWith(expect.objectContaining({ page: 2, town: 'Pune' }));
   }, 15000);
@@ -98,14 +108,78 @@ describe('RecceReportScreen paging + loading', () => {
     render(<RecceReportScreen />);
     await screen.findByText('Page 1 of 3', undefined, { timeout: 5000 });
     fireEvent.click(screen.getByRole('button', { name: /Next/ }));
+    await settled();
     await screen.findByText('Page 2 of 3', undefined, { timeout: 5000 });
 
-    const installedTab = screen.getAllByRole('tab').find((t) => t.getAttribute('aria-selected') === 'false')!;
-    fireEvent.click(installedTab);
+    fireEvent.click(screen.getByRole('tab', { name: 'Installed' }));
     expect(screen.getByLabelText('Loading')).toBeInTheDocument();
+    await settled();
     await screen.findByText('Page 1 of 3', undefined, { timeout: 5000 });
     expect(lastQuery()).toMatchObject({ page: 1, mode: 'installed' });
     expect(fetchOutletReport).not.toHaveBeenCalledWith(expect.objectContaining({ page: 2, mode: 'installed' }));
+  }, 15000);
+
+  it('Recce tab: page 2 → switching to Recce returns to page 1 with mode=recce', async () => {
+    render(<RecceReportScreen />);
+    await screen.findByText('Page 1 of 3', undefined, { timeout: 5000 });
+    fireEvent.click(screen.getByRole('button', { name: /Next/ }));
+    await settled();
+    await screen.findByText('Page 2 of 3', undefined, { timeout: 5000 });
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Recce' }));
+    await settled();
+    await screen.findByText('Page 1 of 3', undefined, { timeout: 5000 });
+    expect(lastQuery()).toMatchObject({ page: 1, mode: 'recce' });
+    expect(fetchOutletReport).not.toHaveBeenCalledWith(expect.objectContaining({ page: 2, mode: 'recce' }));
+    expect(screen.getByRole('tab', { name: 'Recce' })).toHaveAttribute('aria-selected', 'true');
+  }, 15000);
+});
+
+describe('RecceReportScreen — All | Recce | Installed toggle', () => {
+  it('renders 3 tabs in order with All selected by default, and the first fetch uses mode=all', async () => {
+    render(<RecceReportScreen />);
+    const tabs = screen.getAllByRole('tab');
+    expect(tabs.map((t) => t.textContent)).toEqual(['All', 'Recce', 'Installed']);
+    expect(screen.getByRole('tab', { name: 'All' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tab', { name: 'Recce' })).toHaveAttribute('aria-selected', 'false');
+    expect(screen.getByRole('tab', { name: 'Installed' })).toHaveAttribute('aria-selected', 'false');
+    await waitFor(() => expect(fetchOutletReport).toHaveBeenCalled());
+    expect(fetchOutletReport.mock.calls[0][0]).toMatchObject({ mode: 'all', page: 1 });
+  });
+
+  it('honest empty state per mode', async () => {
+    render(<RecceReportScreen />);
+    await screen.findByText('No outlets yet', undefined, { timeout: 5000 });
+    await settled();
+    fireEvent.click(screen.getByRole('tab', { name: 'Recce' }));
+    await settled();
+    expect(screen.getByText('No outlets with a recce yet')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('tab', { name: 'Installed' }));
+    await settled();
+    expect(screen.getByText('No installed outlets yet')).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText('Town'), { target: { value: 'Pune' } });
+    await settled();
+    expect(screen.getByText('No installed outlets match your filters')).toBeInTheDocument();
+  }, 15000);
+
+  it('the xlsx download + PPT export carry the selected mode', async () => {
+    fetchOutletReport.mockResolvedValue({
+      success: true,
+      data: { columns: [], rows: [{ id: 'r1', outletCode: 'A1', outletName: 'O1' }], total: 1, page: 1, limit: 50 },
+    });
+    downloadOutletReportXlsx.mockResolvedValue(null);
+    downloadOutletReportPptx.mockResolvedValue(null);
+    render(<RecceReportScreen />);
+    await screen.findByRole('checkbox', { name: 'Select outlet A1 for PPT export' }, { timeout: 5000 });
+    await settled();
+    fireEvent.click(screen.getByRole('tab', { name: 'Recce' }));
+    await settled();
+    const box = await screen.findByRole('checkbox', { name: 'Select outlet A1 for PPT export' }, { timeout: 5000 });
+    fireEvent.click(box);
+    fireEvent.click(screen.getByRole('button', { name: /Download \.xlsx/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Export PPT \(1\)/ }));
+    await waitFor(() => expect(downloadOutletReportXlsx).toHaveBeenCalledWith(expect.objectContaining({ mode: 'recce' })));
+    await waitFor(() => expect(downloadOutletReportPptx).toHaveBeenCalledWith(['A1'], 'recce'));
   }, 15000);
 });
 
@@ -135,6 +209,254 @@ describe('RecceReportScreen — provisional (MAN-) outlet codes', () => {
     expect(
       screen.getByRole('checkbox', { name: 'Select outlet Walk-in (Provisional — Outlet ID pending) for PPT export' }),
     ).toBeInTheDocument();
+  }, 15000);
+});
+
+describe('RecceReportScreen — click-to-sort (outlet-level columns, server-side)', () => {
+  const columns = [
+    { key: 'outletCode', label: 'Outlet Code', group: 'outlet', pinned: true },
+    { key: 'outletName', label: 'Outlet Name', group: 'outlet', pinned: true },
+    { key: 'region', label: 'Region', group: 'outlet' },
+    { key: 'beatName', label: 'Beat Name', group: 'outlet' },
+    { key: 'outletStatus', label: 'Outlet Status', group: 'location' },
+    { key: 'address', label: 'Address', group: 'location' },
+    { key: 'pincode', label: 'Pincode', group: 'location' },
+    { key: 'vendor', label: 'Vendor', group: 'location' },
+    { key: 'recceStatus', label: 'Recce Status', group: 'profile' },
+    { key: 'el1Type', label: 'Element 1 Recce', group: 'element1' },
+  ];
+  const pageOf = (page: number) => ({
+    success: true,
+    data: {
+      columns,
+      rows: [{ id: `r${page}`, outletCode: `P${page}`, outletName: `Outlet p${page}`, cells: {} }],
+      total: 120,
+      page,
+      limit: 50,
+    },
+  });
+  const lastQuery = () => fetchOutletReport.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+  const th = (label: string) => screen.getByRole('columnheader', { name: new RegExp(label) });
+  const sortBtn = (label: string) => screen.getByRole('button', { name: new RegExp(`^Sort by ${label} `) });
+
+  beforeEach(() => {
+    fetchOutletReport.mockImplementation((q: { page: number }) => Promise.resolve(pageOf(q.page)));
+  });
+
+  it('arrows/buttons only on sortable outlet columns; aria-sort none on those, absent elsewhere', async () => {
+    render(<RecceReportScreen />);
+    await screen.findByText('Page 1 of 3', undefined, { timeout: 5000 });
+    for (const l of ['Outlet Code', 'Outlet Name', 'Region', 'Beat Name', 'Outlet Status', 'Address', 'Pincode', 'Vendor']) {
+      expect(sortBtn(l)).toBeInTheDocument();
+      expect(th(l)).toHaveAttribute('aria-sort', 'none');
+    }
+    for (const l of ['Recce Status', 'Element 1 Recce']) {
+      expect(screen.queryByRole('button', { name: new RegExp(`Sort by ${l}`) })).toBeNull();
+      expect(th(l)).not.toHaveAttribute('aria-sort');
+    }
+    expect(screen.queryByTestId('sort-icon-recceStatus')).toBeNull();
+    expect(screen.getByTestId('sort-icon-region')).toBeInTheDocument();
+    // The first fetch carries no sort (server default order).
+    expect(fetchOutletReport.mock.calls[0][0]).not.toHaveProperty('sortBy');
+  }, 15000);
+
+  it('Beat Name / Address / Pincode render in server order within their groups and sort server-side', async () => {
+    render(<RecceReportScreen />);
+    await screen.findByText('Page 1 of 3', undefined, { timeout: 5000 });
+    const headers = screen.getAllByRole('columnheader').map((h) => h.textContent ?? '');
+    const idx = (l: string) => headers.findIndex((t) => t.includes(l));
+    expect(idx('Beat Name')).toBeGreaterThan(idx('Region'));
+    expect(idx('Outlet Status')).toBeGreaterThan(idx('Beat Name'));
+    expect(idx('Address')).toBe(idx('Outlet Status') + 1);
+    expect(idx('Pincode')).toBe(idx('Address') + 1);
+    expect(idx('Vendor')).toBeGreaterThan(idx('Pincode'));
+    fireEvent.click(sortBtn('Pincode'));
+    await waitFor(() => expect(lastQuery()).toMatchObject({ page: 1, sortBy: 'pincode', sortDir: 'asc' }));
+    expect(th('Pincode')).toHaveAttribute('aria-sort', 'ascending');
+    await settled();
+    fireEvent.click(sortBtn('Beat Name'));
+    await waitFor(() => expect(lastQuery()).toMatchObject({ page: 1, sortBy: 'beatName', sortDir: 'asc' }));
+    await settled();
+    fireEvent.click(sortBtn('Address'));
+    await waitFor(() => expect(lastQuery()).toMatchObject({ page: 1, sortBy: 'address', sortDir: 'asc' }));
+  }, 15000);
+
+  it('click cycles asc → desc → default, sets aria-sort, and every change resets to page 1', async () => {
+    render(<RecceReportScreen />);
+    await screen.findByText('Page 1 of 3', undefined, { timeout: 5000 });
+    fireEvent.click(screen.getByRole('button', { name: /Next/ }));
+    await settled();
+    await screen.findByText('Page 2 of 3', undefined, { timeout: 5000 });
+
+    fireEvent.click(sortBtn('Region'));
+    await settled();
+    await screen.findByText('Page 1 of 3', undefined, { timeout: 5000 });
+    expect(lastQuery()).toMatchObject({ page: 1, sortBy: 'region', sortDir: 'asc' });
+    expect(th('Region')).toHaveAttribute('aria-sort', 'ascending');
+    expect(fetchOutletReport).not.toHaveBeenCalledWith(expect.objectContaining({ page: 2, sortBy: 'region' }));
+
+    fireEvent.click(screen.getByRole('button', { name: /Next/ }));
+    await settled();
+    await screen.findByText('Page 2 of 3', undefined, { timeout: 5000 });
+    expect(lastQuery()).toMatchObject({ page: 2, sortBy: 'region', sortDir: 'asc' }); // sort kept while paging
+
+    fireEvent.click(sortBtn('Region'));
+    await settled();
+    await screen.findByText('Page 1 of 3', undefined, { timeout: 5000 });
+    expect(lastQuery()).toMatchObject({ page: 1, sortBy: 'region', sortDir: 'desc' });
+    expect(th('Region')).toHaveAttribute('aria-sort', 'descending');
+
+    fireEvent.click(sortBtn('Region'));
+    await settled();
+    expect(lastQuery()).not.toHaveProperty('sortBy');
+    expect(th('Region')).toHaveAttribute('aria-sort', 'none');
+
+    // Clicking a different column starts at asc on that column (the old one goes back to none).
+    fireEvent.click(sortBtn('Vendor'));
+    await settled();
+    expect(lastQuery()).toMatchObject({ sortBy: 'vendor', sortDir: 'asc' });
+    expect(th('Vendor')).toHaveAttribute('aria-sort', 'ascending');
+    expect(th('Region')).toHaveAttribute('aria-sort', 'none');
+  }, 20000);
+
+  it('the sort persists across the mode toggle + filters, and the xlsx download carries it', async () => {
+    downloadOutletReportXlsx.mockResolvedValue(null);
+    render(<RecceReportScreen />);
+    await screen.findByText('Page 1 of 3', undefined, { timeout: 5000 });
+    fireEvent.click(sortBtn('Outlet Name'));
+    await waitFor(() => expect(lastQuery()).toMatchObject({ sortBy: 'outletName', sortDir: 'asc' }));
+    await settled();
+    fireEvent.click(sortBtn('Outlet Name'));
+    await waitFor(() => expect(lastQuery()).toMatchObject({ sortDir: 'desc' }));
+    await settled();
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Installed' }));
+    await waitFor(() => expect(lastQuery()).toMatchObject({ mode: 'installed', sortBy: 'outletName', sortDir: 'desc' }));
+    await settled();
+    fireEvent.change(screen.getByPlaceholderText('Town'), { target: { value: 'Pune' } });
+    await waitFor(() => expect(lastQuery()).toMatchObject({ town: 'Pune', sortBy: 'outletName', sortDir: 'desc', page: 1 }));
+    await settled();
+
+    fireEvent.click(screen.getByRole('button', { name: /Download \.xlsx/ }));
+    await waitFor(() =>
+      expect(downloadOutletReportXlsx).toHaveBeenCalledWith(
+        expect.objectContaining({ mode: 'installed', town: 'Pune', sortBy: 'outletName', sortDir: 'desc' }),
+      ),
+    );
+  }, 20000);
+
+  it('sort buttons are keyboard-reachable buttons inside the th (Enter/Space via native button)', async () => {
+    render(<RecceReportScreen />);
+    await screen.findByText('Page 1 of 3', undefined, { timeout: 5000 });
+    const btn = sortBtn('Region');
+    expect(btn.tagName).toBe('BUTTON');
+    expect(btn).toHaveAttribute('type', 'button');
+    expect(th('Region')).toContainElement(btn);
+  }, 15000);
+
+  it('a sort click keeps the table mounted: same button element stays in the DOM + focused, aria-sort updates, table region aria-busy while refetching', async () => {
+    render(<RecceReportScreen />);
+    await screen.findByText('Page 1 of 3', undefined, { timeout: 5000 });
+    await settled();
+    const btn = sortBtn('Region');
+    // The horizontal scroll container: it must be the SAME node after the refetch (a remount is what
+    // reset scrollLeft to 0). jsdom has no layout, so assert node identity rather than a pixel value.
+    const scroller = btn.closest('.overflow-auto') as HTMLElement;
+    btn.focus();
+    fireEvent.click(btn);
+
+    // Mid-refetch: the old table is still on screen (dimmed, busy) — not swapped for a spinner.
+    const region = screen.getByTestId('report-table-region');
+    expect(region).toHaveAttribute('aria-busy', 'true');
+    expect(btn).toBeInTheDocument();
+    expect(document.activeElement).toBe(btn);
+    expect(btn).toHaveAttribute('aria-disabled', 'true');
+    expect(th('Region')).toHaveAttribute('aria-sort', 'ascending');
+
+    await settled();
+    // Same DOM node, still focused, horizontal scroll kept, busy cleared.
+    expect(sortBtn('Region')).toBe(btn);
+    expect(document.activeElement).toBe(btn);
+    expect(scroller.isConnected).toBe(true);
+    expect(sortBtn('Region').closest('.overflow-auto')).toBe(scroller);
+    expect(region).not.toHaveAttribute('aria-busy');
+    expect(btn).not.toHaveAttribute('aria-disabled');
+    expect(lastQuery()).toMatchObject({ sortBy: 'region', sortDir: 'asc' });
+  }, 15000);
+
+  it('a click while a refetch is in flight is a no-op (no extra cycle step)', async () => {
+    render(<RecceReportScreen />);
+    await screen.findByText('Page 1 of 3', undefined, { timeout: 5000 });
+    await settled();
+    fireEvent.click(sortBtn('Region'));
+    fireEvent.click(sortBtn('Region')); // ignored while loading (aria-disabled)
+    await settled();
+    expect(th('Region')).toHaveAttribute('aria-sort', 'ascending');
+    expect(lastQuery()).toMatchObject({ sortBy: 'region', sortDir: 'asc' });
+  }, 15000);
+});
+
+describe('RecceReportScreen — first load + toolbar', () => {
+  it('first load (no data yet) still shows the full spinner and no table', async () => {
+    let resolve: (v: unknown) => void = () => {};
+    fetchOutletReport.mockImplementation(() => new Promise((r) => { resolve = r; }));
+    render(<RecceReportScreen />);
+    expect(screen.getByLabelText('Loading')).toBeInTheDocument();
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.queryByTestId('report-table-region')).toBeNull();
+    await waitFor(() => expect(fetchOutletReport).toHaveBeenCalled());
+    resolve({ success: true, data: { columns: [], rows: [{ id: 'r1', outletCode: 'A1' }], total: 1, page: 1, limit: 50 } });
+    await settled();
+    expect(screen.getByRole('table')).toBeInTheDocument();
+  }, 15000);
+
+  it('the toolbar wraps on narrow screens (flex-wrap)', async () => {
+    render(<RecceReportScreen />);
+    await settled();
+    const toolbar = screen.getByRole('tablist', { name: 'Report variant' }).parentElement as HTMLElement;
+    expect(toolbar.className).toMatch(/\bflex-wrap\b/);
+    expect(toolbar).toContainElement(screen.getByRole('button', { name: /Download \.xlsx/ }));
+  });
+});
+
+describe('RecceReportScreen — PPT picks hidden by the current view', () => {
+  it('says how many selected outlets are not in the current view; selection persists and all are exported', async () => {
+    fetchOutletReport.mockImplementation((q: { mode: string }) =>
+      Promise.resolve({
+        success: true,
+        data: {
+          columns: [],
+          rows: q.mode === 'installed'
+            ? [{ id: 'r2', outletCode: 'B2' }]
+            : [{ id: 'r1', outletCode: 'A1' }, { id: 'r2', outletCode: 'B2' }],
+          total: q.mode === 'installed' ? 1 : 2,
+          page: 1,
+          limit: 50,
+        },
+      }),
+    );
+    downloadOutletReportPptx.mockResolvedValue(null);
+    render(<RecceReportScreen />);
+    await screen.findByRole('checkbox', { name: 'Select outlet A1 for PPT export' }, { timeout: 5000 });
+    await settled();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select outlet A1 for PPT export' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select outlet B2 for PPT export' }));
+    // Both visible → no note.
+    expect(screen.queryByTestId('ppt-hidden-note')).toBeNull();
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Installed' }));
+    await settled();
+    expect(screen.queryByRole('checkbox', { name: 'Select outlet A1 for PPT export' })).toBeNull();
+    expect(screen.getByTestId('ppt-hidden-note')).toHaveTextContent('2 selected (1 not in this view, still exported)');
+
+    fireEvent.click(screen.getByRole('button', { name: /Export PPT \(2\)/ }));
+    await waitFor(() => expect(downloadOutletReportPptx).toHaveBeenCalledWith(['A1', 'B2'], 'installed'));
+
+    // Back to All: both visible again → the note goes away (selection kept).
+    fireEvent.click(screen.getByRole('tab', { name: 'All' }));
+    await settled();
+    expect(screen.queryByTestId('ppt-hidden-note')).toBeNull();
+    expect(screen.getByRole('checkbox', { name: 'Select outlet A1 for PPT export' })).toBeChecked();
   }, 15000);
 });
 

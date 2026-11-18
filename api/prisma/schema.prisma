@@ -36,7 +36,7 @@ model Client {
   id        String   @id @default(cuid())
   slug      String   @unique // e.g. "kwality"
   name      String
-  features  Json     @default("{}") // per-tenant flags (posmEnabled, nearbyOutletsEnabled, …)
+  features  Json     @default("{}") // per-tenant flags (posmEnabled, …)
   branding  Json     @default("{}") // primaryColor etc. → CSS vars (chassis pattern)
   settings  Json     @default("{}") // PosmConfig lives here (settings-backed, like VisibilityConfig)
   createdAt DateTime @default(now())

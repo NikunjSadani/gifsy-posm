@@ -136,10 +136,24 @@ try {
   await sleep(1200);
   await s.caption('Find the outlet — nearest first, or search by name', { ms: 300 });
   await s.type(wsearch, target.site.name, { delay: 80, pauseAfter: 1400 });
-  const card = page.locator('div.rounded-2xl.border').filter({ hasText: target.site.code });
-  const start = card.getByRole('link', { name: 'Start installation' });
-  await start.waitFor({ timeout: 15000 });
-  await s.caption('Tap “Start installation”', { ms: 600 });
+  // The ready-to-install card is one tap target that opens the outlet sheet (details + Directions +
+  // "Start installation") — the same sheet as "Recce to do".
+  const card = page.locator('[data-testid^="install-outlet-"]').filter({ hasText: target.site.code });
+  await card.waitFor({ timeout: 15000 });
+  await s.caption('Tap the outlet to open its details', { ms: 600 });
+  await s.click(card, { pauseAfter: 600 });
+  const sheet = page.getByRole('dialog');
+  await sheet.waitFor({ timeout: 10000 });
+  const start = sheet.getByRole('button', { name: 'Start installation' });
+  await start.waitFor({ timeout: 10000 });
+  const directions = sheet.getByRole('link', { name: 'Directions' });
+  if (await directions.count()) {
+    await s.highlight(directions, 1800);
+    await s.caption('Directions opens Google Maps — then tap “Start installation”', { ms: 600 });
+  } else {
+    console.warn('[v3] outlet has no geotag — no Directions button in the sheet');
+    await s.caption('Tap “Start installation”', { ms: 600 });
+  }
   await s.click(start, { pauseAfter: 600 });
   await page.waitForURL(/\/field\/install\//, { timeout: 20000 });
   await page.getByText('Recce reference').first().waitFor({ timeout: 20000 });

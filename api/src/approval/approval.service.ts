@@ -108,7 +108,7 @@ export class ApprovalService {
   constructor(
     private readonly prisma: PrismaService,
     // The approval-queue records export now reuses the shared full-column Outlet Execution Report
-    // builder (one 56-column contract across admin / vendor-HO / drill-down / records exports).
+    // builder (one 59-column contract across admin / vendor-HO / drill-down / records exports).
     private readonly reports: ReportsService,
   ) {}
 
@@ -736,14 +736,14 @@ export class ApprovalService {
   }
 
   /**
-   * The records drill-down for one stage as a streamed .xlsx (NO row cap) — now the FULL 56-column
+   * The records drill-down for one stage as a streamed .xlsx (NO row cap) — now the FULL 59-column
    * Outlet Execution Report, confined to the OUTLETS the stage matches under THIS caller's scope.
    * The stage's matched outlet ids are resolved via the SAME scoped {@link recordsPlan} as
    * {@link records} (so scope + predicate can never diverge), then handed to the shared report
    * builder, which ANDs its OWN tenant/vendor scope on top — the export can never exceed the stage's
    * scope, and an empty match → `id in []` → a header-only sheet (never "export everything"). The
    * install stage uses the installed-mode report (filters rows to installed recces); every other
-   * stage uses the recce-mode report. Filename + roles unchanged.
+   * stage uses the `all`-mode report (keeps the outlet stage's "Not started" rows). Filename + roles unchanged.
    *
    * (The thin {@link drilldownXlsxRow}/{@link DRILLDOWN_XLSX_HEADERS} path stays in
    * common/drilldown-record for any non-outlet surface, but is no longer used for THIS export.)
@@ -751,7 +751,9 @@ export class ApprovalService {
   async recordsXlsx(user: JwtPayload, q: RecordsQueryDto): Promise<StreamableFile> {
     const plan = this.recordsPlan(user, q.stage, q.recceMode);
     const { siteIds, recceIds } = await this.resolveStageScope(plan);
-    const mode = q.stage === RecordsStage.INSTALLED ? 'installed' : 'recce';
+    // `all` (NOT `recce`) for the non-install stages: the OUTLETS stage must keep its "Not started" row
+    // per no-recce outlet (the recce stages are record-strict via onlyRecceIds anyway).
+    const mode = q.stage === RecordsStage.INSTALLED ? 'installed' : 'all';
     const reportQ = { mode } as ListOutletReportDto;
     // RECORD-STRICT (mirrors analytics drilldownXlsx): for a recce / install stage keep ONLY the matched
     // recces' rows, so the Excel row count equals the on-screen list total. Without it, every recce at a

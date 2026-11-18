@@ -20,32 +20,27 @@ const user = (over: Partial<JwtPayload> = {}): JwtPayload => ({
   sub: 'u1', role: 'CLIENT_ADMIN', clientId: 'c1', phone: '9800000000', name: 'Admin', ...over,
 });
 
-const cfg = (over: Partial<{ enabled: boolean; radiusMeters: number; maxAccuracyMeters: number; nearbyOutletsEnabled: boolean }> = {}): UpdateCaptureConfigDto => ({
+const cfg = (over: Partial<{ enabled: boolean; radiusMeters: number; maxAccuracyMeters: number }> = {}): UpdateCaptureConfigDto => ({
   geoFence: {
     enabled: over.enabled ?? true,
     radiusMeters: over.radiusMeters ?? 500,
     ...(over.maxAccuracyMeters !== undefined ? { maxAccuracyMeters: over.maxAccuracyMeters } : {}),
   },
-  ...(over.nearbyOutletsEnabled !== undefined ? { nearbyOutletsEnabled: over.nearbyOutletsEnabled } : {}),
 });
 
 describe('SettingsService.getCaptureConfig', () => {
-  it('returns SAFE defaults when settings are empty (fence off, 100 m, nearby off)', async () => {
+  it('returns SAFE defaults when settings are empty (fence off, 100 m)', async () => {
     const { prisma } = makePrisma({});
     const res = await new SettingsService(prisma).getCaptureConfig(user());
-    expect(res).toEqual({
-      geoFence: { enabled: false, radiusMeters: 100, maxAccuracyMeters: 100 },
-      nearbyOutletsEnabled: false,
-    });
+    expect(res).toEqual({ geoFence: { enabled: false, radiusMeters: 100, maxAccuracyMeters: 100 } });
   });
 
-  it('reads an existing posmCapture config', async () => {
+  it('reads an existing posmCapture config; a legacy nearbyOutletsEnabled key is ignored (retired)', async () => {
     const { prisma } = makePrisma({
       posmCapture: { geoFence: { enabled: true, radiusMeters: 500, maxAccuracyMeters: 60 }, nearbyOutletsEnabled: true },
     });
     const res = await new SettingsService(prisma).getCaptureConfig(user());
-    expect(res.geoFence).toEqual({ enabled: true, radiusMeters: 500, maxAccuracyMeters: 60 });
-    expect(res.nearbyOutletsEnabled).toBe(true);
+    expect(res).toEqual({ geoFence: { enabled: true, radiusMeters: 500, maxAccuracyMeters: 60 } });
   });
 
   it('is tenant-scoped (findUnique pins the caller clientId)', async () => {
@@ -56,19 +51,19 @@ describe('SettingsService.getCaptureConfig', () => {
 });
 
 describe('SettingsService.putCaptureConfig', () => {
-  it('merges geoFence WITHOUT clobbering sibling settings (emailReports survives)', async () => {
+  it('merges geoFence WITHOUT clobbering sibling settings, and drops the retired nearby key', async () => {
     const { prisma, fns } = makePrisma({
       emailReports: { enabled: true, recipients: ['ops@x.com'] },
-      posmCapture: { nearbyOutletsEnabled: true },
+      posmCapture: { nearbyOutletsEnabled: true, otherKey: 'kept' },
     });
     const res = await new SettingsService(prisma).putCaptureConfig(user(), cfg({ radiusMeters: 500 }));
     const written = fns.client.update.mock.calls[0][0].data.settings;
-    // sibling key preserved
+    // sibling settings + unrelated posmCapture keys preserved
     expect(written.emailReports).toEqual({ enabled: true, recipients: ['ops@x.com'] });
-    // geoFence written; the pre-existing nearbyOutletsEnabled preserved (not in the DTO)
+    expect(written.posmCapture.otherKey).toBe('kept');
     expect(written.posmCapture.geoFence).toMatchObject({ enabled: true, radiusMeters: 500 });
-    expect(written.posmCapture.nearbyOutletsEnabled).toBe(true);
-    // effective response reflects the saved radius
+    // the never-enforced nearby flag is cleaned out on save
+    expect(written.posmCapture).not.toHaveProperty('nearbyOutletsEnabled');
     expect(res.geoFence.radiusMeters).toBe(500);
   });
 
@@ -76,9 +71,6 @@ describe('SettingsService.putCaptureConfig', () => {
     const { prisma, fns } = makePrisma({});
     const res = await new SettingsService(prisma).putCaptureConfig(user({ clientId: 'c9' }), cfg({ enabled: true, radiusMeters: 250, maxAccuracyMeters: 40 }));
     expect(fns.client.update.mock.calls[0][0].where).toEqual({ id: 'c9' });
-    expect(res).toEqual({
-      geoFence: { enabled: true, radiusMeters: 250, maxAccuracyMeters: 40 },
-      nearbyOutletsEnabled: false,
-    });
+    expect(res).toEqual({ geoFence: { enabled: true, radiusMeters: 250, maxAccuracyMeters: 40 } });
   });
 });

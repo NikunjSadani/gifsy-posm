@@ -41,7 +41,8 @@ export interface BulkOutcome {
 }
 
 /**
- * The result of parse + validate. The top-level counts/report are the PLAN (what the file asks for).
+ * The result of parse + validate. The top-level counts/report are the PLAN (what the file asks for;
+ * the upload's plan `report` is built lazily, on first read — production only reads the final one).
  * `commit(persistReport)` performs the whole save in ONE all-or-nothing transaction, derives the FINAL
  * outcome from what the database actually did (e.g. an outlet deactivated by someone else between parse
  * and commit is reported "Already inactive", not "Deactivated"), calls `persistReport(outcome)` INSIDE
@@ -78,6 +79,13 @@ interface UploadRow {
   gsbAllowed: string | null;
   /** 'ACTIVE'/'INACTIVE' when filled; null when blank (CREATE → ACTIVE, UPDATE → unchanged). */
   status: string | null;
+}
+
+/** The outlet fields echoed on the success sheets, as saved. */
+interface SavedOutletFields {
+  beatName: string | null;
+  address: string | null;
+  pincode: string | null;
 }
 
 const ts = Prisma.sql`(now() AT TIME ZONE 'UTC')`; // TIMESTAMP(3) columns hold UTC wall time (as Prisma writes)
@@ -287,28 +295,44 @@ export class SiteBulkEngine {
     const creates = ok.filter((r) => r.existingId === null);
     const updates = ok.filter((r) => r.existingId !== null);
     phase(`validated: ${creates.length} to create, ${updates.length} to update, ${errorRows.length} rejected`);
-    const report = buildReportXlsx([
+    /**
+     * The report for a given set of SAVED beat/address/pincode values (keyed by outlet id, read back
+     * from the UPDATE … RETURNING). A created row is inserted exactly as given; an updated row's blank
+     * cell kept the stored value (COALESCE), so without a read-back value it shows the cell as given.
+     */
+    const reportFor = (saved: Map<string, SavedOutletFields>) => buildReportXlsx([
       { name: 'Errors', headers: SITE_ERROR_HEADERS, rows: errorRows },
       {
         name: 'Imported',
         headers: SITE_SUCCESS_HEADERS,
-        rows: ok.map((r) => [r.code, r.name, r.existingId !== null ? 'Updated' : 'Created']),
+        rows: ok.map((r) => {
+          const s = r.existingId !== null ? saved.get(r.existingId) : undefined;
+          const f: SavedOutletFields = s ?? { beatName: r.beatName, address: r.address, pincode: r.pincode };
+          return [r.code, r.name, f.beatName ?? '', f.address ?? '', f.pincode ?? '',
+            r.existingId !== null ? 'Updated' : 'Created'];
+        }),
       },
     ]);
-    phase(`report built (${report.length} bytes)`);
-
-    const planned: BulkOutcome = {
+    const counts = {
       created: creates.length,
       updated: updates.length,
       skipped: 0,
       errorCount: errorRows.length,
-      report,
     };
+    // The PLAN report is LAZY: the job runner only ever persists the FINAL (committed) report, so the
+    // up-to-25k-row workbook is built ONCE per job — inside commit, from the saved values — never twice.
+    let planReport: Buffer | undefined;
+    const planReportOnce = () => (planReport ??= reportFor(new Map()));
     return {
       totalRows: sheet.dataRowCount,
-      ...planned,
+      ...counts,
+      get report() { return planReportOnce(); },
       // Upload: every INSERT either lands or the transaction fails (unique index), and every UPDATE
-      // targets an outlet resolved in this tenant (outlets are never hard-deleted), so plan = outcome.
+      // targets an outlet resolved in this tenant (outlets are never hard-deleted), so the COUNTS are
+      // plan = outcome. The report is built ONCE, after the writes, from the UPDATE … RETURNING values
+      // (only id/beat/address/pincode), so an Imported row shows what was actually saved (blank cell →
+      // stored value). It is built inside the transaction because persistReport must run there (a
+      // committed save always has its report; a failed upload rolls the save back).
       commit: (persistReport) => this.prisma.$transaction(async (tx) => {
         phase('committing (transaction open)');
         let n = 0;
@@ -317,10 +341,19 @@ export class SiteBulkEngine {
           phase(`inserted ${(n += c.length)}/${creates.length}`);
         }
         n = 0;
+        const saved = new Map<string, SavedOutletFields>();
         for (const c of chunks(updates)) {
-          await this.updateSites(tx, clientId, c);
+          for (const s of await this.updateSites(tx, clientId, c)) {
+            saved.set(s.id, { beatName: s.beatName, address: s.address, pincode: s.pincode });
+          }
           phase(`updated ${(n += c.length)}/${updates.length}`);
         }
+        // No updates → nothing was read back, so the final report IS the plan report (reused if built).
+        const final: BulkOutcome = {
+          ...counts,
+          report: updates.length > 0 ? reportFor(saved) : planReportOnce(),
+        };
+        phase(`report built (${final.report.length} bytes)`);
         await tx.auditLog.create({
           data: {
             action: 'IMPORT',
@@ -339,11 +372,11 @@ export class SiteBulkEngine {
           },
         });
         if (persistReport) {
-          await persistReport(planned);
+          await persistReport(final);
           phase('report saved');
         }
         phase('committing…');
-        return planned;
+        return final;
       }, { timeout: BULK_TX_TIMEOUT_MS, maxWait: 30_000 }),
     };
   }
@@ -376,11 +409,14 @@ export class SiteBulkEngine {
    * Existing outlets: ONE set-based UPDATE per chunk. `name` is always written (required); every other
    * column is COALESCE(new, stored) — a blank source cell travels as NULL and so LEAVES THE STORED
    * VALUE UNCHANGED (never nulls out vendor/ASM/lat/lng/…; gsbAllowed/status only when filled).
-   * Tenant-pinned on clientId as well as id.
+   * Tenant-pinned on clientId as well as id. RETURNS the saved beat/address/pincode per outlet (the
+   * values after COALESCE) for the Imported report.
    */
-  private async updateSites(tx: Prisma.TransactionClient, clientId: string, rows: UploadRow[]) {
+  private async updateSites(
+    tx: Prisma.TransactionClient, clientId: string, rows: UploadRow[],
+  ): Promise<Array<{ id: string } & SavedOutletFields>> {
     const col = <K extends keyof UploadRow>(k: K) => rows.map((r) => r[k] as string | null);
-    await tx.$executeRaw(Prisma.sql`
+    return tx.$queryRaw<Array<{ id: string } & SavedOutletFields>>(Prisma.sql`
       UPDATE "sites" AS s SET
         "name" = v."name",
         "lat" = COALESCE(v."lat"::numeric, s."lat"),
@@ -411,6 +447,7 @@ export class SiteBulkEngine {
       ) AS v("id","name","lat","lng","region","state","cluster","town","rsCode","rsName","asmIdCode",
         "beatName","channel","address","pincode","vendorId","asmUserId","gsbAllowed","status")
       WHERE s."id" = v."id" AND s."clientId" = ${clientId}
+      RETURNING s."id", s."beatName", s."address", s."pincode"
     `);
   }
 
@@ -469,7 +506,10 @@ export class SiteBulkEngine {
     const meta = JSON.stringify({ clientId, event: 'DEACTIVATE', bulkJobId: input.jobId });
     /** Counts + report for a given set of outlets this job ACTUALLY flipped to INACTIVE. */
     const outcomeFor = (flipped: Set<string>): BulkOutcome => {
-      const successRows = resolved.map((s) => [s.code, s.name, flipped.has(s.id) ? 'Deactivated' : 'Already inactive']);
+      const successRows = resolved.map((s) => [
+        s.code, s.name, s.beatName ?? '', s.address ?? '', s.pincode ?? '',
+        flipped.has(s.id) ? 'Deactivated' : 'Already inactive',
+      ]);
       return {
         created: 0,
         updated: flipped.size,

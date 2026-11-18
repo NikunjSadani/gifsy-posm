@@ -21,14 +21,16 @@ export class CreateSiteDto {
   @MaxLength(100)
   code: string;
 
+  // 300 / 30 = the manual walk-in recce's outletName / outletPhone limits, so a walk-in outlet can
+  // always be re-saved from the admin form (never reject existing data).
   @IsString()
   @IsNotEmpty()
-  @MaxLength(200)
+  @MaxLength(300)
   name: string;
 
   @IsOptional()
   @IsString()
-  @MaxLength(20)
+  @MaxLength(30)
   phone?: string;
 
   @IsOptional()
@@ -96,9 +98,11 @@ export class CreateSiteDto {
   @MaxLength(60)
   channel?: string;
 
+  // 500 = the manual walk-in recce's outletAddress limit, so an outlet created from a walk-in can
+  // always be re-saved from the admin form (never reject existing data).
   @IsOptional()
   @IsString()
-  @MaxLength(300)
+  @MaxLength(500)
   address?: string;
 
   /** Outlet postal PIN code. */

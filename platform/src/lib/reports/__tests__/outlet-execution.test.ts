@@ -4,8 +4,15 @@ import {
   reportMediaSrc,
   gpsMapsUrl,
   downloadOutletReportPptx,
+  downloadOutletReportXlsx,
+  fetchOutletReport,
+  xlsxFileStem,
   PPTX_MAX_OUTLETS,
+  SORTABLE_COLUMN_KEYS,
+  isSortableColumn,
+  nextSort,
 } from '../outlet-execution';
+import { api } from '@/lib/api-client';
 
 // ─── istDateStamp (IST, not UTC — matches the dates shown in the report) ──────────────────────
 describe('istDateStamp', () => {
@@ -135,6 +142,20 @@ describe('downloadOutletReportPptx', () => {
     await new Promise((r) => setTimeout(r, 0));
   });
 
+  it('all + recce both export the recce slide (no mode=installed) under the recce-report name', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue({ ok: true, status: 200, blob: async () => new Blob(['x']) });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:x'), revokeObjectURL: vi.fn() } as never);
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    await downloadOutletReportPptx(['A8'], 'all');
+    await downloadOutletReportPptx(['A8'], 'recce');
+    for (const call of fetchMock.mock.calls) expect(call[0] as string).not.toContain('mode=installed');
+    await new Promise((r) => setTimeout(r, 0));
+  });
+
   it('maps a backend 400 to the owner message', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 400 }));
     expect(await downloadOutletReportPptx(['A8'])).toBe('Select 1–20 outlets for a PPT export.');
@@ -143,5 +164,120 @@ describe('downloadOutletReportPptx', () => {
   it('maps a 403 to a not-allowed message', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 403 }));
     expect(await downloadOutletReportPptx(['A8'])).toMatch(/not allowed/i);
+  });
+});
+
+// ─── All | Recce | Installed → query param + xlsx filename ───────────────────────────────────
+describe('report mode wiring', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('xlsxFileStem: all keeps recce-report, recce → recce-only-report, installed → installation-report', () => {
+    expect(xlsxFileStem(undefined)).toBe('recce-report');
+    expect(xlsxFileStem('all')).toBe('recce-report');
+    expect(xlsxFileStem('recce')).toBe('recce-only-report');
+    expect(xlsxFileStem('installed')).toBe('installation-report');
+  });
+
+  it.each([
+    [undefined, null],
+    ['all', null],
+    ['recce', 'recce'],
+    ['installed', 'installed'],
+  ] as const)('fetchOutletReport mode=%s sends mode param %s', async (mode, expected) => {
+    const get = vi.spyOn(api, 'get').mockResolvedValue({ success: true, data: {} } as never);
+    await fetchOutletReport({ mode: mode ?? undefined, page: 2 });
+    const url = get.mock.calls[0][0] as string;
+    const q = new URLSearchParams(url.split('?')[1]);
+    expect(q.get('mode')).toBe(expected);
+    expect(q.get('page')).toBe('2');
+  });
+
+  it('downloadOutletReportXlsx sends the mode + names the file per mode', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue({ ok: true, status: 200, blob: async () => new Blob(['x']) });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:x'), revokeObjectURL: vi.fn() } as never);
+    const names: string[] = [];
+    const origDownload = Object.getOwnPropertyDescriptor(HTMLAnchorElement.prototype, 'download');
+    Object.defineProperty(HTMLAnchorElement.prototype, 'download', {
+      configurable: true,
+      set(v: string) { names.push(v); },
+      get() { return names.at(-1) ?? ''; },
+    });
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    await downloadOutletReportXlsx({ mode: 'recce', town: 'Pune' });
+    await downloadOutletReportXlsx({});
+    const q0 = new URLSearchParams((fetchMock.mock.calls[0][0] as string).split('?')[1]);
+    const q1 = new URLSearchParams((fetchMock.mock.calls[1][0] as string).split('?')[1]);
+    expect(q0.get('mode')).toBe('recce');
+    expect(q0.get('town')).toBe('Pune');
+    expect(q1.get('mode')).toBeNull();
+    expect(names[0]).toMatch(/^recce-only-report-\d{4}-\d{2}-\d{2}\.xlsx$/);
+    expect(names[1]).toMatch(/^recce-report-\d{4}-\d{2}-\d{2}\.xlsx$/);
+
+    if (origDownload) Object.defineProperty(HTMLAnchorElement.prototype, 'download', origDownload);
+    await new Promise((r) => setTimeout(r, 0));
+  });
+});
+
+// ─── click-to-sort → query params (list + xlsx) ──────────────────────────────────────────────
+describe('report sort wiring', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('SORTABLE_COLUMN_KEYS: exactly the outlet-level columns (mirrors the API whitelist)', () => {
+    expect([...SORTABLE_COLUMN_KEYS]).toEqual([
+      'region', 'state', 'cluster', 'asmId', 'rsCode', 'rsName',
+      'outletCode', 'outletName', 'beatName', 'outletStatus', 'address', 'pincode',
+      'outletUploadDate', 'vendor',
+    ]);
+    expect(isSortableColumn('region')).toBe(true);
+    expect(isSortableColumn('beatName')).toBe(true);
+    expect(isSortableColumn('address')).toBe(true);
+    expect(isSortableColumn('pincode')).toBe(true);
+    expect(isSortableColumn('recceStatus')).toBe(false);
+    expect(isSortableColumn('el1Type')).toBe(false);
+  });
+
+  it('nextSort cycles asc → desc → default; a new column starts at asc', () => {
+    const a = nextSort(null, 'region');
+    expect(a).toEqual({ by: 'region', dir: 'asc' });
+    const d = nextSort(a, 'region');
+    expect(d).toEqual({ by: 'region', dir: 'desc' });
+    expect(nextSort(d, 'region')).toBeNull();
+    expect(nextSort(d, 'vendor')).toEqual({ by: 'vendor', dir: 'asc' });
+  });
+
+  it('fetchOutletReport sends sortBy/sortDir only when sorted', async () => {
+    const get = vi.spyOn(api, 'get').mockResolvedValue({ success: true, data: {} } as never);
+    await fetchOutletReport({ sortBy: 'vendor', sortDir: 'desc' });
+    await fetchOutletReport({ sortBy: 'region' });
+    await fetchOutletReport({ sortDir: 'desc' });
+    const qs = get.mock.calls.map((c) => new URLSearchParams((c[0] as string).split('?')[1]));
+    expect(qs[0].get('sortBy')).toBe('vendor');
+    expect(qs[0].get('sortDir')).toBe('desc');
+    expect(qs[1].get('sortDir')).toBe('asc');
+    expect(qs[2].get('sortBy')).toBeNull();
+    expect(qs[2].get('sortDir')).toBeNull();
+  });
+
+  it('downloadOutletReportXlsx carries the sort', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, blob: async () => new Blob(['x']) });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:x'), revokeObjectURL: vi.fn() } as never);
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    await downloadOutletReportXlsx({ sortBy: 'outletUploadDate', sortDir: 'desc', mode: 'installed' });
+    const q = new URLSearchParams((fetchMock.mock.calls[0][0] as string).split('?')[1]);
+    expect(q.get('sortBy')).toBe('outletUploadDate');
+    expect(q.get('sortDir')).toBe('desc');
+    expect(q.get('mode')).toBe('installed');
+    await new Promise((r) => setTimeout(r, 0));
   });
 });

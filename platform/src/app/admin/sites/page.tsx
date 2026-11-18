@@ -391,14 +391,14 @@ export default function SitesPage() {
         value={form.name}
         onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
         error={fieldErrors.name}
-        maxLength={200}
+        maxLength={300}
       />
       <Input
         label="Phone"
         placeholder="Contact phone"
         value={form.phone}
         onChange={(e) => setForm((f) => ({ ...f, phone: e.target.value }))}
-        maxLength={20}
+        maxLength={30}
       />
       <Input
         label="Town"
@@ -488,7 +488,7 @@ export default function SitesPage() {
         placeholder="Street address"
         value={form.address}
         onChange={(e) => setForm((f) => ({ ...f, address: e.target.value }))}
-        maxLength={300}
+        maxLength={500}
       />
       <Input
         label="Pincode"

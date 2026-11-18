@@ -242,6 +242,9 @@ export interface SiteLookupMatch {
   name: string;
   address: string | null;
   phone: string | null;
+  /** Optional on the type so an older API payload (no field) still parses; prefill treats absent as blank. */
+  pincode?: string | null;
+  beatName?: string | null;
   /** Whether the GSB element type may be captured at the matched (attached) outlet. */
   gsbAllowed: boolean;
 }

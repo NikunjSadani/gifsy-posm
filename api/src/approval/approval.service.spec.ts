@@ -841,7 +841,8 @@ describe('ApprovalService.recordsXlsx — delegates to the shared full-column re
     expect(outletExecutionXlsxStream).toHaveBeenCalledTimes(1);
     const [callUser, reportQ, opts] = outletExecutionXlsxStream.mock.calls[0] as any[];
     expect(callUser).toBe(u);
-    expect(reportQ).toEqual({ mode: 'recce' });
+    // `all` (not `recce`) so the OUTLETS stage keeps its "Not started" rows; record-strict here anyway.
+    expect(reportQ).toEqual({ mode: 'all' });
     expect([...opts.siteIds!].sort()).toEqual(['s1', 's2']);
     expect([...opts.onlyRecceIds!].sort()).toEqual(['r1', 'r2', 'r3']);
   });

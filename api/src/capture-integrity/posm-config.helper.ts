@@ -14,18 +14,19 @@ export const DEFAULT_FENCE_RADIUS_METERS = 100;
  * The effective capture config for a tenant, read from `Client.settings.posmCapture` (or a
  * top-level `geoFence` for back-compat). Missing / malformed → a SAFE default: fence DISABLED
  * (so a mis-configured tenant never hard-blocks a legitimate field submission — outside fixes
- * are still recorded as geoFenceOk=false for the reviewer), radius 100 m, nearby-outlets off.
+ * are still recorded as geoFenceOk=false for the reviewer), radius 100 m.
+ * (A legacy `nearbyOutletsEnabled` key may still sit in stored settings — it was never enforced
+ * and is ignored; removed 2026-11-18.)
  */
 export function readPosmCaptureConfig(settings: unknown): PosmCaptureConfig {
   const root = isObject(settings) ? settings : {};
   const node =
     isObject(root.posmCapture) ? root.posmCapture
-    : isObject(root.geoFence) || root.nearbyOutletsEnabled !== undefined ? root
+    : isObject(root.geoFence) ? root
     : {};
 
   return {
     geoFence: readGeoFence(isObject(node) ? node.geoFence : undefined),
-    nearbyOutletsEnabled: Boolean((node as Record<string, unknown>).nearbyOutletsEnabled ?? false),
   };
 }
 

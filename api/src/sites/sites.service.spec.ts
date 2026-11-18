@@ -381,6 +381,35 @@ describe('SitesService — asmIdCode create/update persistence', () => {
     await svc.update(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 's1', { name: 'Renamed' } as any);
     expect(update.mock.calls[0][0].data).not.toHaveProperty('asmIdCode');
   });
+
+  // Blank optional text is stored as NULL, never '' — '' sorted FIRST under the Recce Report's
+  // `nulls: 'last'` ordering. Required fields (name / rsCode / beatName) are untouched.
+  const OPTIONAL_TEXT = ['phone', 'region', 'state', 'cluster', 'town', 'rsName', 'asmIdCode', 'channel', 'address', 'pincode'] as const;
+  const blanks = (v: string) => Object.fromEntries(OPTIONAL_TEXT.map((k) => [k, v]));
+
+  it("create stores NULL (not '') for blank / whitespace-only optional text fields", async () => {
+    const { prisma, create } = makeWritePrisma();
+    const svc = new SitesService(prisma);
+    await svc.create(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), {
+      code: 'A1', name: 'Alpha', rsCode: 'RS1', beatName: 'B1', ...blanks(''), phone: '   ',
+    } as any);
+    const data = create.mock.calls[0][0].data;
+    for (const k of OPTIONAL_TEXT) expect(data[k]).toBeNull();
+    expect(data).toMatchObject({ name: 'Alpha', rsCode: 'RS1', beatName: 'B1' });
+  });
+
+  it("update clears a blanked optional text field to NULL (not ''), keeps non-blank values as sent", async () => {
+    const existing = { id: 's1', clientId: 'c1', code: 'A1', name: 'Alpha', lat: null, lng: null, town: 'T', rsCode: 'RS1', status: 'ACTIVE', vendorId: null, asmUserId: null };
+    const { prisma, update } = makeWritePrisma(existing);
+    const svc = new SitesService(prisma);
+    await svc.update(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 's1', {
+      ...blanks(''), address: ' ', pincode: '560001', beatName: 'Beat 9',
+    } as any);
+    const data = update.mock.calls[0][0].data;
+    for (const k of OPTIONAL_TEXT.filter((k) => k !== 'pincode')) expect(data[k]).toBeNull();
+    expect(data.pincode).toBe('560001');
+    expect(data.beatName).toBe('Beat 9');
+  });
 });
 
 // ── Filter drop-down options — scoped like list(), fail-closed for an unscoped vendor ──
@@ -525,6 +554,22 @@ describe('UpdateSiteDto — rsCode + beatName optional but non-clearable', () =>
   });
 });
 
+// The manual walk-in recce accepts a 500-char outletAddress; the outlet it creates must stay
+// re-savable from the admin create/edit form, so both Site DTOs allow the same 500.
+describe('Site DTOs — address up to 500 chars (= the walk-in recce limit)', () => {
+  const base = { code: 'A1', name: 'Alpha', rsCode: 'RS1', beatName: 'Beat 1' };
+  it('CreateSiteDto: 500 ok, 501 rejected', async () => {
+    expect(await validate(plainToInstance(CreateSiteDto, { ...base, address: 'a'.repeat(500) }))).toHaveLength(0);
+    const tooLong = await validate(plainToInstance(CreateSiteDto, { ...base, address: 'a'.repeat(501) }));
+    expect(tooLong.map((e) => e.property)).toEqual(['address']);
+  });
+  it('UpdateSiteDto: 500 ok, 501 rejected', async () => {
+    expect(await validate(plainToInstance(UpdateSiteDto, { address: 'a'.repeat(500) }))).toHaveLength(0);
+    const tooLong = await validate(plainToInstance(UpdateSiteDto, { address: 'a'.repeat(501) }));
+    expect(tooLong.map((e) => e.property)).toEqual(['address']);
+  });
+});
+
 // ── D6: outlets CLOSED by an ASM rejection (field-facing payloads) ──────────────────────────
 describe('SitesService — D6 closed outlets (ASM rejection is final)', () => {
   const field = () => user({ role: 'VENDOR_FIELD', vendorId: 'v1', clientId: 'c1' });
@@ -594,11 +639,14 @@ describe('SitesService — D6 closed outlets (ASM rejection is final)', () => {
 
   it('lookup (manual-recce Outlet-ID prefill): the found site carries asmRejectedFinal', async () => {
     const $queryRaw = jest.fn().mockResolvedValue([{ id: 's1', code: 'OUT1' }]);
-    const findFirst = jest.fn().mockResolvedValue({ id: 's1', clientId: 'c1', code: 'OUT1', name: 'X', address: null, phone: null, pincode: null, rsName: null, gsbAllowed: false });
+    const findFirst = jest.fn().mockResolvedValue({ id: 's1', clientId: 'c1', code: 'OUT1', name: 'X', address: '1 Rd', phone: null, pincode: '560001', beatName: 'Beat 3', rsName: null, gsbAllowed: false });
     const recceFindFirst = jest.fn().mockResolvedValue({ id: 'rAsm' });
     const prisma = { $queryRaw, site: { findFirst }, recce: { findFirst: recceFindFirst } } as unknown as PrismaService;
     const res = await new SitesService(prisma).lookup(field(), 'OUT1');
     expect(res).toMatchObject({ exists: true, site: { id: 's1', asmRejectedFinal: true } });
+    // Prefill fields for the manual form: address + pincode + beat name are selected and returned.
+    expect(findFirst.mock.calls[0][0].select).toMatchObject({ address: true, pincode: true, beatName: true });
+    expect(res.site).toMatchObject({ address: '1 Rd', pincode: '560001', beatName: 'Beat 3' });
     expect(recceFindFirst.mock.calls[0][0].where).toMatchObject({ clientId: 'c1', siteId: 's1' });
     expect(res.site).not.toHaveProperty('clientId'); // the lookup payload shape is unchanged otherwise
     // Not found → no closed check.
