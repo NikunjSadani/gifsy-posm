@@ -67,16 +67,17 @@ export const SITE_DEACTIVATE_SUCCESS_HEADERS = ['code', 'name', 'beat_name', 'ad
 /**
  * Nearby query (`GET /v1/sites?near=<lat>,<lng>&radiusKm=<r>`) — the field Nearby map loads ONLY
  * the outlets around the rep (one request) instead of draining the whole fleet page by page.
- * Default radius 2 km (owner 2026-11-15; the map's radius chips offer 1 / 2 / 5 / 10 km); bounds
- * 0.1–25 km; at most 500 rows returned (nearest first) with `truncated: true` when more outlets fall
- * inside the radius. Each row carries the work flags the map's tabs need (recceToDo, readyToInstall).
+ * Default radius 2 km (owner 2026-11-15; the map's radius chips offer 1 / 2 / 5 / 10 / 25 / 50 km —
+ * 25 + 50 added 2026-11-20); bounds 0.1–50 km; at most 500 rows returned (nearest first) with
+ * `truncated: true` when more outlets fall inside the radius. Each row carries the work flags the
+ * map's tabs need (recceToDo, readyToInstall).
  */
 export const NEARBY_DEFAULT_RADIUS_KM = 2;
 export const NEARBY_MIN_RADIUS_KM = 0.1;
-export const NEARBY_MAX_RADIUS_KM = 25;
+export const NEARBY_MAX_RADIUS_KM = 50;
 export const NEARBY_MAX_RESULTS = 500;
 /**
- * Most CANDIDATE rows (id + lat + lng only) one nearby box read may pull from the DB. A 25 km box in a
+ * Most CANDIDATE rows (id + lat + lng only) one nearby box read may pull from the DB. A 50 km box in a
  * dense area — or an un-assumed platform-wide admin — could otherwise read tens of thousands of rows.
  * When a read hits it, the circle is shrunk (area halved, up to NEARBY_CANDIDATE_SHRINK_STEPS times) so
  * the nearest outlets stay exact, and the response says `candidatesCapped` / `truncated`.

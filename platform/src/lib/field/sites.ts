@@ -144,7 +144,7 @@ export async function fetchAllSites(
 // ── Nearby (the field Nearby map) ─────────────────────────────────────────────
 
 /** Radius choices on the Nearby map (km) — the chips. */
-export const NEARBY_RADIUS_OPTIONS_KM = [1, 2, 5, 10] as const;
+export const NEARBY_RADIUS_OPTIONS_KM = [1, 2, 5, 10, 25, 50] as const;
 export type NearbyRadiusKm = (typeof NEARBY_RADIUS_OPTIONS_KM)[number];
 /** Default radius (owner 2026-11-15) — also the API's default. */
 export const NEARBY_DEFAULT_RADIUS_KM: NearbyRadiusKm = 2;
@@ -177,7 +177,22 @@ export interface NearbySite extends Site {
   recceToDo: boolean;
   /** The rep's own recce here is ASM + HO approved and not installed (My Work "Ready to install"). */
   readyToInstall: boolean;
+  /**
+   * The outlet's execution stage (All-tab pin colour), computed server-side over every recce at the
+   * outlet (outstanding work first: Installation pending > In review > Installed > Recce pending) —
+   * see api `sites/nearby-stage.ts`.
+   */
+  stage: NearbyStage;
 }
+
+/**
+ * Nearby All-tab execution stage:
+ *  - RECCE_PENDING        — no recce yet, or every recce rejected (re-capture / ASM-final / HO-rejected manual);
+ *  - IN_REVIEW            — a recce awaits the ASM or Head Office;
+ *  - INSTALLATION_PENDING — a recce is ASM + HO approved, not installed yet;
+ *  - INSTALLED            — an installation exists (any audit state).
+ */
+export type NearbyStage = 'RECCE_PENDING' | 'IN_REVIEW' | 'INSTALLATION_PENDING' | 'INSTALLED';
 
 /** Per-tab totals inside the radius, computed server-side BEFORE the row cap. */
 export interface NearbyCounts {
@@ -205,6 +220,38 @@ export interface NearbySiteResult {
   readyToInstallOutside?: number;
   /** The server hit its candidate-row cap — the counts are lower bounds. */
   candidatesCapped?: boolean;
+}
+
+/** The device must move at least this far (or 25% of the covered radius, if larger) to refetch. */
+export const NEARBY_REFETCH_MIN_MOVE_M = 200;
+
+/**
+ * How far (metres) the rep must move from where the nearby data was loaded before it is refetched:
+ * max(200 m, 25% of the COVERED radius).
+ *
+ * The covered radius is normally the whole requested circle. But a TRUNCATED / candidate-capped load
+ * (e.g. the nearest 500 of a dense 50 km ring, all within 4 km) only covers out to its farthest
+ * reliably-loaded outlet — using 25% of 50 km there would let a rep drive 12 km off the loaded area onto
+ * an empty map with no refresh. So for such a load the coverage is the distance of the `limit`-th
+ * nearest row (= the farthest of the server's "nearest N overall" — the union's extra recce-to-do /
+ * own-work rows can lie much farther and must not stretch it), or the farthest row when fewer came back.
+ * `loaded` must be the data loaded for THIS radius; pass null otherwise (the requested circle is used).
+ */
+export function nearbyRefetchThresholdMeters(
+  radiusKm: number,
+  loaded: Pick<NearbySiteResult, 'sites' | 'truncated' | 'candidatesCapped' | 'limit'> | null,
+): number {
+  let coverage = radiusKm * 1000;
+  if (loaded && (loaded.truncated || loaded.candidatesCapped)) {
+    const dists = loaded.sites
+      .map((s) => s.distanceMeters)
+      .filter((d) => Number.isFinite(d))
+      .sort((a, b) => a - b);
+    const k = loaded.limit > 0 ? Math.min(loaded.limit, dists.length) : dists.length;
+    const covered = k > 0 ? dists[k - 1] : 0;
+    coverage = Math.min(coverage, covered);
+  }
+  return Math.max(NEARBY_REFETCH_MIN_MOVE_M, coverage * 0.25);
 }
 
 /**
@@ -303,11 +350,6 @@ export function directionsUrl(site: Pick<Site, 'lat' | 'lng'>): string | null {
   const c = siteCoords(site);
   if (!c) return null;
   return `https://www.google.com/maps/dir/?api=1&destination=${c.lat},${c.lng}`;
-}
-
-/** Hex pin colour for a site status — used by the map markers. */
-export function statusPinColor(status: SiteStatus): string {
-  return status === 'ACTIVE' ? '#16a34a' /* green */ : '#9ca3af' /* gray */;
 }
 
 /**

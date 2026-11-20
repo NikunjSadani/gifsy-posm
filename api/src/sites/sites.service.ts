@@ -21,6 +21,7 @@ import {
   NEARBY_MAX_OWN_WORK,
 } from './sites.constants';
 import { siteAuditSnapshot, type SiteSnapshotSource } from './site-snapshot';
+import { siteNearbyStage, type NearbyStage } from './nearby-stage';
 
 /** The per-outlet work flags on a nearby row (see SitesService.nearbyWorkFlags). */
 export interface NearbyWorkFlags {
@@ -28,9 +29,12 @@ export interface NearbyWorkFlags {
   hasRejectedRecce: boolean;
   asmRejectedFinal: boolean;
   readyToInstall: boolean;
+  /** The outlet's execution stage for the All-tab pin colour (see ./nearby-stage). */
+  stage: NearbyStage;
 }
 const NO_WORK_FLAGS: NearbyWorkFlags = {
   recceToDo: true, hasRejectedRecce: false, asmRejectedFinal: false, readyToInstall: false,
+  stage: 'RECCE_PENDING',
 };
 
 /** Great-circle distance in metres (haversine, mean Earth radius). */
@@ -270,7 +274,7 @@ export class SitesService {
 
   /**
    * The outlets matching `where` inside the circle, nearest first (id + distance only). The box read is
-   * capped at NEARBY_MAX_CANDIDATES rows (security: a 25 km box in a dense area / a platform-wide admin
+   * capped at NEARBY_MAX_CANDIDATES rows (security: a 50 km box in a dense area / a platform-wide admin
    * must never pull tens of thousands of rows). When the cap is hit, the circle's AREA is halved and
    * re-read (≤ NEARBY_CANDIDATE_SHRINK_STEPS times): every outlet nearer than the shrunk radius is still
    * returned, so the nearest-N stays exact; `capped` tells the caller the totals are lower bounds.
@@ -394,6 +398,12 @@ export class SitesService {
    *  - `readyToInstall`   — the CALLER's own recce here is ASM- AND HO-approved with no installation
    *                         yet (the field My Work "Ready to install" group: `GET /recce` is the rep's
    *                         own recces, classified READY_TO_INSTALL).
+   *  - `stage`            — the outlet's execution stage for the All-tab pin colour (Recce pending /
+   *                         In review / Installation pending / Installed — {@link siteNearbyStage}),
+   *                         folded from the SAME recce read (no extra query). Scope = the outlet's
+   *                         recces, exactly like the other flags: the site ids are already vendor/ASM/
+   *                         tenant-scoped and every recce read is tenant-pinned, so it reflects only
+   *                         work at outlets the caller can see.
    */
   private async nearbyWorkFlags(user: JwtPayload, siteIds: string[]): Promise<Map<string, NearbyWorkFlags>> {
     const out = new Map<string, NearbyWorkFlags>();
@@ -423,6 +433,7 @@ export class SitesService {
         readyToInstall: list.some(
           (r) => r.submittedById === user.sub && r.status === 'APPROVED' && r.hoReviewStatus === 'APPROVED' && !r.installation,
         ),
+        stage: siteNearbyStage(list),
       });
     }
     return out;

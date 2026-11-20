@@ -23,6 +23,7 @@ function site(id: string, extra: Partial<NearbySite> = {}): NearbySite {
     distanceMeters: 0,
     recceToDo: false,
     readyToInstall: false,
+    stage: 'RECCE_PENDING',
     ...extra,
   };
 }

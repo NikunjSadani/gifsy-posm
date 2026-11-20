@@ -44,7 +44,7 @@ note it in your report — never fake a screen or state that the product does no
   - "One-click PPT & Excel" — client-ready exports
   - "Bulk upload in the background" — 25,000 outlets per file with a progress bar and error report
   - "Vendor sees only their outlets" — strict data separation
-  - "Nearby outlets by distance" — 1/2/5/10 km
+  - "Nearby outlets by distance" — 1/2/5/10/25/50 km
   - "Element sizes captured on site" — dimensions/area for printing cost
   - "Full audit trail" — every decision timestamped with remarks (verify)
 - Tone: confident, factual, no prices, no client names other than Kwality, no superlatives we can't prove.

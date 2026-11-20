@@ -653,12 +653,32 @@ bulk-deactivate. Rules that matter:
   shows all the exec's own recces across every RS (`GET /v1/recce`, vendor + submitter scoped, 200/page).
   Rows carry `site.lat/lng` for the distance sort, so no outlet fetch. "Recce to do" keeps RS compulsory.
   Both screens share the per-device RS filter, so "Clear" on one clears the other.
-- **Field — Nearby (`GET /v1/sites?near=lat,lng&radiusKm=`, 0.1–25 km, default 2):** same scoping as the
+- **Field — Nearby (`GET /v1/sites?near=lat,lng&radiusKm=`, 0.1–50 km, default 2):** same scoping as the
   list (`listWhere`). Rows = 500 nearest ∪ 500 nearest recce-to-do ∪ all the caller's ready-to-install /
   HO-rejected outlets in the radius; returns pre-cap `counts {all, recceToDo, readyToInstall}`,
   `readyToInstallOutside` ("+N farther — see My Work"), `truncated`, `candidatesCapped` (DB reads ≤ 20,000
   rows; the box is halved ≤4× when hit). Index `sites(clientId, lat, lng)`. The ring is the loaded area;
   auto-fit only on first load, locate or radius change.
+  - **Execution stage (All-tab pin colour):** every row carries `stage`, folded (`sites/nearby-stage.ts`,
+    reusing `recceFunnelStage`) from the SAME batched, tenant-pinned recce read as the work flags — over
+    ALL recces at the (already scoped) outlet ids, no extra query. Per recce: installation present →
+    `INSTALLED`; ASM+HO approved (`status APPROVED && hoReviewStatus APPROVED`, the install gate) →
+    `INSTALLATION_PENDING`; awaiting ASM (APP SUBMITTED) or HO (ASM-approved, or MANUAL/re-capture
+    SUBMITTED+PENDING) → `IN_REVIEW`; rejected (HO-rejected re-capture, ASM-final, HO-rejected manual) →
+    `RECCE_PENDING`. Outlet = OUTSTANDING WORK FIRST: any recce Installation pending → Installation
+    pending; else any In review → In review; else any installation → Installed; else (no recce / only
+    rejected) → Recce pending. So an installed outlet with a newer ASM+HO-approved, not-installed manual
+    recce reads Installation pending (matching its "Start installation" action), and an old rejected
+    recce never overrides progress. Any installation counts as Installed whatever its audit state
+    (audit-rejected / rejection-upheld installs are the auditor's follow-up, not new field work). Colours (`platform/src/lib/field/nearby-pins.ts`): Recce
+    pending amber `#f59e0b`, In review purple `#9333ea`, Installation pending green `#15803d`, Installed
+    slate `#0f172a` (every pair ≥ ~40 ΔE under simulated protan/deutan/tritan). The All legend shows
+    exactly those 4; the Recce-to-do / Install tabs keep their single category colour (`#d97706` /
+    `#16a34a`). No "Selected" swatch — the open pin keeps its hue, enlarged + brand-red (`#E3000F`) outline + white
+    halo (visible on all 4 stages, incl. the near-black Installed pin). A row without a known `stage`
+    (older API) derives one from its flags (`readyToInstall` → Installation pending, else Recce pending),
+    so every pin is a legend colour.
+    No Inactive colour: field roles are pinned to ACTIVE outlets, so an inactive outlet never appears.
 - **Admin / vendor-HO outlet map (`GET /v1/analytics/geo`):** compact `[siteId, lat, lng, stageIndex]`
   points + `stages[]`, cap 50,000 (`truncated` past it). Each outlet's stage comes from ONE SQL aggregate
   generated from the rule table in `analytics/geo-stage.ts` (parity-tested against `siteFunnelStage` →
@@ -674,9 +694,14 @@ bulk-deactivate. Rules that matter:
   `/field/recce/[siteId]` (recce capture), `/field/install/[recceId]` + `/field/install/select/[siteId]`
   (install capture + picker), `/field/catalogue` (reference Element photos), `/field/nearby` (map of the
   fleet's outlets AROUND the rep — ONE `GET /sites?near=` request per location/radius feeds the All /
-  Recce to do / Install tabs via the row flags; radius chips 1/2/5/10 km, default 2, remembered per
+  Recce to do / Install tabs via the row flags; All-tab pins + legend coloured by the row's execution
+  `stage` (Recce pending / In review / Installation pending / Installed); radius chips 1/2/5/10/25/50 km (API max 50), default 2, remembered per
   device in localStorage; dashed ring at the selected radius; debounced refetch on locate / radius
-  change / a move ≥ max(200 m, 25% of radius) via watchPosition; stale responses dropped; "Showing
+  change / a move ≥ max(200 m, 25% of the covered radius) via watchPosition — the covered radius is
+  the requested ring, or for a truncated / candidate-capped load the distance of its `limit`-th nearest
+  row (`nearbyRefetchThresholdMeters`), so a rep can't drive off a dense 50 km load's real coverage onto
+  an empty map; the six chips grow from a 44 px floor with 2 px gaps (fit 280 px at 360 px wide) and
+  scroll sideways rather than clip; stale responses dropped; "Showing
   the N nearest of M" when capped; location required — denied/unsupported shows a prompt, no request),
   `/field/manual` (manual recce), `/field/tasks` + `/field/tasks/[id]`
   (ad-hoc tasks), `/field/filter` (legacy → sites).

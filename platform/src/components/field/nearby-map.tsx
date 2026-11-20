@@ -5,13 +5,15 @@
  * touched at module import, so the Nearby page must load this via `next/dynamic` with
  * `ssr:false`.
  *
- * Renders one colour-coded pin per geotagged site (green = active, gray = inactive) plus a
+ * Renders one colour-coded pin per geotagged site (All tab: by execution stage — Recce pending /
+ * In review / Installation pending / Installed; the Recce-to-do / Install tabs: their category
+ * colour; see lib/field/nearby-pins) plus a
  * blue device-location dot and a dashed range ring around the point + radius the shown data was
  * LOADED for (the map fits to it only when the page asks: first load / locate / radius change, never
  * after the rep has panned). Tapping a pin calls
  * `onSelect` so the page can open the shared site sheet, and the tapped pin is highlighted
- * (brand red, enlarged) so the rep can see which outlet is open. Sites without a geotag are
- * simply not plotted.
+ * (same hue, enlarged + brand-red outline + white halo) so the rep can see which outlet is open. Sites
+ * without a geotag are simply not plotted.
  */
 
 import { useCallback, useEffect, useMemo, useRef } from 'react';
@@ -19,38 +21,37 @@ import { MapContainer, TileLayer, Marker, Circle, useMap, useMapEvents } from 'r
 import { MapSizeSync } from '@/components/map/map-size-sync';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import {
-  siteCoords,
-  statusPinColor,
-  RECCE_TODO_PIN_COLOR,
-  READY_INSTALL_PIN_COLOR,
-  type Site,
-} from '@/lib/field/sites';
+import { siteCoords, type NearbySite } from '@/lib/field/sites';
 import type { NearbyFilter } from '@/lib/field/nearby-filter';
+import { nearbyPinColor, nearbyPinIcon } from '@/lib/field/nearby-pins';
 
 /** India centroid — fallback centre before/without a device fix. */
 const INDIA_CENTER: [number, number] = [22.5937, 78.9629];
 
 /** Default range ring (2 km) when the page doesn't pass the selected radius. */
 const DEFAULT_RANGE_RING_METERS = 2000;
-/** Highlight colour for the currently-selected pin — mirrors --brand-primary (#E3000F), hard-coded
- *  because a Leaflet DivIcon's inline style can't reliably resolve a CSS custom property. */
-const SELECTED_PIN_COLOR = '#E3000F';
 
+/** A Leaflet DivIcon from the shared pure pin spec (selected = enlarged + brand-red outline, same hue). */
 function pinIcon(color: string, selected = false): L.DivIcon {
-  // The selected pin is enlarged + ringed so it reads as "the one you tapped" at a glance.
-  const size = selected ? 26 : 18;
-  const border = selected ? '3px solid #fff' : '2px solid #fff';
-  const shadow = selected ? '0 2px 8px rgba(0,0,0,0.5)' : '0 1px 3px rgba(0,0,0,0.4)';
-  return L.divIcon({
-    className: 'posm-pin',
-    html: `<span style="
-      display:block;width:${size}px;height:${size}px;border-radius:50% 50% 50% 0;
-      background:${color};transform:rotate(-45deg);
-      border:${border};box-shadow:${shadow};"></span>`,
-    iconSize: [size, size],
-    iconAnchor: [size / 2, size],
-  });
+  const { size, html } = nearbyPinIcon(color, selected);
+  return L.divIcon({ className: 'posm-pin', html, iconSize: [size, size], iconAnchor: [size / 2, size] });
+}
+
+/**
+ * One shared icon per (colour, selected) instead of minting a fresh DivIcon per marker on every
+ * render — otherwise react-leaflet re-runs setIcon on every pin each time anything (a selection)
+ * re-renders. Only a handful exist (4 stages + 2 categories + a fallback, × selected), and icons are
+ * immutable, so a module-level cache is safe.
+ */
+const ICONS = new Map<string, L.DivIcon>();
+function iconFor(color: string, selected: boolean): L.DivIcon {
+  const key = `${color}|${selected}`;
+  let icon = ICONS.get(key);
+  if (!icon) {
+    icon = pinIcon(color, selected);
+    ICONS.set(key, icon);
+  }
+  return icon;
 }
 
 /**
@@ -118,9 +119,9 @@ function PanToSelected({ target }: { target: { lat: number; lng: number } | null
 }
 
 export interface NearbyMapProps {
-  sites: Site[];
+  sites: NearbySite[];
   userLocation: { lat: number; lng: number } | null;
-  onSelect: (site: Site) => void;
+  onSelect: (site: NearbySite) => void;
   /** The currently-open outlet (its pin is highlighted); null when the sheet is closed. */
   selectedId?: string | null;
   /** Bumped by the page when the map should fit to the ring (first load / locate / radius change). */
@@ -135,7 +136,7 @@ export interface NearbyMapProps {
   /**
    * The active category filter. The page has already narrowed `sites` to the matching set; this
    * only drives pin COLOUR so a filtered map reads as its category (amber = recce to do, green =
-   * ready to install) instead of the All-view's status colours. Defaults to 'all'.
+   * ready to install) instead of the All-view's execution-stage colours. Defaults to 'all'.
    */
   filter?: NearbyFilter;
   /** The LOADED search radius (m): the dashed range ring is drawn at it and the map fits to it. */
@@ -148,18 +149,10 @@ export default function NearbyMap({
 }: NearbyMapProps) {
   const ring = ringCenter ?? userLocation;
   const plotted = useMemo(
-    () => sites.map((s) => ({ site: s, c: siteCoords(s) })).filter((x): x is { site: Site; c: { lat: number; lng: number } } => !!x.c),
+    () => sites.map((s) => ({ site: s, c: siteCoords(s) })).filter((x): x is { site: NearbySite; c: { lat: number; lng: number } } => !!x.c),
     [sites],
   );
 
-  // Share one icon instance per status (and one for the selection) instead of minting a fresh
-  // DivIcon per marker on every render — otherwise react-leaflet re-runs setIcon on up to 200 pins
-  // each time anything (a selection) re-renders. The selected pin gets the distinct highlight icon.
-  const activeIcon = useMemo(() => pinIcon(statusPinColor('ACTIVE')), []);
-  const inactiveIcon = useMemo(() => pinIcon(statusPinColor('INACTIVE')), []);
-  const recceIcon = useMemo(() => pinIcon(RECCE_TODO_PIN_COLOR), []);
-  const installIcon = useMemo(() => pinIcon(READY_INSTALL_PIN_COLOR), []);
-  const selectedIcon = useMemo(() => pinIcon(SELECTED_PIN_COLOR, true), []);
 
   // Screen coords of the selected pin (within the currently-plotted set), feeding the pan-on-select
   // effect. Null when nothing is selected OR the selection is filtered out of the plotted set.
@@ -211,21 +204,13 @@ export default function NearbyMap({
 
       {plotted.map(({ site, c }) => {
         const isSelected = !!selectedId && site.id === selectedId;
-        // In a filtered view every shown pin reads as that category; the All view keeps the
-        // status colours. The selected pin always wins with the brand-red highlight.
-        const categoryIcon =
-          filter === 'recce'
-            ? recceIcon
-            : filter === 'install'
-              ? installIcon
-              : site.status === 'ACTIVE'
-                ? activeIcon
-                : inactiveIcon;
+        // In a filtered view every shown pin reads as that category; the All view colours by
+        // execution stage. The selected pin keeps its hue, enlarged + brand-red-outlined.
         return (
           <Marker
             key={site.id}
             position={[c.lat, c.lng]}
-            icon={isSelected ? selectedIcon : categoryIcon}
+            icon={iconFor(nearbyPinColor(filter, site), isSelected)}
             // Lift the selected pin above its neighbours so the highlight is never hidden.
             zIndexOffset={isSelected ? 1000 : 0}
             eventHandlers={{ click: () => onSelect(site) }}

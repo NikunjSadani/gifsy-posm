@@ -47,6 +47,7 @@ import {
   ClipboardPlus,
   X,
   ChevronRight,
+  ChevronDown,
 } from 'lucide-react';
 import { SortToggle } from '@/components/field/sort-toggle';
 import { SiteSheet } from '@/components/field/site-sheet';
@@ -82,16 +83,18 @@ type WorkGroupKey = RecceGroupKey;
 
 const STATUS_META: Record<
   WorkGroupKey,
-  { label: string; icon: typeof Clock; tint: string; dot: string }
+  // `wash` = a VERY faint background tint for the whole section (owner 2026-11-20: tell the sections
+  // apart at a glance without drawing attention); the white cards sit on top of it.
+  { label: string; icon: typeof Clock; tint: string; dot: string; wash: string }
 > = {
-  NEEDS_RECAPTURE: { label: 'Needs re-capture', icon: RefreshCw, tint: 'text-red-600', dot: '#dc2626' },
-  READY_TO_INSTALL: { label: 'Ready to install', icon: CheckCircle2, tint: 'text-emerald-600', dot: '#16a34a' },
-  AWAITING_HO: { label: 'Awaiting HO approval', icon: ShieldCheck, tint: 'text-sky-600', dot: '#0284c7' },
-  AWAITING_ASM: { label: 'Awaiting ASM approval', icon: Clock, tint: 'text-amber-600', dot: '#d97706' },
-  ASM_REJECTED_FINAL: { label: 'App recce rejected by ASM (final)', icon: Ban, tint: 'text-red-700', dot: '#b91c1c' },
+  NEEDS_RECAPTURE: { label: 'Needs re-capture', icon: RefreshCw, tint: 'text-red-600', dot: '#dc2626', wash: 'bg-red-50/50' },
+  READY_TO_INSTALL: { label: 'Ready to install', icon: CheckCircle2, tint: 'text-emerald-600', dot: '#16a34a', wash: 'bg-emerald-50/50' },
+  AWAITING_HO: { label: 'Awaiting HO approval', icon: ShieldCheck, tint: 'text-sky-600', dot: '#0284c7', wash: 'bg-sky-50/50' },
+  AWAITING_ASM: { label: 'Awaiting ASM approval', icon: Clock, tint: 'text-amber-600', dot: '#d97706', wash: 'bg-amber-50/50' },
+  ASM_REJECTED_FINAL: { label: 'App recce rejected by ASM (final)', icon: Ban, tint: 'text-red-700', dot: '#b91c1c', wash: 'bg-rose-50/50' },
   // Never rendered — a recce already submitted for installation is dropped from My Work by
   // groupRecces (not in RECCE_GROUP_ORDER). Present only to satisfy the exhaustive Record type.
-  INSTALLED: { label: 'Submitted for installation', icon: CheckCircle2, tint: 'text-gray-500', dot: '#6b7280' },
+  INSTALLED: { label: 'Submitted for installation', icon: CheckCircle2, tint: 'text-gray-500', dot: '#6b7280', wash: 'bg-gray-50/50' },
 };
 
 export default function MyWorkPage() {
@@ -109,6 +112,17 @@ export default function MyWorkPage() {
   const [query, setQuery] = useState('');
   // The ready-to-install outlet whose sheet is open (tap a card → sheet → "Start installation").
   const [selectedInstall, setSelectedInstall] = useState<InstallableOutlet | null>(null);
+  // Sections the rep has folded away (tap a section header) so the next header is in easy reach.
+  // Session-only: every visit starts with all sections open, so nothing is ever hidden by surprise.
+  const [collapsed, setCollapsed] = useState<ReadonlySet<WorkGroupKey>>(() => new Set());
+  const toggleGroup = useCallback((key: WorkGroupKey) => {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
 
   // Stable (SiteSheet's Escape listener re-binds on onClose identity).
   const closeInstallSheet = useCallback(() => setSelectedInstall(null), []);
@@ -348,10 +362,11 @@ export default function MyWorkPage() {
       )}
 
       {!loading && !error && groups.length > 0 && (
-        <div className="space-y-6 pb-4">
+        <div className="space-y-4 pb-4">
           {groups.map((group) => {
             const meta = STATUS_META[group.key];
             const Icon = meta.icon;
+            const isCollapsed = collapsed.has(group.key);
             // Ready-to-install collapses by OUTLET: tapping one opens its sheet, whose "Start
             // installation" goes to capture (one recce) or the picker (several, manual).
             const installOutlets =
@@ -366,15 +381,28 @@ export default function MyWorkPage() {
               ? null
               : rankByDistance(group.recces, fix, (r) => coordsOf(r.site), (r) => r.site.name, sortMode);
             return (
-              <section key={group.key}>
-                <div className="mb-2 flex items-center gap-2">
-                  <Icon className={`h-4 w-4 ${meta.tint}`} />
-                  <h2 className="text-sm font-bold text-gray-700">{meta.label}</h2>
-                  <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs font-semibold text-gray-500">
-                    {headerCount}
-                  </span>
-                </div>
-                <div className="space-y-3">
+              <section key={group.key} data-testid={`work-group-${group.key}`} className={`-mx-2 rounded-2xl px-2 py-1 ${meta.wash}`}>
+                {/* Tap the header to fold the section away (and back). Whole row = 44px tap target. */}
+                <h2 className="m-0">
+                  <button
+                    type="button"
+                    onClick={() => toggleGroup(group.key)}
+                    aria-expanded={!isCollapsed}
+                    aria-controls={`work-group-body-${group.key}`}
+                    className="flex min-h-[44px] w-full items-center gap-2 rounded-xl text-left"
+                  >
+                    <Icon className={`h-4 w-4 shrink-0 ${meta.tint}`} aria-hidden="true" />
+                    <span className="text-sm font-bold text-gray-700">{meta.label}</span>
+                    <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs font-semibold text-gray-500">
+                      {headerCount}
+                    </span>
+                    <ChevronDown
+                      aria-hidden="true"
+                      className={`ml-auto h-5 w-5 shrink-0 text-gray-400 transition-transform ${isCollapsed ? '-rotate-90' : ''}`}
+                    />
+                  </button>
+                </h2>
+                <div id={`work-group-body-${group.key}`} hidden={isCollapsed} className="space-y-3 pb-1.5">
                   {rankedOutlets
                     ? rankedOutlets.map(({ item, distanceMeters }) => (
                         <InstallOutletCard

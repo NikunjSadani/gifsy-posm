@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, cleanup, act } from '@testing-library/react';
+import { render, screen, cleanup, act, fireEvent } from '@testing-library/react';
 
 // ── Mocks ─────────────────────────────────────────────────────────────────────
 const push = vi.fn();
@@ -106,6 +106,29 @@ describe('MyWorkPage — rejected re-capture surfacing', () => {
     // The MANUAL outlet is shown; the APP-rejected outlet is NOT on this screen (it lives in Recce to do).
     expect(screen.getByText('Manual Rejected Outlet')).toBeInTheDocument();
     expect(screen.queryByText('App Rejected Outlet')).toBeNull();
+  });
+
+  it('each section carries its own very faint background tint (Needs re-capture → faint red)', async () => {
+    await act(async () => {
+      render(<MyWorkPage />);
+    });
+    const section = await screen.findByTestId('work-group-NEEDS_RECAPTURE');
+    expect(section.className).toMatch(/bg-red-50\/50/);
+  });
+
+  it('tapping a section header collapses it (cards hidden) and tapping again expands it', async () => {
+    await act(async () => {
+      render(<MyWorkPage />);
+    });
+    await screen.findByText('Manual Rejected Outlet');
+    const header = screen.getByRole('button', { name: /Needs re-capture/ });
+    expect(header).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.click(header);
+    expect(header).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByText('Manual Rejected Outlet')).not.toBeVisible();
+    fireEvent.click(header);
+    expect(header).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText('Manual Rejected Outlet')).toBeVisible();
   });
 
   it('shows no re-capture entry when the only rejects are APP recces', async () => {

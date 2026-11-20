@@ -1,8 +1,9 @@
 'use client';
 
 /**
- * Nearby — a Leaflet/OpenStreetMap map of the vendor's outlets AROUND THE REP, colour-coded by
- * status, centred on the device location. Tapping a pin opens the shared site sheet ("Start recce";
+ * Nearby — a Leaflet/OpenStreetMap map of the vendor's outlets AROUND THE REP, colour-coded (All tab)
+ * by execution stage — Recce pending / In review / Installation pending / Installed, the row's
+ * server-computed `stage` — centred on the device location. Tapping a pin opens the shared site sheet ("Start recce";
  * "Start installation" for a ready-to-install outlet on the Install / All tabs, matching the
  * Installation tab). The map is
  * loaded client-side only (`ssr:false`) since Leaflet needs `window`.
@@ -12,7 +13,8 @@
  * `readyToInstall`, so switching tabs never refetches. (It used to drain the whole fleet twice plus
  * every recce — ~67 sequential requests per load on a 13k-outlet tenant, which 429'd.) A refetch
  * happens only when: the radius chip changes, the rep presses locate / Retry, or the device moves
- * meaningfully from where the data was loaded — always debounced; a superseded request is aborted and
+ * meaningfully from where the data was loaded (max(200 m, 25% of the radius — or, for a truncated load,
+ * of the distance its nearest-N rows actually cover)) — always debounced; a superseded request is aborted and
  * its response ignored (stale-response guard).
  *
  * HONESTY: tab counts come from the server's pre-cap per-tab totals (the row cap can never make a tab
@@ -31,17 +33,17 @@ import {
   distanceMeters,
   fetchNearbySites,
   loadNearbyRadiusKm,
+  nearbyRefetchThresholdMeters,
   saveNearbyRadiusKm,
   NEARBY_DEFAULT_RADIUS_KM,
   NEARBY_RADIUS_OPTIONS_KM,
-  RECCE_TODO_PIN_COLOR,
-  READY_INSTALL_PIN_COLOR,
   type LatLng,
   type NearbyRadiusKm,
   type NearbySiteResult,
   type Site,
 } from '@/lib/field/sites';
 import { filterNearbySites, type NearbyFilter } from '@/lib/field/nearby-filter';
+import { nearbyLegend } from '@/lib/field/nearby-pins';
 
 const NearbyMap = dynamic(() => import('@/components/field/nearby-map'), {
   ssr: false,
@@ -69,8 +71,6 @@ const serverRadius = (): NearbyRadiusKm => NEARBY_DEFAULT_RADIUS_KM;
 
 /** Debounce before a nearby request fires — collapses chip taps / locate mashing into ONE request. */
 const NEARBY_FETCH_DEBOUNCE_MS = 400;
-/** The device must move at least this far (or 25% of the radius, if larger) to trigger a refetch. */
-const NEARBY_REFETCH_MIN_MOVE_M = 200;
 /** A watch fix less accurate than this never re-anchors the data (a wild jump would refetch junk). */
 const NEARBY_MAX_ANCHOR_ACCURACY_M = 500;
 /** GeolocationPositionError.PERMISSION_DENIED. */
@@ -125,6 +125,11 @@ export default function NearbyPage() {
   const anchorRef = useRef<Anchor | null>(null);
   const versionRef = useRef(0);
   const [good, setGood] = useState<Good | null>(null);
+  // The last good load, readable from the (mount-registered) geolocation callbacks.
+  const goodRef = useRef<Good | null>(null);
+  useEffect(() => {
+    goodRef.current = good;
+  }, [good]);
   const [failed, setFailed] = useState<{ key: string; error: string } | null>(null);
   // The request key the page currently WANTS; a response for any other key is stale and dropped.
   const wantedKeyRef = useRef<string | null>(null);
@@ -155,7 +160,14 @@ export default function NearbyPage() {
     }
     const acc = pos.coords.accuracy;
     if (typeof acc === 'number' && acc > NEARBY_MAX_ANCHOR_ACCURACY_M) return;
-    const threshold = Math.max(NEARBY_REFETCH_MIN_MOVE_M, radiusRef.current * 1000 * 0.25);
+    // max(200 m, 25% of the COVERED radius): a truncated / candidate-capped load only covers out to its
+    // farthest nearest-N outlet, so the threshold shrinks to that (else a rep could drive off the loaded
+    // area onto an empty map). Only the load for the CURRENT radius counts.
+    const g = goodRef.current;
+    const threshold = nearbyRefetchThresholdMeters(
+      radiusRef.current,
+      g && g.radiusKm === radiusRef.current ? g.data : null,
+    );
     if (distanceMeters(a, fix) >= threshold) moveAnchor(fix);
   };
 
@@ -380,8 +392,17 @@ export default function NearbyPage() {
           })}
         </div>
 
-        {/* Radius chips — how far around the rep to load (remembered per device). 44px tap targets. */}
-        <div role="group" aria-label="Search radius" className="flex gap-1.5">
+        {/* Radius chips — how far around the rep to load (remembered per device). 44px tap targets.
+            SIX chips must fit the overlay (left-4 right-16 → 280 px at 360 px, 295 px at 375 px): each
+            chip grows equally from a 44 px floor with 2 px side padding ("10 km" ≈ 34 px text + 6 px
+            padding/border = 40 px < 44), gap 2 px → minimum row 6×44 + 5×2 = 274 px. Fallback if a
+            larger font ever pushes past that: the row scrolls sideways (no wrap, hidden scrollbar)
+            instead of clipping a chip. */}
+        <div
+          role="group"
+          aria-label="Search radius"
+          className="flex gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        >
           {NEARBY_RADIUS_OPTIONS_KM.map((km) => {
             const active = radiusKm === km;
             return (
@@ -390,7 +411,7 @@ export default function NearbyPage() {
                 type="button"
                 aria-pressed={active}
                 onClick={() => pickRadius(km)}
-                className={`min-h-[44px] min-w-[44px] rounded-full border px-2.5 text-xs font-semibold shadow-sm transition-colors ${
+                className={`min-h-[44px] min-w-[44px] flex-1 shrink-0 whitespace-nowrap rounded-full border px-0.5 text-xs font-semibold shadow-sm transition-colors ${
                   active
                     ? 'border-[var(--brand-primary)] bg-[var(--brand-primary)] text-white'
                     : 'border-gray-200 bg-white/95 text-gray-700 active:bg-gray-100'
@@ -451,34 +472,14 @@ export default function NearbyPage() {
 
       {/* Legend — reflects the active filter so a filtered map's pins are named for their category. */}
       <div className="absolute left-4 bottom-4 z-[500] max-w-[calc(100%-2rem)] bg-white/95 backdrop-blur rounded-2xl shadow-lg border border-gray-100 px-3 py-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
-        {filter === 'all' && (
-          <>
-            <span className="flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: '#16a34a' }} />
-              Active
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: '#9ca3af' }} />
-              Inactive
-            </span>
-          </>
-        )}
-        {filter === 'recce' && (
-          <span className="flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: RECCE_TODO_PIN_COLOR }} />
-            Recce to do
+        {/* All = the 4 execution stages; Recce to do / Install = their single category. No
+            "Selected" swatch: the open pin keeps its hue and is enlarged + brand-red-outlined instead. */}
+        {nearbyLegend(filter).map((item) => (
+          <span key={item.key} data-testid={`legend-${item.key}`} className="flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: item.color }} aria-hidden />
+            {item.label}
           </span>
-        )}
-        {filter === 'install' && (
-          <span className="flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: READY_INSTALL_PIN_COLOR }} />
-            Ready to install
-          </span>
-        )}
-        <span className="flex items-center gap-1.5">
-          <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: '#E3000F' }} />
-          Selected
-        </span>
+        ))}
       </div>
 
       {/* The FIRST load failed (nothing to keep showing) → an honest retry, not a blank "0 outlets"

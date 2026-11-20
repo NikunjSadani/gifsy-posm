@@ -80,7 +80,7 @@ function nearbySite(id: string, extra: Record<string, unknown> = {}) {
   return {
     id, code: id, name: id, phone: null, lat: '19.0', lng: '72.8', town: null, rsCode: null, rsName: null,
     beatName: null, pincode: null, vendorId: 'v1', asmUserId: null, gsbAllowed: false, status: 'ACTIVE',
-    distanceMeters: 10, recceToDo: false, readyToInstall: false, ...extra,
+    distanceMeters: 10, recceToDo: false, readyToInstall: false, stage: 'RECCE_PENDING', ...extra,
   };
 }
 const okResult = (sites: unknown[], extra: Record<string, unknown> = {}) => ({
@@ -251,6 +251,66 @@ describe('Nearby — one nearby request feeds every tab', () => {
     expect(fetchNearbyMock).toHaveBeenCalledTimes(2);
   });
 
+  it('a TRUNCATED long-radius load refetches once the rep leaves the area it actually covers (not 25% of the full ring)', async () => {
+    window.localStorage.setItem('posm.nearby.radiusKm', '50');
+    withWatch();
+    // Nearest-3 (limit) all within 4 km of a 50 km ring; the rep's own ready outlet 40 km away must NOT
+    // stretch the coverage. Coverage = 4 km → threshold max(200 m, 1 km) = 1 km (vs 12.5 km before).
+    fetchNearbyMock.mockResolvedValue(okResult(
+      [
+        nearbySite('n1', { distanceMeters: 1000 }),
+        nearbySite('n2', { distanceMeters: 2000 }),
+        nearbySite('n3', { distanceMeters: 4000 }),
+        nearbySite('own', { distanceMeters: 40_000, readyToInstall: true }),
+      ],
+      { total: 9000, truncated: true, radiusKm: 50, limit: 3 },
+    ));
+    await mount();
+    await fix(0);
+    expect(fetchNearbyMock).toHaveBeenCalledTimes(1);
+    expect(fetchNearbyMock).toHaveBeenLastCalledWith({ lat: 19, lng: 72.8 }, 50);
+    // ~555 m → still inside the covered area → no request
+    act(() => watchers[0](pos(19.005, 72.8)));
+    await act(async () => { vi.advanceTimersByTime(DEBOUNCE); });
+    expect(fetchNearbyMock).toHaveBeenCalledTimes(1);
+    // ~1.1 km → past 25% of the 4 km covered → refetch (the old 12.5 km rule would not)
+    act(() => watchers[0](pos(19.01, 72.8)));
+    await act(async () => { vi.advanceTimersByTime(DEBOUNCE); });
+    expect(fetchNearbyMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('a COMPLETE (untruncated) long-radius load keeps the 25%-of-radius rule (no refetch churn)', async () => {
+    window.localStorage.setItem('posm.nearby.radiusKm', '50');
+    withWatch();
+    fetchNearbyMock.mockResolvedValue(okResult(
+      [nearbySite('n1', { distanceMeters: 1000 }), nearbySite('n2', { distanceMeters: 4000 })],
+      { truncated: false, radiusKm: 50, limit: 3 },
+    ));
+    await mount();
+    await fix(0);
+    // ~1.1 km (and ~5.5 km) are well under 12.5 km → no refetch
+    act(() => watchers[0](pos(19.01, 72.8)));
+    await act(async () => { vi.advanceTimersByTime(DEBOUNCE); });
+    act(() => watchers[0](pos(19.05, 72.8)));
+    await act(async () => { vi.advanceTimersByTime(DEBOUNCE); });
+    expect(fetchNearbyMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('the six radius chips keep ≥44 px targets and fit a 360 px phone (grow from a 44 px floor, no wrap, scroll fallback)', async () => {
+    await mount();
+    const group = screen.getByRole('group', { name: 'Search radius' });
+    const chips = Array.from(group.querySelectorAll('button'));
+    expect(chips.map((c) => c.textContent)).toEqual(['1 km', '2 km', '5 km', '10 km', '25 km', '50 km']);
+    expect(group.className).toContain('overflow-x-auto');
+    expect(group.className).toContain('gap-0.5');
+    for (const c of chips) {
+      expect(c.className).toContain('min-h-[44px]');
+      expect(c.className).toContain('min-w-[44px]');
+      expect(c.className).toContain('whitespace-nowrap');
+      expect(c.className).toContain('flex-1');
+    }
+  });
+
   it('a failed load (e.g. the friendly 429 line) shows Retry, which refetches once', async () => {
     fetchNearbyMock.mockResolvedValueOnce({ success: false, error: 'Too many requests right now — please wait a minute and try again.', status: 429 });
     await mount();
@@ -403,7 +463,7 @@ describe('Nearby — ring = loaded area, and fitting', () => {
 
   it('M3: radius chips are ≥ 44px tap targets', async () => {
     await mount();
-    for (const km of [1, 2, 5, 10]) {
+    for (const km of [1, 2, 5, 10, 25, 50]) {
       expect(screen.getByRole('button', { name: `${km} km` }).className).toMatch(/min-h-\[44px\]/);
     }
   });
@@ -456,6 +516,53 @@ describe('Nearby — honest per-tab counts, errors, and empty state', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Try 5 km' }));
     await act(async () => { vi.advanceTimersByTime(DEBOUNCE); });
     expect(fetchNearbyMock).toHaveBeenLastCalledWith({ lat: 19, lng: 72.8 }, 5);
+  });
+});
+
+// The legend: All = exactly the 4 execution stages (no Active / Inactive / Selected); the category
+// tabs keep their single category entry. Pin colours per stage are pinned in nearby-pins.test.ts.
+describe('Nearby — execution-stage legend', () => {
+  const legendTexts = () =>
+    Array.from(document.querySelectorAll('[data-testid^="legend-"]')).map((el) => el.textContent);
+
+  it('All tab shows exactly the 4 stage labels with the stage colours; no Active / Inactive / Selected', async () => {
+    fetchNearbyMock.mockResolvedValue(okResult([
+      nearbySite('a', { stage: 'RECCE_PENDING' }),
+      nearbySite('b', { stage: 'IN_REVIEW' }),
+      nearbySite('c', { stage: 'INSTALLATION_PENDING' }),
+      nearbySite('d', { stage: 'INSTALLED' }),
+    ]));
+    await mount();
+    await fix(0);
+    expect(legendTexts()).toEqual(['Recce pending', 'In review', 'Installation pending', 'Installed']);
+    expect(screen.queryByText('Active')).toBeNull();
+    expect(screen.queryByText('Inactive')).toBeNull();
+    expect(screen.queryByText('Selected')).toBeNull();
+    const swatch = (key: string) =>
+      (screen.getByTestId(`legend-${key}`).querySelector('span') as HTMLElement).style.backgroundColor;
+    expect(swatch('RECCE_PENDING')).toBe('rgb(245, 158, 11)');
+    expect(swatch('IN_REVIEW')).toBe('rgb(147, 51, 234)');
+    expect(swatch('INSTALLATION_PENDING')).toBe('rgb(21, 128, 61)');
+    expect(swatch('INSTALLED')).toBe('rgb(15, 23, 42)');
+    // The map gets each row's server stage (it colours the pin from it).
+    const props = mapProps.current as unknown as { sites: { id: string; stage: string }[]; filter: string };
+    expect(props.filter).toBe('all');
+    expect(props.sites.map((s) => [s.id, s.stage])).toEqual([
+      ['a', 'RECCE_PENDING'], ['b', 'IN_REVIEW'], ['c', 'INSTALLATION_PENDING'], ['d', 'INSTALLED'],
+    ]);
+  });
+
+  it('Recce-to-do and Install tabs keep their single category legend (unchanged colours), no Selected', async () => {
+    fetchNearbyMock.mockResolvedValue(okResult([nearbySite('a', { recceToDo: true }), nearbySite('b', { readyToInstall: true })]));
+    await mount();
+    await fix(0);
+    fireEvent.click(screen.getByRole('tab', { name: 'Recce to do' }));
+    expect(legendTexts()).toEqual(['Recce to do']);
+    expect((screen.getByTestId('legend-recce').querySelector('span') as HTMLElement).style.backgroundColor).toBe('rgb(217, 119, 6)');
+    fireEvent.click(screen.getByRole('tab', { name: 'Install' }));
+    expect(legendTexts()).toEqual(['Ready to install']);
+    expect((screen.getByTestId('legend-install').querySelector('span') as HTMLElement).style.backgroundColor).toBe('rgb(22, 163, 74)');
+    expect(screen.queryByText('Selected')).toBeNull();
   });
 });
 

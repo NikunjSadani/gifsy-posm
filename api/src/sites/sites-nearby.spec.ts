@@ -306,6 +306,70 @@ describe('SitesService.list — nearby (near + radiusKm)', () => {
     });
   });
 
+  it('each row carries its execution `stage` (4 buckets, multi-recce = outstanding work first) from the SAME batched recce read', async () => {
+    const r = fr;
+    const { prisma, recceFindMany } = makePrisma([
+      row('fresh', north(10)), row('ho-rejected', north(20)), row('asm-final', north(30)),
+      row('awaiting-asm', north(40)), row('awaiting-ho', north(50)), row('manual-ho', north(60)),
+      row('ready', north(70)), row('installed', north(80)), row('multi', north(90)), row('multi-installed', north(100)),
+      row('installed-in-review', north(110)), row('installed-old-rejected', north(120)),
+    ], [
+      r('ho-rejected', { status: 'REJECTED', hoReviewStatus: 'REJECTED' }),
+      r('asm-final', { status: 'REJECTED', hoReviewStatus: 'NONE' }),
+      r('awaiting-asm', { status: 'SUBMITTED', hoReviewStatus: 'NONE' }),
+      r('awaiting-ho', { status: 'APPROVED', hoReviewStatus: 'PENDING' }),
+      r('manual-ho', { recceMode: 'MANUAL', status: 'SUBMITTED', hoReviewStatus: 'PENDING' }),
+      // Ready for ANYONE's recce (stage is outlet-level; readyToInstall stays the caller's own).
+      r('ready', { status: 'APPROVED', hoReviewStatus: 'APPROVED', submittedById: 'someone-else' }),
+      r('installed', { status: 'APPROVED', hoReviewStatus: 'APPROVED', installation: { id: 'i1' } }),
+      // Unlimited manual recces: rejected app + manual in review + manual fully approved → outstanding
+      // work first = Installation pending.
+      r('multi', { status: 'REJECTED', hoReviewStatus: 'NONE' }),
+      r('multi', { recceMode: 'MANUAL', status: 'SUBMITTED', hoReviewStatus: 'PENDING' }),
+      r('multi', { recceMode: 'MANUAL', status: 'APPROVED', hoReviewStatus: 'APPROVED' }),
+      // Installed outlet + a newer approved-not-installed manual recce → Installation pending (matches
+      // the pin's "Start installation" action), not Installed.
+      r('multi-installed', { recceMode: 'MANUAL', status: 'APPROVED', hoReviewStatus: 'APPROVED' }),
+      r('multi-installed', { recceMode: 'MANUAL', status: 'APPROVED', hoReviewStatus: 'APPROVED', installation: { id: 'i2' } }),
+      // Installed + a manual recce awaiting HO → In review.
+      r('installed-in-review', { status: 'APPROVED', hoReviewStatus: 'APPROVED', installation: { id: 'i3' } }),
+      r('installed-in-review', { recceMode: 'MANUAL', status: 'SUBMITTED', hoReviewStatus: 'PENDING' }),
+      // Installed + an old rejected recce → still Installed (a rejection never overrides progress).
+      r('installed-old-rejected', { status: 'REJECTED', hoReviewStatus: 'NONE' }),
+      r('installed-old-rejected', { recceMode: 'MANUAL', status: 'APPROVED', hoReviewStatus: 'APPROVED', installation: { id: 'i4' } }),
+    ]);
+    const res: any = await new SitesService(prisma).list(user(), { near } as ListSitesDto);
+    expect(Object.fromEntries(res.sites.map((s: any) => [s.id, s.stage]))).toEqual({
+      fresh: 'RECCE_PENDING',
+      'ho-rejected': 'RECCE_PENDING',
+      'asm-final': 'RECCE_PENDING',
+      'awaiting-asm': 'IN_REVIEW',
+      'awaiting-ho': 'IN_REVIEW',
+      'manual-ho': 'IN_REVIEW',
+      ready: 'INSTALLATION_PENDING',
+      installed: 'INSTALLED',
+      multi: 'INSTALLATION_PENDING',
+      'multi-installed': 'INSTALLATION_PENDING',
+      'installed-in-review': 'IN_REVIEW',
+      'installed-old-rejected': 'INSTALLED',
+    });
+    // No extra query for the stage: still the caller's-own read + ONE batched flags read.
+    expect(recceFindMany).toHaveBeenCalledTimes(2);
+  });
+
+  it('stage is scoped: the flags/stage read is tenant-pinned and limited to the caller\'s scoped outlet ids — another fleet\'s outlet work never colours a pin', async () => {
+    // 'theirs' is NOT in the caller's scoped rows (another vendor's fleet), but has an installation.
+    const { prisma, recceFindMany } = makePrisma(
+      [row('mine', north(10))],
+      [fr('theirs', { status: 'APPROVED', hoReviewStatus: 'APPROVED', installation: { id: 'iX' }, submittedById: 'other-vendor-rep' })],
+    );
+    const res: any = await new SitesService(prisma).list(user(), { near } as ListSitesDto);
+    expect(res.sites.map((s: any) => [s.id, s.stage])).toEqual([['mine', 'RECCE_PENDING']]);
+    const flagsRead = recceFindMany.mock.calls.find((c: any[]) => !c[0].where.submittedById)![0];
+    expect(flagsRead.where.clientId).toBe('c1');
+    expect(flagsRead.where.siteId.in).toEqual(['mine']);
+  });
+
   it('radiusKm without near → 400', async () => {
     const { prisma } = makePrisma([]);
     await expect(new SitesService(prisma).list(user(), { radiusKm: 1 } as ListSitesDto))
@@ -356,8 +420,12 @@ describe('ListSitesDto — near / radiusKm validation (400s)', () => {
     expect(await errs({ near })).toContain('near');
   });
 
-  it.each(['0.05', '26', 'x', '-1'])('rejects radiusKm=%p', async (radiusKm) => {
+  it.each(['0.05', '51', 'x', '-1'])('rejects radiusKm=%p', async (radiusKm) => {
     expect(await errs({ near: '19,72', radiusKm })).toContain('radiusKm');
+  });
+
+  it.each(['25', '50'])('accepts the 25 / 50 km chips (radiusKm=%p)', async (radiusKm) => {
+    expect(await errs({ near: '19,72', radiusKm })).toEqual([]);
   });
 
   it('parseLatLngPair parses + range-checks', () => {

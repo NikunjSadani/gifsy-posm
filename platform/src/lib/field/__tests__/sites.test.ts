@@ -2,11 +2,31 @@ import { describe, it, expect } from 'vitest';
 import {
   siteCoords,
   directionsUrl,
-  statusPinColor,
   distanceMeters,
   formatDistance,
   rankByDistance,
+  nearbyRefetchThresholdMeters,
 } from '@/lib/field/sites';
+
+describe('nearbyRefetchThresholdMeters — max(200 m, 25% of the COVERED radius)', () => {
+  const rows = (...d: number[]) => d.map((distanceMeters) => ({ distanceMeters })) as never[];
+  it('untruncated (or no data) → 25% of the requested radius, floored at 200 m', () => {
+    expect(nearbyRefetchThresholdMeters(2, null)).toBe(500);
+    expect(nearbyRefetchThresholdMeters(0.5, null)).toBe(200);
+    expect(nearbyRefetchThresholdMeters(50, { sites: rows(1000, 4000), truncated: false, limit: 500 })).toBe(12_500);
+  });
+  it('truncated → 25% of the limit-th nearest row (extra far own-work rows never stretch it)', () => {
+    expect(nearbyRefetchThresholdMeters(50, { sites: rows(4000, 1000, 40_000, 2000), truncated: true, limit: 3 })).toBe(1000);
+  });
+  it('candidate-capped with fewer rows than the limit → 25% of the farthest row', () => {
+    expect(nearbyRefetchThresholdMeters(50, { sites: rows(1000, 8000), truncated: false, candidatesCapped: true, limit: 500 })).toBe(2000);
+  });
+  it('never exceeds the requested ring, and is floored at 200 m (empty / very dense)', () => {
+    expect(nearbyRefetchThresholdMeters(1, { sites: rows(5000), truncated: true, limit: 1 })).toBe(250);
+    expect(nearbyRefetchThresholdMeters(50, { sites: [], truncated: true, limit: 500 })).toBe(200);
+    expect(nearbyRefetchThresholdMeters(50, { sites: rows(100, 300), truncated: true, limit: 2 })).toBe(200);
+  });
+});
 
 describe('siteCoords — Decimal/string/number normalisation', () => {
   it('parses string lat/lng (Prisma Decimal JSON form) to numbers', () => {
@@ -32,13 +52,6 @@ describe('directionsUrl — free Google Maps deep-link', () => {
   });
   it('is null when the site has no geotag', () => {
     expect(directionsUrl({ lat: null, lng: null })).toBeNull();
-  });
-});
-
-describe('statusPinColor', () => {
-  it('is green for ACTIVE and gray for INACTIVE', () => {
-    expect(statusPinColor('ACTIVE')).toBe('#16a34a');
-    expect(statusPinColor('INACTIVE')).toBe('#9ca3af');
   });
 });
 
