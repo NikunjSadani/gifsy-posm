@@ -4,10 +4,22 @@
    into the on-screen grouped structure — groups rendered in a fixed canonical order, the order
    WITHIN each group preserved from the server, `excelOnly` columns dropped from the view, and the
    pinned identity columns flattened to the left. It no longer re-derives grouping from column-name
-   heuristics; it simply honors the contract.
+   heuristics; it simply honors the contract — except the SCREEN-ONLY lead order (2026-11-23): the
+   4 photo columns lead under "Photos", then Outlet Code + Outlet Name open "Outlet" (xlsx unchanged).
 ──────────────────────────────────────────────────────────────────────────────────────────────── */
 
 import type { Column, ColumnGroup } from './outlet-execution';
+
+/**
+ * SCREEN-ONLY lead columns (owner 2026-11-23; the .xlsx keeps the server's CURATED_COLUMNS order):
+ * the 4 photo columns first, in this order, under a leading "Photos" group header…
+ */
+export const SCREEN_LEAD_PHOTO_KEYS = ['el1RecceImage', 'el1InstallImage', 'el2RecceImage', 'el2InstallImage'] as const;
+/** …then Outlet Code + Outlet Name, which open the "Outlet" group (its other columns follow in server order). */
+export const SCREEN_LEAD_OUTLET_KEYS = ['outletCode', 'outletName'] as const;
+
+/** A display group: a server {@link ColumnGroup}, or the screen-only leading `photos` group. */
+export type DisplayGroup = ColumnGroup | 'photos';
 
 /** Canonical left→right order of the column groups. */
 export const GROUP_ORDER: ColumnGroup[] = [
@@ -22,7 +34,8 @@ export const GROUP_ORDER: ColumnGroup[] = [
 ];
 
 /** The header label shown for each group. */
-export const GROUP_LABELS: Record<ColumnGroup, string> = {
+export const GROUP_LABELS: Record<DisplayGroup, string> = {
+  photos: 'Photos',
   outlet: 'Outlet',
   location: 'Location',
   profile: 'Profile',
@@ -34,7 +47,7 @@ export const GROUP_LABELS: Record<ColumnGroup, string> = {
 };
 
 export interface OutletColumnGroup {
-  group: ColumnGroup;
+  group: DisplayGroup;
   label: string;
   /** True when every column in the group is pinned sticky-left (the identity group). */
   pinned: boolean;
@@ -57,19 +70,31 @@ export interface FlatColumn {
  *   - Empty groups are dropped.
  *   - A column with an unknown/future `group` value still appears (its group is appended after the
  *     known ones), so nothing is ever silently dropped from the view.
+ *   - SCREEN-ONLY lead order (owner 2026-11-23): the photo columns present ({@link SCREEN_LEAD_PHOTO_KEYS})
+ *     are pulled out of their groups into a leading "Photos" group, then Outlet Code + Outlet Name
+ *     open the "Outlet" group (emitted right after Photos); every other column keeps its place. Each
+ *     group stays one contiguous header span. Keys / cells / the xlsx are untouched.
  */
 export function groupOutletColumns(columns: Column[]): OutletColumnGroup[] {
   const visible = columns.filter((c) => !c.excelOnly);
+  const byKey = new Map(visible.map((c) => [c.key, c]));
+  const photos = SCREEN_LEAD_PHOTO_KEYS.map((k) => byKey.get(k)).filter((c): c is Column => !!c);
+  const leadOutlet = SCREEN_LEAD_OUTLET_KEYS.map((k) => byKey.get(k)).filter((c): c is Column => !!c);
+  const hoisted = new Set<string>([...photos, ...leadOutlet].map((c) => c.key));
 
-  const byGroup = new Map<ColumnGroup, Column[]>();
+  const byGroup = new Map<DisplayGroup, Column[]>();
+  if (photos.length) byGroup.set('photos', photos);
+  if (leadOutlet.length) byGroup.set('outlet', [...leadOutlet]);
   for (const c of visible) {
+    if (hoisted.has(c.key)) continue;
     const list = byGroup.get(c.group);
     if (list) list.push(c);
     else byGroup.set(c.group, [c]);
   }
 
-  const known = GROUP_ORDER.filter((g) => byGroup.has(g));
-  const unknown = [...byGroup.keys()].filter((g) => !GROUP_ORDER.includes(g));
+  const order: DisplayGroup[] = ['photos', ...GROUP_ORDER];
+  const known = order.filter((g) => byGroup.has(g));
+  const unknown = [...byGroup.keys()].filter((g) => !order.includes(g));
 
   return [...known, ...unknown].map((group) => {
     const cols = byGroup.get(group)!;

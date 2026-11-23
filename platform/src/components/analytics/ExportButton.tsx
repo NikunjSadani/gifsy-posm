@@ -1,7 +1,7 @@
 'use client';
 
 /**
- * Excel export trigger. Downloads the FULL outlet-execution report (the same 59-column report the
+ * Excel export trigger. Downloads the FULL outlet-execution report (the same 57-column report the
  * "Total outlets" drill-down produces) — role-scoped by the backend (admin → whole tenant, vendor-HO →
  * their fleet), so this one button and the drill-down export yield the same sheet. The file is fetched
  * from same-origin `/api/analytics/drilldown.xlsx?metric=total-outlets` (the edge proxy injects the

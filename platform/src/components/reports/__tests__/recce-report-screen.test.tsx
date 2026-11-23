@@ -223,8 +223,11 @@ describe('RecceReportScreen — click-to-sort (every non-photo column, server-si
     { key: 'pincode', label: 'Pincode', group: 'location' },
     { key: 'vendor', label: 'Vendor', group: 'location' },
     { key: 'recceStatus', label: 'Recce Status', group: 'profile' },
+    { key: 'recceDoneBy', label: 'Recce Done By', group: 'profile' },
     { key: 'el1Type', label: 'Element 1 Recce', group: 'element1' },
     { key: 'el1RecceDate', label: 'Element 1 Recce Date', group: 'element1' },
+    { key: 'installStatus', label: 'Installation Status', group: 'install' },
+    { key: 'installDoneBy', label: 'Installation Done By', group: 'install' },
     { key: 'el1InstallVar', label: 'Element 1 Installation Variation Distance', group: 'install' },
     { key: 'remarks', label: 'Remarks', group: 'overall' },
     { key: 'el1RecceImage', label: 'Element 1 Recce Image', group: 'element1' },
@@ -316,6 +319,36 @@ describe('RecceReportScreen — click-to-sort (every non-photo column, server-si
     await settled();
     expect(lastQuery()).toMatchObject({ page: 1, sortBy: 'region' });
     expect(lastQuery()).not.toHaveProperty('fresh');
+  }, 15000);
+
+  it('SCREEN order (2026-11-23): checkbox, then the 4 photos, Outlet Code, Outlet Name, then the rest; groups contiguous', async () => {
+    render(<RecceReportScreen />);
+    await screen.findByText('Page 1 of 3', undefined, { timeout: 5000 });
+    const [groupRow, colRow] = Array.from(document.querySelectorAll('thead tr'));
+    const colLabels = Array.from(colRow.querySelectorAll('th')).map((h) => h.textContent ?? '');
+    expect(colLabels.slice(0, 8)).toEqual([
+      'Element 1 Recce Image', 'Element 1 Install Image', 'Element 2 Recce Image', 'Element 2 Install Image',
+      'Outlet Code', 'Outlet Name', 'Region', 'Beat Name',
+    ]);
+    // Every column appears exactly once.
+    expect([...colLabels].sort()).toEqual(columns.map((c) => c.label).sort());
+    // Row 1: the PPT checkbox header first, then one contiguous span per group whose colSpans add up.
+    const groupThs = Array.from(groupRow.querySelectorAll('th'));
+    expect(groupThs[0]).toHaveAttribute('aria-label', 'Select for PPT export');
+    const spans = groupThs.slice(1).map((h) => [h.textContent, Number(h.getAttribute('colspan'))]);
+    expect(spans).toEqual([
+      ['Photos', 4], ['Outlet', 4], ['Location', 4], ['Profile', 2], ['Element 1', 2], ['Installation', 3], ['Overall', 1],
+    ]);
+    expect(spans.reduce((n, [, s]) => n + (s as number), 0)).toBe(colLabels.length);
+    // The rows still lead with the PPT checkbox, and Done-By columns are sortable + follow their status.
+    const firstRowCells = document.querySelector('tbody tr')!.querySelectorAll('td');
+    expect(firstRowCells[0].querySelector('input[type="checkbox"]')).not.toBeNull();
+    expect(colLabels.indexOf('Recce Done By')).toBe(colLabels.indexOf('Recce Status') + 1);
+    expect(colLabels.indexOf('Installation Done By')).toBe(colLabels.indexOf('Installation Status') + 1);
+    fireEvent.click(sortBtn('Installation Done By'));
+    await waitFor(() => expect(lastQuery()).toMatchObject({ page: 1, sortBy: 'installDoneBy', sortDir: 'asc' }));
+    expect(th('Installation Done By')).toHaveAttribute('aria-sort', 'ascending');
+    expect(screen.getByTestId('report-count')).toHaveTextContent('120 rows · 97 outlets');
   }, 15000);
 
   it('Beat Name / Address / Pincode render in server order within their groups and sort server-side', async () => {

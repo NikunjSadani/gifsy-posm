@@ -717,7 +717,7 @@ const streamToBuffer = (s: Readable): Promise<Buffer> =>
   });
 
 describe('ReportsService.outletExecution (full-layout contract)', () => {
-  it('returns the full 59-column contract and one row per recce with cells', async () => {
+  it('returns the full 57-column contract and one row per recce with cells', async () => {
     const { service, fns } = makeService();
     fns.site.findMany = fakeSiteFindMany([sampleSite()]);
 
@@ -729,9 +729,14 @@ describe('ReportsService.outletExecution (full-layout contract)', () => {
     expect(res.page).toBe(1);
     // New outlet-master + per-element + install + remark columns are all present.
     const keys = res.columns.map((c) => c.key);
-    for (const k of ['region', 'asmId', 'nameToPrint', 'el1RecceId', 'el1RecceImage', 'installStatus', 'directInstall', 'remarks']) {
+    for (const k of ['region', 'asmId', 'nameToPrint', 'recceDoneBy', 'el1RecceImage', 'installStatus', 'installDoneBy', 'directInstall', 'remarks']) {
       expect(keys).toContain(k);
     }
+    for (const k of ['el1RecceId', 'el2RecceId', 'el1InstallId', 'el2InstallId']) expect(keys).not.toContain(k);
+    expect(res.columns).toHaveLength(57);
+    // "Recce Done By" = the recce submitter's vendor employee ID; not installed → Installation Done By blank.
+    expect(res.rows[0].cells.recceDoneBy).toEqual({ t: 'text', v: 'P100' });
+    expect(res.rows[0].cells.installDoneBy).toEqual({ t: 'empty' });
 
     // One recce → one row; the recce photo cell carries key + viewPath + geotag.
     expect(res.rows).toHaveLength(1);
@@ -750,6 +755,9 @@ describe('ReportsService.outletExecution (full-layout contract)', () => {
     const call = includeCalls(fns)[0];
     expect(call.include).toBeDefined();
     expect(call.select).toBeUndefined(); // include ⇒ ALL Site scalars (beatName/address/pincode) load
+    // The display include loads BOTH submitters' promoterCode + name (Done-By columns + name fallback).
+    expect(call.include.recces.include.submittedBy).toEqual({ select: { promoterCode: true, name: true } });
+    expect(call.include.recces.include.installation.include.submittedBy).toEqual({ select: { promoterCode: true, name: true } });
   });
 
   it('keeps tenant scope + text filters on the Site query (unchanged)', async () => {
@@ -793,7 +801,7 @@ describe('ReportsService.outletExecutionXlsxStream', () => {
     expect(Object.values(ws).some((c) => c && typeof c === 'object' && 'f' in (c as object))).toBe(false);
   });
 
-  it('writes the full 59-column headers IN ORDER and renders the recce photo cell as a hyperlink', async () => {
+  it('writes the full 57-column headers IN ORDER and renders the recce photo cell as a hyperlink', async () => {
     const { service, fns } = makeService();
     // One batch then exhausted (1 site < the 1000-batch size ends the stream).
     fns.site.findMany.mockResolvedValueOnce([sampleSite()]).mockResolvedValue([]);
@@ -808,6 +816,18 @@ describe('ReportsService.outletExecutionXlsxStream', () => {
     expect(header).toEqual(CURATED_COLUMNS.map((c) => c.label));
     expect(header).toContain('ASM Approved By');
     expect(header).toContain('Element 1 Recce Image');
+    expect(header).toHaveLength(57);
+    // Excel order is UNCHANGED apart from the swap: the Done-By columns follow their status columns,
+    // and the per-element ID columns are gone.
+    expect(header.slice(header.indexOf('Recce Status'), header.indexOf('Recce Status') + 3)).toEqual([
+      'Recce Status', 'Recce Done By', 'Element 1 Recce',
+    ]);
+    expect(header.slice(header.indexOf('Installation Status'), header.indexOf('Installation Status') + 3)).toEqual([
+      'Installation Status', 'Installation Done By', 'Element 1 Installation Date',
+    ]);
+    for (const gone of ['Element 1 Recce ID', 'Element 2 Recce ID', 'Element 1 Installation ID', 'Element 2 Installation ID']) {
+      expect(header).not.toContain(gone);
+    }
 
     const dataRow = aoa[1];
     // The photo cell rendered as hyperlink TEXT (never "[object Object]"), with the geotag inline.
@@ -820,6 +840,7 @@ describe('ReportsService.outletExecutionXlsxStream', () => {
     // Approval-trail values are present in the Excel row.
     expect(dataRow[header.indexOf('ASM Approved By')]).toBe('Asha ASM');
     expect(dataRow[header.indexOf('HO Approval By')]).toBe('Hari HO');
+    expect(dataRow[header.indexOf('Recce Done By')]).toBe('P100');
   });
 
   it('with no origin, the photo hyperlink target DEGRADES to the relative backend view-path', async () => {
@@ -1246,7 +1267,7 @@ describe('ReportsService.outletExecution (installation columns in the full layou
     fns.site.findMany = fakeSiteFindMany([installedSampleSite()]);
 
     const res = await service.outletExecution(admin(), { mode: 'installed' });
-    // Same 59-column contract regardless of mode.
+    // Same 57-column contract regardless of mode.
     expect(res.columns).toBe(CURATED_COLUMNS);
 
     // Installed mode restricts to outlets with an installed recce; the single full include loads the
@@ -1261,7 +1282,8 @@ describe('ReportsService.outletExecution (installation columns in the full layou
     const { cells } = res.rows[0];
     expect(cells.installStatus).toEqual({ t: 'status', v: 'Installed', tone: 'approved' });
     expect(cells.el1InstallImage).toEqual({ t: 'photo', key: 'i1', viewPath: '/v1/media/view?key=i1', lat: 19.2402, lng: 73.1302 });
-    expect(cells.el1InstallId).toEqual({ t: 'text', v: 'ip1' });
+    expect(cells.installDoneBy).toEqual({ t: 'text', v: 'INST9' }); // the installer's employee ID
+    expect(cells.el1InstallId).toBeUndefined(); // internal row-id column removed
     expect(cells.el1InstallVar).toEqual({ t: 'text', v: '3.2 m' });
     expect(cells.auditStatus).toEqual({ t: 'status', v: 'Audit Completed', tone: 'approved' });
     expect(cells.auditApprovalBy).toEqual({ t: 'text', v: 'Auditor A' });
@@ -1477,7 +1499,9 @@ describe('Recce Report click-to-sort (whitelist + outlet-level DB orderBy, serve
   it('DTO: accepts every non-photo column + asc/desc; rejects a photo column, raw field and bad dir (400)', async () => {
     const errs = (o: object) => validate(plainToInstance(ListOutletReportDto, o));
     for (const k of REPORT_SORT_KEYS) expect(await errs({ sortBy: k, sortDir: 'desc' })).toHaveLength(0);
-    for (const bad of [...PHOTO_COLUMN_KEYS, 'code', 'createdAt', 'id', 'vendor.name', '__proto__', 'constructor']) {
+    // The removed per-element row-id columns (replaced 2026-11-23 by the Done-By columns) are 400 too.
+    const removed = ['el1RecceId', 'el2RecceId', 'el1InstallId', 'el2InstallId'];
+    for (const bad of [...PHOTO_COLUMN_KEYS, ...removed, 'code', 'createdAt', 'id', 'vendor.name', '__proto__', 'constructor']) {
       const e = await errs({ sortBy: bad });
       expect(e).toHaveLength(1);
       expect(e[0].property).toBe('sortBy');
@@ -1594,10 +1618,12 @@ describe('Recce Report click-to-sort (whitelist + outlet-level DB orderBy, serve
 // Row paging + click-to-sort on EVERY non-photo column (owner decision 2026-11-23: "page by recce row")
 // ─────────────────────────────────────────────────────────────────────────────
 describe('Recce Report — row paging + per-row column sort', () => {
-  /** A recce with its own element id (slot 1) — override anything. */
+  /** A recce with its own element id (slot 1) and a submitter whose employee ID = the recce id (so the
+   *  xlsx "Recce Done By" column identifies the row) — override anything. */
   const rec = (id: string, over: Partial<RepRecce> = {}): RepRecce => ({
     ...sampleRecce(),
     id,
+    submittedBy: { promoterCode: id, name: `Rep ${id}` },
     posms: sampleRecce().posms.map((p) => ({ ...p, id: `${id}-p1` })),
     ...over,
   });
@@ -1606,13 +1632,15 @@ describe('Recce Report — row paging + per-row column sort', () => {
   const site = (id: string, code: string, recces: RepRecce[]): RepSite => ({ ...sampleSite(), id, code, recces });
   const ids = (rows: { id: string }[]) => rows.map((r) => r.id);
   const xlsxRowIds = async (service: ReportsService, q: object, opts: object = {}): Promise<string[]> => {
-    // The xlsx has no row-id column; Element 1 Recce ID (= `<recceId>-p1` here) / Outlet Code identify rows.
+    // The xlsx has no row-id column; Recce Done By (= the recce id here, see `rec`) / Outlet Code identify rows.
     const buf = await streamToBuffer(service.outletExecutionXlsxStream(admin(), q as never, opts));
     const aoa = XLSX.utils.sheet_to_json<string[]>(XLSX.read(buf, { type: 'buffer' }).Sheets[
       (q as any).mode === 'installed' ? 'Installation Report' : 'Recce Report'
     ], { header: 1, defval: '' });
     const h = aoa[0];
-    return aoa.slice(1).map((r) => (r[h.indexOf('Element 1 Recce ID')] ? String(r[h.indexOf('Element 1 Recce ID')]).replace(/-p1$/, '') : `site-${r[h.indexOf('Outlet Code')]}`));
+    const by = h.indexOf('Recce Done By');
+    expect(by).toBeGreaterThan(-1);
+    return aoa.slice(1).map((r) => (r[by] ? String(r[by]) : `site-${r[h.indexOf('Outlet Code')]}`));
   };
 
   // Outlet A1 has 3 recces (app + 2 manual), B1 one, C1 none (→ a "Not started" row in `all`).
@@ -1760,6 +1788,57 @@ describe('Recce Report — row paging + per-row column sort', () => {
     ]);
     const res = await service.outletExecution(admin(), { sortBy: 'asmApprovedBy', sortDir: dir });
     expect(ids(res.rows)).toEqual(expected);
+  });
+
+  it.each([
+    ['asc', ['nameOnly', 'c1', 'c2', 'nobody']], // "Raj (no employee ID)" < "VE-100" < "VE-200"
+    ['desc', ['c2', 'c1', 'nameOnly', 'nobody']],
+  ] as const)('DONE-BY column (Recce Done By) %s: by the employee ID / "<name> (no employee ID)" shown; no submitter LAST', async (dir, expected) => {
+    const { service, fns } = makeService();
+    fns.site.findMany = fakeSiteFindMany([
+      site('s1', 'A', [rec('c2', { submittedBy: { promoterCode: 'VE-200', name: 'Zed' } })]),
+      site('s2', 'B', [rec('nobody', { submittedBy: null })]),
+      site('s3', 'C', [rec('c1', { submittedBy: { promoterCode: 'VE-100', name: 'Amy' } })]),
+      site('s4', 'D', [rec('nameOnly', { submittedBy: { promoterCode: null, name: 'Raj' } })]),
+    ]);
+    const res = await service.outletExecution(admin(), { sortBy: 'recceDoneBy', sortDir: dir });
+    expect(ids(res.rows)).toEqual(expected);
+    expect(res.rows.find((r) => r.id === 'nameOnly')!.cells.recceDoneBy).toEqual({ t: 'text', v: 'Raj (no employee ID)' });
+  });
+
+  it.each([
+    ['asc', ['i1', 'i2', 'none']],
+    ['desc', ['i2', 'i1', 'none']],
+  ] as const)('DONE-BY column (Installation Done By) %s: installer employee ID; not installed LAST', async (dir, expected) => {
+    const { service, fns } = makeService();
+    const installedBy = (id: string, code: string, promoterCode: string | null) => {
+      const r = rec(id);
+      if (promoterCode !== null) r.installation = { status: 'SUBMITTED', submittedBy: { promoterCode, name: 'X' } };
+      return site(`s-${id}`, code, [r]);
+    };
+    fns.site.findMany = fakeSiteFindMany([installedBy('i2', 'A', 'INST-9'), installedBy('none', 'B', null), installedBy('i1', 'C', 'INST-1')]);
+    const res = await service.outletExecution(admin(), { sortBy: 'installDoneBy', sortDir: dir });
+    expect(ids(res.rows)).toEqual(expected);
+    expect(res.rows.find((r) => r.id === 'none')!.cells.installDoneBy).toEqual({ t: 'empty' });
+  });
+
+  it('Done-By sort: the key pass loads the SAME submitter fields the display include does (sort == display)', async () => {
+    for (const sortBy of ['recceDoneBy', 'installDoneBy']) {
+      const { service, fns } = makeService();
+      fns.site.findMany = fakeSiteFindMany(statusSites());
+      await service.outletExecution(admin(), { sortBy });
+      const ks = fns.site.findMany.mock.calls[0][0].select.recces.select;
+      const inc = includeCalls(fns)[0].include.recces.include;
+      expect(ks.submittedBy).toEqual(inc.submittedBy);
+      expect(ks.installation.select.submittedBy).toEqual(inc.installation.include.submittedBy);
+      expect(ks.submittedBy).toEqual({ select: { promoterCode: true, name: true } });
+      expect(ks.posms).toBeUndefined(); // still LIGHT
+    }
+    // Other per-row sorts do not load the submitters.
+    const { service, fns } = makeService();
+    fns.site.findMany = fakeSiteFindMany(statusSites());
+    await service.outletExecution(admin(), { sortBy: 'recceStatus' });
+    expect(fns.site.findMany.mock.calls[0][0].select.recces.select.submittedBy).toBeUndefined();
   });
 
   it('per-row sort pages exactly: page boundaries slice the sorted rows, totals = all rows', async () => {
@@ -2027,9 +2106,11 @@ describe('ReportsService.outletExecutionXlsxStream (installation columns)', () =
     const aoa = XLSX.utils.sheet_to_json<string[]>(ws, { header: 1 });
     const header = aoa[0];
 
-    for (const label of ['Installation Status', 'Element 1 Installation ID', 'Element 1 Install Image', 'Audit Status', 'Audit Approval By', 'Install HO Approval By', 'Direct Installation']) {
+    for (const label of ['Installation Status', 'Installation Done By', 'Element 1 Install Image', 'Audit Status', 'Audit Approval By', 'Install HO Approval By', 'Direct Installation']) {
       expect(header).toContain(label);
     }
+    expect(header).not.toContain('Element 1 Installation ID');
+    expect(aoa[1][header.indexOf('Installation Done By')]).toBe('INST9');
     const instImgCol = header.indexOf('Element 1 Install Image');
     const addr = XLSX.utils.encode_cell({ r: 1, c: instImgCol });
     expect((ws[addr] as XLSX.CellObject).l?.Target).toBe('https://app.kwality.in/api/media/view?key=i1');

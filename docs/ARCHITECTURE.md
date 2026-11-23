@@ -430,8 +430,19 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
 - **`reports`** (floor admin): `GET/PUT /reports/config`, `GET /reports/preview`, `POST /reports/send-now`
   (throttled); digest "Recces rejected" = ASM rejections by `reviewedAt` + HO rejections by `hoReviewedAt`;
   Outlet Execution Report `GET /reports/outlet-execution(.xlsx/.pptx)` widened to VENDOR_HO
-  (fleet-confined). ONE fixed 59-column layout (`CURATED_COLUMNS`; Beat Name / Address / Pincode from
-  `Site.beatName/address/pincode` added 2026-11-18 after Name to be Printed / Outlet Status). Its `mode` (screen toggle **All | Recce | Installed**, default/omitted = `all`;
+  (fleet-confined). ONE fixed 57-column layout (`CURATED_COLUMNS`; Beat Name / Address / Pincode from
+  `Site.beatName/address/pincode` added 2026-11-18 after Name to be Printed / Outlet Status; 2026-11-23
+  the 4 per-element Recce/Installation ID columns (internal row ids) were REMOVED and replaced by
+  **Recce Done By** (after Recce Status) + **Installation Done By** (after Installation Status, blank
+  when not installed) = the submitter's `User.promoterCode` via `Recce.submittedBy` /
+  `Installation.submittedBy`, or `<name> (no employee ID)` when the user has none; both sortable, the
+  sort-key select loads the same `{promoterCode,name}` as the display include). "Done By" = the
+  ORIGINAL submitter: a re-captured (resubmitted) recce keeps `submittedById` (the re-capturer is only
+  in the audit log). ⚠️ If an admin re-assigns an outlet to another vendor, that vendor's HO sees the
+  previous vendor's employee codes on the outlet's older recces (scoping is by the outlet's CURRENT
+  vendor — the same already applies to its photos). The SCREEN (not the
+  xlsx) shows the 4 photo columns first (E1 recce, E1 install, E2 recce, E2 install, under a "Photos"
+  group), then Outlet Code + Outlet Name opening "Outlet", then the rest (`platform/src/lib/reports/outlet-columns.ts`). Its `mode` (screen toggle **All | Recce | Installed**, default/omitted = `all`;
   unknown → 400) narrows the Site `where`: `all` = every outlet incl. a
   "Not started" row; `recce` = outlets with ≥1 recce (`recces.some`), recce rows only; `installed` =
   outlets with ≥1 installed recce, installed recce rows only (+ before/after PPT slide; `all`/`recce` =

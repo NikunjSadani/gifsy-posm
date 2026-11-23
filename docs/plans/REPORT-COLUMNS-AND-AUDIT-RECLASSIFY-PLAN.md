@@ -112,6 +112,11 @@ Header text is taken from the spec; `(NEW)` = not produced today. Per-element ph
 > **Pincode** (after "Outlet Status") — so the live layout is **59 columns**. The table above and the
 > "56" references below are the original 2026-11-06 plan and are left as history; the source of truth
 > for the current order is `CURATED_COLUMNS` in `api/src/reports/outlet-execution.helper.ts`.
+>
+> **Update 2026-11-23:** the 4 per-element **Recce ID / Installation ID** columns (internal row ids — the
+> owner meant WHO did it) were removed and replaced by **Recce Done By** (after "Recce Status") and
+> **Installation Done By** (after "Installation Status") = the submitter's vendor employee ID
+> (`User.promoterCode`; `<name> (no employee ID)` when absent) → the live layout is **57 columns**.
 
 ---
 

@@ -120,6 +120,74 @@ describe('groupOutletColumns — installed variant (the `install` group)', () =>
   });
 });
 
+describe('groupOutletColumns — SCREEN-ONLY lead order (photos, then Outlet Code + Name; 2026-11-23)', () => {
+  /** The real server contract's shape (CURATED_COLUMNS excerpt, in server/xlsx order; nothing pinned). */
+  const REAL: Column[] = [
+    { key: 'region', label: 'Region', group: 'outlet' },
+    { key: 'state', label: 'State', group: 'outlet' },
+    { key: 'outletCode', label: 'Outlet Code', group: 'outlet' },
+    { key: 'outletName', label: 'Outlet Name', group: 'outlet' },
+    { key: 'beatName', label: 'Beat Name', group: 'outlet' },
+    { key: 'outletStatus', label: 'Outlet Status', group: 'location' },
+    { key: 'source', label: 'Source', group: 'profile' },
+    { key: 'recceStatus', label: 'Recce Status', group: 'profile' },
+    { key: 'recceDoneBy', label: 'Recce Done By', group: 'profile' },
+    { key: 'el1Type', label: 'Element 1 Recce', group: 'element1' },
+    { key: 'el2Type', label: 'Element 2 Recce', group: 'element2' },
+    { key: 'installStatus', label: 'Installation Status', group: 'install' },
+    { key: 'installDoneBy', label: 'Installation Done By', group: 'install' },
+    { key: 'asmApprovedBy', label: 'ASM Approved By', group: 'audit' },
+    { key: 'remarks', label: 'Remarks', group: 'overall' },
+    { key: 'el1RecceImage', label: 'Element 1 Recce Image', group: 'element1' },
+    { key: 'el2RecceImage', label: 'Element 2 Recce Image', group: 'element2' },
+    { key: 'el1InstallImage', label: 'Element 1 Install Image', group: 'install' },
+    { key: 'el2InstallImage', label: 'Element 2 Install Image', group: 'install' },
+  ];
+  const serverOrder = REAL.map((c) => c.key);
+  const groups = groupOutletColumns(REAL);
+  const order = displayOrder(groups);
+
+  it('leads with the 4 photos (E1 recce, E1 install, E2 recce, E2 install), then Outlet Code, Outlet Name', () => {
+    expect(order.slice(0, 6)).toEqual([
+      'el1RecceImage', 'el1InstallImage', 'el2RecceImage', 'el2InstallImage', 'outletCode', 'outletName',
+    ]);
+  });
+
+  it('every remaining column keeps its existing (group-ordered, server-within-group) order', () => {
+    expect(order.slice(6)).toEqual([
+      'region', 'state', 'beatName', 'outletStatus', 'source', 'recceStatus', 'recceDoneBy',
+      'el1Type', 'el2Type', 'installStatus', 'installDoneBy', 'remarks', 'asmApprovedBy',
+    ]);
+    expect([...order].sort()).toEqual([...serverOrder].sort()); // nothing dropped / duplicated
+  });
+
+  it('the grouped header stays contiguous: a leading "Photos" group, then "Outlet" opening with code + name', () => {
+    expect(groups.map((g) => g.label)).toEqual([
+      'Photos', 'Outlet', 'Location', 'Profile', 'Element 1', 'Element 2', 'Installation', 'Overall', 'Audit trail',
+    ]);
+    expect(groups[0].columns.map((c) => c.key)).toEqual(['el1RecceImage', 'el1InstallImage', 'el2RecceImage', 'el2InstallImage']);
+    expect(groups[1].columns.map((c) => c.key)).toEqual(['outletCode', 'outletName', 'region', 'state', 'beatName']);
+    // Each group label appears exactly once (no split group).
+    expect(new Set(groups.map((g) => g.group)).size).toBe(groups.length);
+    // Group boundaries: the first Outlet column after Photos starts a new group.
+    const flat = flatColumns(groups);
+    expect(flat[0].groupStart).toBe(false);
+    expect(flat[4].column.key).toBe('outletCode');
+    expect(flat[4].groupStart).toBe(true);
+    expect(flat.every((c) => c.pinIndex === -1)).toBe(true); // the real contract pins nothing
+  });
+
+  it('is display-only: the input (the xlsx/server order) is not mutated', () => {
+    expect(REAL.map((c) => c.key)).toEqual(serverOrder);
+  });
+
+  it('with no photo columns present, no empty "Photos" group is emitted', () => {
+    const g = groupOutletColumns(REAL.filter((c) => !c.key.endsWith('Image')));
+    expect(g[0].group).toBe('outlet');
+    expect(g.find((x) => x.group === 'photos')).toBeUndefined();
+  });
+});
+
 describe('flatColumns', () => {
   const flat = flatColumns(groupOutletColumns(SPEC_COLUMNS));
 

@@ -98,20 +98,24 @@ function pptxDecoders() {
 }
 
 /**
- * The ONE Prisma include that feeds the full 59-column Outlet Execution Report row builder (column
+ * The ONE Prisma include that feeds the full 57-column Outlet Execution Report row builder (column
  * overhaul 2026-11-06 — the report is always the full layout now, so there is a single include for
  * both modes). ONE ROW PER RECCE: load ALL of the outlet's recces (1 app + N manual). A Site
  * `findMany` with this `include` returns ALL Site scalars (region/state/cluster/asmIdCode/lat/lng/
  * createdAt/rsCode/rsName/status/beatName/address/pincode/…) so the outlet-master columns need no explicit select. `include`
  * (not `select`) on the recce returns ALL Recce scalars — recceMode, status, hoReviewStatus,
  * observedOutletName, capturedAt/receivedAt, the ASM/HO approval stamps + rejection reasons — so the
- * RepRecce fields flow through. Loaded explicitly: the USER relations (submittedBy promoterCode,
+ * RepRecce fields flow through. Loaded explicitly: the USER relations (submittedBy promoterCode + name,
  * approvedBy + hoReviewedBy names), each ReccePosm's `posmType` (name + measurement) and its 1:1
  * InstallPosm (all scalars — id, photo, capture geo, distanceFromRecce), and the installation (all
  * scalars — status, dates, isDirect, hoReviewStatus, rejection reasons — plus the installer / auditor
  * / HO-reviewer user relations). Recces are ordered app-first then manual oldest-first for a stable,
  * page-safe row order.
  */
+/** The recce / installation SUBMITTER fields the "… Done By" columns read (see doneByLabel) — shared
+ *  by the display include AND the row sort-key select so a sort can never differ from the display. */
+const SUBMITTER_SELECT = { select: { promoterCode: true, name: true } } as const;
+
 const OUTLET_REPORT_INCLUDE = {
   // The servicing vendor's name feeds the "Vendor" report column (the vendorId filter targets this
   // relation) — select only `name`, never the whole Vendor row.
@@ -119,7 +123,9 @@ const OUTLET_REPORT_INCLUDE = {
   recces: {
     orderBy: [{ recceMode: 'asc' }, { receivedAt: 'asc' }, { id: 'asc' }],
     include: {
-      submittedBy: { select: { promoterCode: true } },
+      // "Recce Done By" = promoterCode (name feeds the "<name> (no employee ID)" fallback). MUST
+      // mirror rowSortSelect's SUBMITTER select so the sort order == what is displayed.
+      submittedBy: SUBMITTER_SELECT,
       approvedBy: { select: { name: true } },
       hoReviewedBy: { select: { name: true } },
       // `include` returns ALL ReccePosm scalars (id + markup JSON included); posmType carries the
@@ -135,7 +141,7 @@ const OUTLET_REPORT_INCLUDE = {
       // hoReviewStatus, hoReviewedAt, rejection reasons); only the USER relations are explicit.
       installation: {
         include: {
-          submittedBy: { select: { promoterCode: true } },
+          submittedBy: SUBMITTER_SELECT, // "Installation Done By"
           auditedBy: { select: { name: true } },
           hoReviewedBy: { select: { name: true } },
         },
@@ -144,7 +150,7 @@ const OUTLET_REPORT_INCLUDE = {
   },
 } satisfies Prisma.SiteInclude;
 
-/** The report include — the single full include (both modes load everything the 59-column layout
+/** The report include — the single full include (both modes load everything the 57-column layout
  *  needs; `mode` only drives the row filter in the helper). */
 function outletReportInclude(_mode: ReportMode): Prisma.SiteInclude {
   return OUTLET_REPORT_INCLUDE;
@@ -250,6 +256,7 @@ function rowSortSelect(sortBy: string) {
         hoRejectionReasonCode: true,
         hoRejectionReason: true,
         ...(needs.users ? { approvedBy: userName, hoReviewedBy: userName } : {}),
+        ...(needs.submitters ? { submittedBy: SUBMITTER_SELECT } : {}),
         ...(needs.posms
           ? {
               posms: {
@@ -283,6 +290,7 @@ function rowSortSelect(sortBy: string) {
                 // to promoterCode, so loading more here would sort by a value the screen never shows.
                 { auditedBy: userName, hoReviewedBy: userName }
               : {}),
+            ...(needs.submitters ? { submittedBy: SUBMITTER_SELECT } : {}),
           },
         },
       },

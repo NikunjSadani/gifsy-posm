@@ -42,7 +42,8 @@ const EL1_CAPTURED = '2026-09-01T05:30:00Z'; // 11:00 IST
 const EL2_CAPTURED = '2026-09-02T06:30:00Z'; // 12:00 IST next day
 const EL1_INSTALL_CAPTURED = '2026-09-05T05:30:00Z';
 
-// ── The exact 59-column contract (owner's Book3 spec §2 + Beat/Address/Pincode), in order ───────
+// ── The exact 57-column contract (owner's Book3 spec §2 + Beat/Address/Pincode; the 4 per-element
+//    Recce/Installation ID columns replaced by Recce Done By + Installation Done By 2026-11-23), in order ──
 
 const EXPECTED_HEADERS = [
   'Region',
@@ -64,25 +65,23 @@ const EXPECTED_HEADERS = [
   'Vendor',
   'Source',
   'Recce Status',
+  'Recce Done By',
   'Element 1 Recce',
   'Element 1 Dimm (LXH) / Unit',
   'Element 1 Total Dimm(sqft)/unit',
   'Element 1 Recce Date',
   'Element 1 Recce Lat Long',
-  'Element 1 Recce ID',
   'Element 2 Recce',
   'Element 2 Dimm (LXH) / Unit',
   'Element 2 Total Dimm(sqft)/unit',
   'Element 2 Recce Date',
   'Element 2 Recce Lat Long',
-  'Element 2 Recce ID',
   'Installation Status',
+  'Installation Done By',
   'Element 1 Installation Date',
   'Element 1 Installation Lat Long',
-  'Element 1 Installation ID',
   'Element 2 Installation Date',
   'Element 2 Installation Lat Long',
-  'Element 2 Installation ID',
   'Element 1 Recce Variation Distance',
   'Element 2 Recce Variation Distance',
   'Element 1 Installation Variation Distance',
@@ -106,7 +105,7 @@ const EXPECTED_HEADERS = [
   'Element 2 Install Image',
 ];
 
-describe('CURATED_COLUMNS — the 59-column Outlet Execution contract', () => {
+describe('CURATED_COLUMNS — the 57-column Outlet Execution contract', () => {
   it('lists the headers in EXACTLY the contract order', () => {
     expect(CURATED_COLUMNS.map((c) => c.label)).toEqual(EXPECTED_HEADERS);
   });
@@ -133,9 +132,33 @@ describe('CURATED_COLUMNS — the 59-column Outlet Execution contract', () => {
     }
   });
 
-  it('has 59 columns, none pinned, none excel-only (the full layout renders everywhere)', () => {
-    expect(CURATED_COLUMNS).toHaveLength(59);
+  it('has 57 columns, none pinned, none excel-only (the full layout renders everywhere)', () => {
+    expect(CURATED_COLUMNS).toHaveLength(57);
     expect(CURATED_COLUMNS.every((c) => !c.pinned && !c.excelOnly)).toBe(true);
+  });
+
+  it('"Recce Done By" sits right after Recce Status, "Installation Done By" right after Installation Status (2026-11-23)', () => {
+    const keys = CURATED_COLUMNS.map((c) => c.key);
+    expect(keys[keys.indexOf('recceStatus') + 1]).toBe('recceDoneBy');
+    expect(keys[keys.indexOf('installStatus') + 1]).toBe('installDoneBy');
+    const byKey = Object.fromEntries(CURATED_COLUMNS.map((c) => [c.key, c]));
+    expect(byKey.recceDoneBy).toMatchObject({ label: 'Recce Done By', group: 'profile' });
+    expect(byKey.installDoneBy).toMatchObject({ label: 'Installation Done By', group: 'install' });
+    // The 4 internal-row-id columns are gone (and so no longer sortable).
+    for (const k of ['el1RecceId', 'el2RecceId', 'el1InstallId', 'el2InstallId']) {
+      expect(keys).not.toContain(k);
+      expect(REPORT_SORT_KEYS).not.toContain(k);
+    }
+    expect(REPORT_SORT_KEYS).toEqual(expect.arrayContaining(['recceDoneBy', 'installDoneBy']));
+  });
+
+  it('the Done-By columns land inside a contiguous run of their group (grouped header never splits)', () => {
+    const groups = CURATED_COLUMNS.map((c) => c.group);
+    const i = groups.indexOf('profile');
+    expect(groups.slice(i, i + 3)).toEqual(['profile', 'profile', 'profile']); // Source, Recce Status, Recce Done By
+    expect(groups.lastIndexOf('profile')).toBe(i + 2);
+    const s = groups.indexOf('install');
+    expect(groups[s + 1]).toBe('install'); // Installation Status, Installation Done By
   });
 
   it('every column key is unique', () => {
@@ -437,7 +460,7 @@ const fullSite = (over: Partial<RepSite> = {}): RepSite => ({
 describe('buildOutletExecutionRows / buildRecceRow — a fully-populated 2-element installed row', () => {
   const row = () => buildOutletExecutionRows(fullSite())[0];
 
-  it('yields one row whose cells cover EXACTLY the 59 column keys', () => {
+  it('yields one row whose cells cover EXACTLY the 57 column keys', () => {
     const rows = buildOutletExecutionRows(fullSite());
     expect(rows).toHaveLength(1);
     expect(rows[0].id).toBe('recA');
@@ -483,7 +506,7 @@ describe('buildOutletExecutionRows / buildRecceRow — a fully-populated 2-eleme
     expect(cells.recceStatus).toEqual({ t: 'status', v: 'Approved', tone: 'approved' });
   });
 
-  it('per-element RECCE columns differ between slot 1 and slot 2 (id / date / lat-long)', () => {
+  it('per-element RECCE columns differ between slot 1 and slot 2 (date / lat-long)', () => {
     const { cells } = row();
     // Element 1 (DIMENSION).
     expect(cells.el1Type).toEqual({ t: 'text', v: 'Standard Board' });
@@ -491,16 +514,13 @@ describe('buildOutletExecutionRows / buildRecceRow — a fully-populated 2-eleme
     expect(cells.el1TotalDimm).toEqual({ t: 'text', v: '6' });
     expect(cells.el1RecceDate).toEqual({ t: 'text', v: fmtDateTime(EL1_CAPTURED) });
     expect(cells.el1RecceLatLong).toEqual({ t: 'text', v: '19.240100, 73.130100' });
-    expect(cells.el1RecceId).toEqual({ t: 'text', v: 'rp1' });
     // Element 2 (UNIT).
     expect(cells.el2Type).toEqual({ t: 'text', v: 'Danglers' });
     expect(cells.el2Dims).toEqual({ t: 'text', v: 'NA' });
     expect(cells.el2TotalDimm).toEqual({ t: 'text', v: '1' });
     expect(cells.el2RecceDate).toEqual({ t: 'text', v: fmtDateTime(EL2_CAPTURED) });
     expect(cells.el2RecceLatLong).toEqual({ t: 'text', v: '19.250000, 73.140000' });
-    expect(cells.el2RecceId).toEqual({ t: 'text', v: 'rp2' });
     // The two differ.
-    expect(cells.el1RecceId).not.toEqual(cells.el2RecceId);
     expect(cells.el1RecceDate).not.toEqual(cells.el2RecceDate);
     expect(cells.el1RecceLatLong).not.toEqual(cells.el2RecceLatLong);
   });
@@ -510,12 +530,40 @@ describe('buildOutletExecutionRows / buildRecceRow — a fully-populated 2-eleme
     expect(cells.installStatus).toEqual({ t: 'status', v: 'Installed', tone: 'approved' });
     expect(cells.el1InstallDate).toEqual({ t: 'text', v: fmtDateTime(EL1_INSTALL_CAPTURED) });
     expect(cells.el1InstallLatLong).toEqual({ t: 'text', v: '19.240200, 73.130200' });
-    expect(cells.el1InstallId).toEqual({ t: 'text', v: 'ip1' });
     expect(cells.el1InstallVar).toEqual({ t: 'text', v: '4.5 m' });
     // Element 2's install photo carried no capturedAt → the installation's capturedAt is used.
     expect(cells.el2InstallDate).toEqual({ t: 'text', v: fmtDateTime(daysAgo(1)) });
     expect(cells.el2InstallLatLong).toEqual({ t: 'text', v: '19.250100, 73.140100' });
-    expect(cells.el2InstallId).toEqual({ t: 'text', v: 'ip2' });
+    // The internal row ids are no longer report columns (replaced by the Done-By columns).
+    for (const k of ['el1RecceId', 'el2RecceId', 'el1InstallId', 'el2InstallId']) expect(cells[k]).toBeUndefined();
+  });
+
+  it('"Recce Done By" / "Installation Done By" = each submitter\'s vendor employee ID (promoterCode)', () => {
+    const { cells } = row();
+    expect(cells.recceDoneBy).toEqual({ t: 'text', v: 'P100' });
+    expect(cells.installDoneBy).toEqual({ t: 'text', v: 'INST9' });
+  });
+
+  it('a submitter WITHOUT a promoterCode shows "<name> (no employee ID)" — never silently blank', () => {
+    const site = fullSite();
+    site.recces[0].submittedBy = { promoterCode: null, name: 'Ravi Field' };
+    site.recces[0].installation!.submittedBy = { promoterCode: '   ', name: 'Inder Installer' };
+    const { cells } = buildRecceRow(site, site.recces[0]);
+    expect(cells.recceDoneBy).toEqual({ t: 'text', v: 'Ravi Field (no employee ID)' });
+    expect(cells.installDoneBy).toEqual({ t: 'text', v: 'Inder Installer (no employee ID)' });
+    // Neither code nor name → still flagged, not blank.
+    site.recces[0].submittedBy = { promoterCode: null, name: '' };
+    expect(buildRecceRow(site, site.recces[0]).cells.recceDoneBy).toEqual({ t: 'text', v: 'Unknown user (no employee ID)' });
+  });
+
+  it('"Installation Done By" is blank (empty) when there is no installation; no submitter → blank text', () => {
+    const site = fullSite();
+    site.recces[0].installation = null;
+    const { cells } = buildRecceRow(site, site.recces[0]);
+    expect(cells.installDoneBy).toEqual({ t: 'empty' });
+    expect(cells.recceDoneBy).toEqual({ t: 'text', v: 'P100' });
+    site.recces[0].submittedBy = null;
+    expect(buildRecceRow(site, site.recces[0]).cells.recceDoneBy).toEqual({ t: 'text', v: '' });
     expect(cells.el2InstallVar).toEqual({ t: 'text', v: '7.2 m' });
   });
 
@@ -608,7 +656,7 @@ describe('buildRecceRow — edge cases', () => {
     expect(cells.nameToPrint).toEqual({ t: 'text', v: 'Kalyan Mega Mart' }); // no recce → site name
     expect(cells.outletUploadDate).toEqual({ t: 'text', v: '01-08-2026' });
     // Recce + install + approval cells are empty.
-    for (const k of ['source', 'el1Type', 'el1RecceId', 'el1RecceImage', 'el2Type', 'asmApprovedBy', 'hoApprovalBy', 'auditApprovalBy', 'el1InstallId', 'el1InstallImage', 'directInstall']) {
+    for (const k of ['source', 'recceDoneBy', 'el1Type', 'el1RecceImage', 'el2Type', 'asmApprovedBy', 'hoApprovalBy', 'auditApprovalBy', 'installDoneBy', 'el1InstallImage', 'directInstall']) {
       expect(cells[k]).toEqual({ t: 'empty' });
     }
     expect(cells.auditStatus).toEqual({ t: 'empty' });
@@ -632,7 +680,7 @@ describe('buildRecceRow — edge cases', () => {
     expect(cells.el1RecceVar).toEqual({ t: 'text', v: '' });
     // Not installed → install cells empty, status "Not installed".
     expect(cells.installStatus).toEqual({ t: 'status', v: 'Not installed', tone: 'pending' });
-    for (const k of ['el2Type', 'el2Dims', 'el2TotalDimm', 'el2RecceId', 'el1InstallId', 'el1InstallImage', 'directInstall']) {
+    for (const k of ['el2Type', 'el2Dims', 'el2TotalDimm', 'el2RecceImage', 'installDoneBy', 'el1InstallImage', 'directInstall']) {
       expect(cells[k]).toEqual({ t: 'empty' });
     }
   });

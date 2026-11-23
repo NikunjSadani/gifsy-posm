@@ -12,8 +12,10 @@
  * columns). Each row is one recce; the server hands the columns (key/label/group, which are pinned
  * sticky-left, which are excel-only) and per-cell typed values (text / colored status chip / inline
  * photo thumbnail with a GPS pin / empty). The on-screen table SKIPS excel-only columns (audit-trail
- * approver/date columns live only in the .xlsx). A grouped two-row header spans each group; the
- * outlet identity columns are pinned sticky-left and the rest scroll horizontally. Filters (outlet
+ * approver/date columns live only in the .xlsx). A grouped two-row header spans each group. On
+ * screen the columns are shown photos-first (owner 2026-11-23: the 4 photo columns, then Outlet Code
+ * + Outlet Name, then the rest — `lib/reports/outlet-columns.ts`; the .xlsx keeps server order). No
+ * column is pinned today (the sticky-left code stays for a future server `pinned` flag). Filters (outlet
  * code, town, region, state, and — admin only — vendor) and the "Download .xlsx" / "Export PPT"
  * exports (all columns, all matching rows, the caller's own scope) are role-agnostic.
  *

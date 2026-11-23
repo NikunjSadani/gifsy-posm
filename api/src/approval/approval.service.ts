@@ -108,7 +108,7 @@ export class ApprovalService {
   constructor(
     private readonly prisma: PrismaService,
     // The approval-queue records export now reuses the shared full-column Outlet Execution Report
-    // builder (one 59-column contract across admin / vendor-HO / drill-down / records exports).
+    // builder (one 57-column contract across admin / vendor-HO / drill-down / records exports).
     private readonly reports: ReportsService,
   ) {}
 
@@ -736,7 +736,7 @@ export class ApprovalService {
   }
 
   /**
-   * The records drill-down for one stage as a streamed .xlsx (NO row cap) — now the FULL 59-column
+   * The records drill-down for one stage as a streamed .xlsx (NO row cap) — now the FULL 57-column
    * Outlet Execution Report, confined to the OUTLETS the stage matches under THIS caller's scope.
    * The stage's matched outlet ids are resolved via the SAME scoped {@link recordsPlan} as
    * {@link records} (so scope + predicate can never diverge), then handed to the shared report

@@ -3,8 +3,10 @@
  * Report. No Nest/Prisma imports so it is trivially unit-testable; the service loads the Sites with
  * the right includes and hands each one here.
  *
- * COLUMN OVERHAUL (2026-11-06): the report is now ONE fixed 59-column layout (the owner's
- * `Book3` contract, + Beat Name / Address / Pincode added 2026-11-18 — see docs/plans/REPORT-COLUMNS-AND-AUDIT-RECLASSIFY-PLAN.md §2). The same
+ * COLUMN OVERHAUL (2026-11-06): the report is now ONE fixed 57-column layout (the owner's
+ * `Book3` contract, + Beat Name / Address / Pincode added 2026-11-18; 2026-11-23 the 4 per-element
+ * Recce/Installation ID columns (internal row ids) were replaced by "Recce Done By" + "Installation
+ * Done By" (the submitter's vendor employee ID) — see docs/plans/REPORT-COLUMNS-AND-AUDIT-RECLASSIFY-PLAN.md §2). The same
  * builder feeds the admin xlsx, the vendor-HO xlsx (fleet-scoped, same endpoint), the analytics
  * drill-down xlsx (which delegates here) AND the ASM approval-queue records export. There is no
  * longer a separate "recce" vs "installed" column set — every row carries both the recce columns
@@ -149,28 +151,28 @@ export const CURATED_COLUMNS: ReportColumn[] = [
   { key: 'vendor', label: 'Vendor', group: 'location' },
   { key: 'source', label: 'Source', group: 'profile' },
   { key: 'recceStatus', label: 'Recce Status', group: 'profile' },
+  // WHO submitted the recce — the field user's vendor employee ID (User.promoterCode); see doneByLabel.
+  { key: 'recceDoneBy', label: 'Recce Done By', group: 'profile' },
   // Element 1 — recce.
   { key: 'el1Type', label: 'Element 1 Recce', group: 'element1' },
   { key: 'el1Dims', label: 'Element 1 Dimm (LXH) / Unit', group: 'element1' },
   { key: 'el1TotalDimm', label: 'Element 1 Total Dimm(sqft)/unit', group: 'element1' },
   { key: 'el1RecceDate', label: 'Element 1 Recce Date', group: 'element1' },
   { key: 'el1RecceLatLong', label: 'Element 1 Recce Lat Long', group: 'element1' },
-  { key: 'el1RecceId', label: 'Element 1 Recce ID', group: 'element1' },
   // Element 2 — recce.
   { key: 'el2Type', label: 'Element 2 Recce', group: 'element2' },
   { key: 'el2Dims', label: 'Element 2 Dimm (LXH) / Unit', group: 'element2' },
   { key: 'el2TotalDimm', label: 'Element 2 Total Dimm(sqft)/unit', group: 'element2' },
   { key: 'el2RecceDate', label: 'Element 2 Recce Date', group: 'element2' },
   { key: 'el2RecceLatLong', label: 'Element 2 Recce Lat Long', group: 'element2' },
-  { key: 'el2RecceId', label: 'Element 2 Recce ID', group: 'element2' },
   // Installation.
   { key: 'installStatus', label: 'Installation Status', group: 'install' },
+  // WHO submitted the installation (the installer's User.promoterCode); blank when not installed.
+  { key: 'installDoneBy', label: 'Installation Done By', group: 'install' },
   { key: 'el1InstallDate', label: 'Element 1 Installation Date', group: 'install' },
   { key: 'el1InstallLatLong', label: 'Element 1 Installation Lat Long', group: 'install' },
-  { key: 'el1InstallId', label: 'Element 1 Installation ID', group: 'install' },
   { key: 'el2InstallDate', label: 'Element 2 Installation Date', group: 'install' },
   { key: 'el2InstallLatLong', label: 'Element 2 Installation Lat Long', group: 'install' },
-  { key: 'el2InstallId', label: 'Element 2 Installation ID', group: 'install' },
   // Variation distances (recce photo ↔ outlet; install photo ↔ recce).
   { key: 'el1RecceVar', label: 'Element 1 Recce Variation Distance', group: 'install' },
   { key: 'el2RecceVar', label: 'Element 2 Recce Variation Distance', group: 'install' },
@@ -301,10 +303,12 @@ export function compareSortValues(a: SortValue, b: SortValue, dir: ReportSortDir
  * add only what the column reads): `posms` for the per-element columns, `users` for the approver
  * name / approver-gated date columns.
  */
-export function rowSortNeeds(key: string): { posms: boolean; users: boolean } {
+export function rowSortNeeds(key: string): { posms: boolean; users: boolean; submitters: boolean } {
   return {
     posms: /^el[12]/.test(key),
     users: /^(asm|ho|audit|installHo)Approv/.test(key),
+    // "Recce Done By" / "Installation Done By" read the recce / installation submitter.
+    submitters: key === 'recceDoneBy' || key === 'installDoneBy',
   };
 }
 
@@ -314,6 +318,12 @@ export interface RepPosmType {
   name: string | null;
   /** DIMENSION (W×H) vs UNIT (count only) — drives the "Total Dimm(sqft)/unit" derivation. */
   measurement?: string | null;
+}
+/** The user who SUBMITTED a recce / installation (`Recce.submittedBy` "RecceSubmitter" /
+ *  `Installation.submittedBy` "InstallSubmitter"). `promoterCode` = the vendor employee ID. */
+export interface RepSubmitter {
+  promoterCode: string | null;
+  name?: string | null;
 }
 /** The installed-POSM photo linked 1:1 to its ReccePosm. Optional so recce-only fixtures can omit it. */
 export interface RepInstallPosm {
@@ -344,7 +354,7 @@ export interface RepInstallation {
   status: string; // SUBMITTED | AUDIT_APPROVED | AUDIT_REJECTED
   capturedAt?: Date | string | null;
   receivedAt?: Date | string | null;
-  submittedBy?: { promoterCode: string | null } | null; // the installer (VENDOR_FIELD)
+  submittedBy?: RepSubmitter | null; // the installer (VENDOR_FIELD) → "Installation Done By"
   auditedBy?: { name: string | null } | null;
   auditedAt?: Date | string | null;
   rejectionReasonCode?: string | null;
@@ -377,7 +387,7 @@ export interface RepRecce {
   rejectionReason?: string | null;
   hoRejectionReasonCode?: string | null;
   hoRejectionReason?: string | null;
-  submittedBy: { promoterCode: string | null } | null;
+  submittedBy: RepSubmitter | null; // the recce's field user → "Recce Done By"
   approvedBy: { name: string | null } | null;
   hoReviewedBy: { name: string | null } | null;
   posms: (RepReccePosm & { id: string })[];
@@ -739,6 +749,22 @@ export function reviewerLabel(
   return (r.name ?? '').trim() || (r.promoterCode ?? '').trim() || '';
 }
 
+/** Suffix shown after a submitter's name when they have no vendor employee ID (promoterCode). */
+export const NO_EMPLOYEE_ID_SUFFIX = ' (no employee ID)';
+
+/**
+ * "Recce Done By" / "Installation Done By": the submitter's vendor employee ID (`promoterCode`).
+ * A submitter WITHOUT one is never silently blank — their name + " (no employee ID)" (or "Unknown
+ * user (no employee ID)" when the name is blank too). No submitter at all → "".
+ */
+export function doneByLabel(u: RepSubmitter | null | undefined): string {
+  if (!u) return '';
+  const code = (u.promoterCode ?? '').trim();
+  if (code) return code;
+  const name = (u.name ?? '').trim();
+  return `${name || 'Unknown user'}${NO_EMPLOYEE_ID_SUFFIX}`;
+}
+
 /**
  * A browser-supplied origin is trusted for building an xlsx hyperlink only when it is a plausible
  * bare `http(s)://host[:port]` — scheme + authority, no path / query / fragment / whitespace.
@@ -823,7 +849,7 @@ export function buildOutletExecutionRows(
 /**
  * Build one report row for a single recce of a site (or `null` for a no-recce outlet). Every
  * per-recce cell reflects the row's OWN recce — never a sibling's. Element 1/2 map to recce POSM
- * slots 1/2, each with its own InstallPosm (1:1). The row carries ALL 59 columns; installation /
+ * slots 1/2, each with its own InstallPosm (1:1). The row carries ALL 57 columns; installation /
  * approval cells are blank when that stage has not happened.
  */
 export function buildRecceRow(
@@ -872,8 +898,10 @@ export function buildRecceRow(
     vendor: text(site.vendor?.name),
     source: recce ? text(sourceLabel(recce)) : empty(),
     recceStatus: recceStatusCell(recce),
+    recceDoneBy: recce ? text(doneByLabel(recce.submittedBy)) : empty(),
     // Installation + approval/audit trail.
     installStatus: installStatusCell(inst),
+    installDoneBy: inst ? text(doneByLabel(inst.submittedBy)) : empty(),
     asmApprovalDate: asmApproved ? text(fmtDateTime(recce!.reviewedAt)) : empty(),
     asmApprovedBy: asmApproved ? text(recce!.approvedBy?.name) : empty(),
     hoApprovalDate: hoApproved ? text(fmtDateTime(recce!.hoReviewedAt)) : empty(),
@@ -907,7 +935,6 @@ export function buildRecceRow(
       const ilat = installGeo?.lat ?? num(ip?.captureLat) ?? undefined;
       const ilng = installGeo?.lng ?? num(ip?.captureLng) ?? undefined;
       cells[`${k}InstallLatLong`] = ip ? text(geoLatLngLabel(ilat, ilng)) : empty();
-      cells[`${k}InstallId`] = ip ? text(ip.id ?? '') : empty();
       cells[`${k}InstallVar`] = ip ? text(metresLabel(num(ip.distanceFromRecce))) : empty();
       cells[`${k}InstallImage`] = ip ? photoCell(ip.photo) : empty();
       if (onlyInstallSide) continue;
@@ -924,7 +951,6 @@ export function buildRecceRow(
       ? text(fmtDateTime(recceGeo!.capturedAt ?? recce!.capturedAt ?? null))
       : empty();
     cells[`${k}RecceLatLong`] = present ? text(geoLatLngLabel(recceGeo!.lat, recceGeo!.lng)) : empty();
-    cells[`${k}RecceId`] = present ? text(rp!.id) : empty();
     cells[`${k}RecceVar`] = present
       ? text(metresLabel(haversineMeters(site.lat, site.lng, recceGeo)))
       : empty();
