@@ -8,9 +8,10 @@ import {
   fetchOutletReport,
   xlsxFileStem,
   PPTX_MAX_OUTLETS,
-  SORTABLE_COLUMN_KEYS,
+  PHOTO_COLUMN_KEYS,
   isSortableColumn,
   nextSort,
+  reportCountLabel,
 } from '../outlet-execution';
 import { api } from '@/lib/api-client';
 
@@ -232,18 +233,21 @@ describe('report sort wiring', () => {
     vi.restoreAllMocks();
   });
 
-  it('SORTABLE_COLUMN_KEYS: exactly the outlet-level columns (mirrors the API whitelist)', () => {
-    expect([...SORTABLE_COLUMN_KEYS]).toEqual([
-      'region', 'state', 'cluster', 'asmId', 'rsCode', 'rsName',
-      'outletCode', 'outletName', 'beatName', 'outletStatus', 'address', 'pincode',
-      'outletUploadDate', 'vendor',
-    ]);
-    expect(isSortableColumn('region')).toBe(true);
-    expect(isSortableColumn('beatName')).toBe(true);
-    expect(isSortableColumn('address')).toBe(true);
-    expect(isSortableColumn('pincode')).toBe(true);
-    expect(isSortableColumn('recceStatus')).toBe(false);
-    expect(isSortableColumn('el1Type')).toBe(false);
+  it('every column is sortable EXCEPT the 4 photo columns (mirrors the API whitelist)', () => {
+    expect([...PHOTO_COLUMN_KEYS]).toEqual(['el1RecceImage', 'el2RecceImage', 'el1InstallImage', 'el2InstallImage']);
+    for (const k of ['region', 'beatName', 'address', 'pincode', 'recceStatus', 'el1Type', 'el2InstallVar', 'asmApprovalDate', 'remarks', 'lat']) {
+      expect(isSortableColumn(k)).toBe(true);
+    }
+    for (const k of PHOTO_COLUMN_KEYS) expect(isSortableColumn(k)).toBe(false);
+    expect(isSortableColumn('')).toBe(false);
+  });
+
+  it('reportCountLabel shows rows AND outlets (Indian digit grouping), singular-aware, rows-only fallback', () => {
+    expect(reportCountLabel(1812, 1503)).toBe('1,812 rows · 1,503 outlets');
+    expect(reportCountLabel(1, 1)).toBe('1 row · 1 outlet');
+    expect(reportCountLabel(0, 0)).toBe('0 rows · 0 outlets');
+    expect(reportCountLabel(150000, 120000)).toBe('1,50,000 rows · 1,20,000 outlets');
+    expect(reportCountLabel(7, undefined)).toBe('7 rows');
   });
 
   it('nextSort cycles asc → desc → default; a new column starts at asc', () => {
@@ -266,6 +270,22 @@ describe('report sort wiring', () => {
     expect(qs[1].get('sortDir')).toBe('asc');
     expect(qs[2].get('sortBy')).toBeNull();
     expect(qs[2].get('sortDir')).toBeNull();
+  });
+
+  it('fetchOutletReport sends fresh=1 ONLY when asked (Refresh); the .xlsx never sends it', async () => {
+    const get = vi.spyOn(api, 'get').mockResolvedValue({ success: true, data: {} } as never);
+    await fetchOutletReport({ fresh: true, page: 2 });
+    await fetchOutletReport({ page: 2 });
+    const qs = get.mock.calls.map((c) => new URLSearchParams((c[0] as string).split('?')[1]));
+    expect(qs[0].get('fresh')).toBe('1');
+    expect(qs[1].get('fresh')).toBeNull();
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, blob: async () => new Blob(['x']) });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:x'), revokeObjectURL: vi.fn() } as never);
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    await downloadOutletReportXlsx({ fresh: true, sortBy: 'remarks' });
+    expect(new URLSearchParams((fetchMock.mock.calls[0][0] as string).split('?')[1]).get('fresh')).toBeNull();
+    await new Promise((r) => setTimeout(r, 0));
   });
 
   it('downloadOutletReportXlsx carries the sort', async () => {

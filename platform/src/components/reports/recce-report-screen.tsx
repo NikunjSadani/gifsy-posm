@@ -18,8 +18,10 @@
  * exports (all columns, all matching rows, the caller's own scope) are role-agnostic.
  *
  * A `mode` toggle (All | Recce | Installed; default All) narrows WHICH outlets the server lists (and
- * the outlet total): All = every outlet incl. not-started, Recce = outlets with a recce, Installed =
- * installed outlets (+ the before/after PPT variant).
+ * the totals): All = every outlet incl. not-started, Recce = outlets with a recce, Installed =
+ * installed outlets (+ the before/after PPT variant). Paging is BY REPORT ROW (50 rows/page; an
+ * outlet's recces may straddle pages) and the header shows rows AND outlets; every non-photo column
+ * header is a server-side click-to-sort button.
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -50,6 +52,7 @@ import {
   PPTX_MAX_OUTLETS,
   isSortableColumn,
   nextSort,
+  reportCountLabel,
   type OutletReportResult,
   type OutletReportFilters,
   type ReportMode,
@@ -149,7 +152,8 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
   // Installed also switches the PPT to the before/after slide.
   const [mode, setMode] = useState<ReportMode>('all');
 
-  // Click-to-sort on an OUTLET-LEVEL column (server-side, across every page; the .xlsx follows it).
+  // Click-to-sort on ANY non-photo column (server-side, exact across every page — paging is by report
+  // row, 50 rows/page; the .xlsx follows it).
   // A header click cycles asc → desc → default (null = the server's outlet-code order). Kept across
   // mode / filter changes; any change jumps back to page 1 (part of `pageResetKey` below).
   const [sort, setSort] = useState<{ by: SortableColumnKey; dir: SortDir } | null>(null);
@@ -213,10 +217,22 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
     setLoading(true);
   }
 
+  // Set by Refresh / Try again: the NEXT fetch sends `fresh` so the server re-orders from the DB instead
+  // of reusing its ~60 s cached row order (page turns / sort / filter changes don't send it).
+  const freshNextRef = useRef(false);
+  const reloadFresh = () => {
+    freshNextRef.current = true;
+    setReloadKey((k) => k + 1);
+  };
+
   useEffect(() => {
     let cancelled = false;
     const t = setTimeout(async () => {
-      const res = await fetchOutletReport({ ...filters, ...sortParams, mode, page, limit: PAGE_SIZE });
+      const fresh = freshNextRef.current;
+      freshNextRef.current = false;
+      const res = await fetchOutletReport({
+        ...filters, ...sortParams, mode, page, limit: PAGE_SIZE, ...(fresh ? { fresh: true } : {}),
+      });
       if (cancelled) return;
       if (res.success) { setData(res.data); setError(null); }
       else { setError(res.error || 'Could not load the report.'); setData(null); }
@@ -284,7 +300,9 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
           <h1 className="text-xl font-bold text-gray-900">{MODE_TITLES[mode]}</h1>
           <p className="text-sm text-gray-500 mt-0.5">
             {MODE_SUBTITLES[mode]}
-            {!loading && !error && <> {' · '}{total} outlet{total === 1 ? '' : 's'}</>}
+            {!loading && !error && (
+              <> {' · '}<span data-testid="report-count">{reportCountLabel(total, data?.totalOutlets)}</span></>
+            )}
           </p>
         </div>
         {/* Wraps onto a second line on a ~375px phone instead of forcing a horizontal page scroll. */}
@@ -314,7 +332,7 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
             ))}
           </div>
           <button
-            onClick={() => setReloadKey((k) => k + 1)}
+            onClick={reloadFresh}
             disabled={loading}
             aria-label="Refresh"
             className="inline-flex items-center gap-1.5 rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-gray-600 hover:border-gray-300 disabled:opacity-50 active:scale-95 transition-all"
@@ -380,7 +398,7 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
         <div className="bg-white rounded-2xl border border-gray-100 shadow-sm text-center py-16 px-6">
           <div className="text-4xl mb-3">⚠️</div>
           <p className="text-sm text-gray-600">{error}</p>
-          <button onClick={() => setReloadKey((k) => k + 1)} className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-[var(--brand-primary)] hover:bg-[var(--brand-primary-dark)] text-white text-sm font-semibold px-4 py-2 active:scale-95 transition-all">
+          <button onClick={reloadFresh} className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-[var(--brand-primary)] hover:bg-[var(--brand-primary-dark)] text-white text-sm font-semibold px-4 py-2 active:scale-95 transition-all">
             <RefreshCw className="h-4 w-4" /> Try again
           </button>
         </div>
@@ -515,7 +533,7 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
                   const disableSelect = !isSelected && atSelectionCap;
                   return (
                   <tr key={r.id} className="group hover:bg-gray-50/60">
-                    {/* Leading selection checkbox (by outlet; capped at 3). */}
+                    {/* Leading selection checkbox (by outlet; capped at PPTX_MAX_OUTLETS = 20). */}
                     <td
                       style={{ left: 0, width: SELECT_COL_W, minWidth: SELECT_COL_W, maxWidth: SELECT_COL_W }}
                       className="sticky z-10 h-12 bg-white group-hover:bg-gray-50 border-b border-gray-50 text-center align-middle"

@@ -22,6 +22,10 @@ import {
   reviewerLabel,
   isPlausibleOrigin,
   mediaHyperlinkTarget,
+  REPORT_SORT_KEYS,
+  cellSortValue,
+  compareSortValues,
+  sortKindFor,
   type Cell,
   type RepSite,
   type RepRecce,
@@ -753,3 +757,47 @@ describe('buildOutletExecutionRows — mixed outlet (1 app + 2 manual → 3 rows
 // Keep a direct `Cell` reference so the type import is exercised.
 const _sampleCell: Cell = { t: 'empty' };
 void _sampleCell;
+
+// ── Row sort keys (click-to-sort on every non-photo column, 2026-11-23) ──────────────────────────
+describe('row sort keys — cellSortValue / compareSortValues / sort-key mode', () => {
+  it('sort-key mode (onlyColumn) builds the SAME cell as the full row for every sortable column', () => {
+    const site = fullSite();
+    const full = buildOutletExecutionRows(site, 'all')[0];
+    for (const k of REPORT_SORT_KEYS) {
+      const trimmed = buildOutletExecutionRows(site, 'all', undefined, k)[0];
+      expect([k, trimmed.cells[k]]).toEqual([k, full.cells[k]]);
+      expect(trimmed.id).toBe(full.id);
+    }
+  });
+
+  it('date cells → a sortable IST YYYYMMDDHHmm number (real date order, not the DD-MM string)', () => {
+    expect(sortKindFor('el1RecceDate')).toBe('date');
+    expect(sortKindFor('outletUploadDate')).toBe('date');
+    const a = cellSortValue({ t: 'text', v: '30-08-2026 23:59' }, 'date');
+    const b = cellSortValue({ t: 'text', v: '02-09-2026 00:01' }, 'date');
+    expect(a).toBe(202608302359);
+    expect(compareSortValues(a, b, 'asc')).toBeLessThan(0);
+    expect(cellSortValue({ t: 'text', v: '01-08-2026' }, 'date')).toBe(202608010000);
+    expect(cellSortValue({ t: 'text', v: fmtDateTime(new Date('2026-08-28T02:30:00Z')) }, 'date')).toBe(202608280800);
+  });
+
+  it('number cells parse "3.2 m" / "12.5" / "19.240000"; text keeps the shown label; empty/blank → null', () => {
+    expect(sortKindFor('el1InstallVar')).toBe('number');
+    expect(cellSortValue({ t: 'text', v: '3.2 m' }, 'number')).toBe(3.2);
+    expect(cellSortValue({ t: 'text', v: '12.5' }, 'number')).toBe(12.5);
+    expect(sortKindFor('recceStatus')).toBe('text');
+    expect(cellSortValue({ t: 'status', v: 'Not started', tone: 'neutral' }, 'text')).toBe('Not started');
+    expect(cellSortValue({ t: 'empty' }, 'text')).toBeNull();
+    expect(cellSortValue({ t: 'text', v: '  ' }, 'text')).toBeNull();
+    expect(cellSortValue(undefined, 'date')).toBeNull();
+    expect(cellSortValue({ t: 'text', v: 'n/a' }, 'number')).toBeNull();
+  });
+
+  it('blanks sort LAST in both directions; text is natural + case-insensitive', () => {
+    const vals = ['b10', null, 'B2', 'a'];
+    const sorted = (dir: 'asc' | 'desc') => [...vals].sort((x, y) => compareSortValues(x, y, dir));
+    expect(sorted('asc')).toEqual(['a', 'B2', 'b10', null]);
+    expect(sorted('desc')).toEqual(['b10', 'B2', 'a', null]);
+    expect([3, null, 1].sort((x, y) => compareSortValues(x, y, 'desc'))).toEqual([3, 1, null]);
+  });
+});

@@ -19,10 +19,16 @@ import {
 import {
   readPhoto,
   columnsForMode,
+  cellSortValue,
+  compareSortValues,
+  isOutletSortKey,
+  rowSortNeeds,
+  sortKindFor,
+  type OutletSortKey,
   type RepRecce,
   type ReportMode,
   type ReportSortDir,
-  type ReportSortKey,
+  type SortValue,
 } from './outlet-execution.helper';
 import {
   EmailReportsConfig,
@@ -175,7 +181,7 @@ const DEFAULT_OUTLET_ORDER: Prisma.SiteOrderByWithRelationInput[] = [{ code: 'as
  * is non-null so Prisma offers no `nulls` option there: Postgres places vendor-less outlets LAST for
  * asc and FIRST for desc. `outletStatus` sorts by the SiteStatus enum's declaration order.
  */
-const OUTLET_SORT_MAP: Record<ReportSortKey, (dir: ReportSortDir) => Prisma.SiteOrderByWithRelationInput> = {
+const OUTLET_SORT_MAP: Record<OutletSortKey, (dir: ReportSortDir) => Prisma.SiteOrderByWithRelationInput> = {
   region: (sort) => ({ region: { sort, nulls: 'last' } }),
   state: (sort) => ({ state: { sort, nulls: 'last' } }),
   cluster: (sort) => ({ cluster: { sort, nulls: 'last' } }),
@@ -188,9 +194,181 @@ const OUTLET_SORT_MAP: Record<ReportSortKey, (dir: ReportSortDir) => Prisma.Site
   outletStatus: (sort) => ({ status: sort }),
   address: (sort) => ({ address: { sort, nulls: 'last' } }),
   pincode: (sort) => ({ pincode: { sort, nulls: 'last' } }),
+  // Lat / Long display the same Decimal at 6 dp, so the numeric DB order IS the displayed order.
+  lat: (sort) => ({ lat: { sort, nulls: 'last' } }),
+  lng: (sort) => ({ lng: { sort, nulls: 'last' } }),
   outletUploadDate: (sort) => ({ createdAt: sort }),
   vendor: (sort) => ({ vendor: { name: sort } }),
 };
+
+/**
+ * Rows the report emits per outlet, counted IN THE DB (`_count` of the outlet's recces): `all` /
+ * `recce` → every recce (all mode adds 1 "Not started" row when the count is 0 — see
+ * {@link rowsForCount}); `installed` → only recces WITH an installation. Mirrors
+ * buildOutletExecutionRows' row filter exactly, so the row paging can't disagree with the rows built.
+ */
+function reportRowCountSelect(mode: ReportMode): true | { where: Prisma.RecceWhereInput } {
+  return mode === 'installed' ? { where: { installation: { isNot: null } } } : true;
+}
+function rowsForCount(mode: ReportMode, recceCount: number): number {
+  return mode === 'all' ? Math.max(1, recceCount) : recceCount;
+}
+
+/** Sites per round-trip in the row sort-key pass — bounds peak memory to one light batch + the keys. */
+const ROW_SORT_KEY_BATCH = 2_000;
+
+/**
+ * The LIGHT select for the row sort-key pass: only what the row builder needs to enumerate rows (in
+ * their within-outlet order + the mode / record filters) and to build the SORTED column's cell —
+ * site identity + geo + name, every recce's scalars, its installation's scalars; the per-element
+ * posms (+ install posms) and the approver/auditor user names ONLY when the column reads them
+ * ({@link rowSortNeeds}). Never the recce markup or any other heavy JSON.
+ */
+function rowSortSelect(sortBy: string) {
+  const needs = rowSortNeeds(sortBy);
+  const userName = { select: { name: true } } as const;
+  return {
+    id: true,
+    code: true,
+    name: true,
+    status: true,
+    lat: true,
+    lng: true,
+    recces: {
+      select: {
+        id: true,
+        recceMode: true,
+        status: true,
+        hoReviewStatus: true,
+        observedOutletName: true,
+        capturedAt: true,
+        receivedAt: true,
+        reviewedAt: true,
+        hoReviewedAt: true,
+        rejectionReasonCode: true,
+        rejectionReason: true,
+        hoRejectionReasonCode: true,
+        hoRejectionReason: true,
+        ...(needs.users ? { approvedBy: userName, hoReviewedBy: userName } : {}),
+        ...(needs.posms
+          ? {
+              posms: {
+                select: {
+                  id: true,
+                  slotNo: true,
+                  originalElementName: true,
+                  dimensions: true,
+                  photo: true,
+                  posmType: { select: { name: true, measurement: true } },
+                  installPosm: {
+                    select: { id: true, photo: true, captureLat: true, captureLng: true, distanceFromRecce: true },
+                  },
+                },
+              },
+            }
+          : {}),
+        installation: {
+          select: {
+            status: true,
+            capturedAt: true,
+            auditedAt: true,
+            rejectionReasonCode: true,
+            rejectionReason: true,
+            hoReviewStatus: true,
+            hoReviewedAt: true,
+            hoRejectionReason: true,
+            isDirect: true,
+            ...(needs.users
+              ? // MUST mirror OUTLET_REPORT_INCLUDE's user selects (name only): reviewerLabel falls back
+                // to promoterCode, so loading more here would sort by a value the screen never shows.
+                { auditedBy: userName, hoReviewedBy: userName }
+              : {}),
+          },
+        },
+      },
+    },
+  } satisfies Prisma.SiteSelect;
+}
+
+/** One report row's position in a row-level sort: its outlet, row id, within-outlet index, key. */
+interface RowSortEntry {
+  siteId: string;
+  code: string;
+  rowId: string;
+  idx: number;
+  value: SortValue;
+}
+
+const cmpStr = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+/**
+ * The cacheable ORDERED row index of one report query — ids + counts only (never row data / photos):
+ * `outlets` = outlets in DB sort order with their row counts (default / outlet-level sort); `rows` =
+ * every report row in per-row sort order.
+ */
+export type ReportOrder =
+  | { kind: 'outlets'; outlets: { id: string; n: number }[] }
+  | { kind: 'rows'; entries: { siteId: string; rowId: string }[]; totalOutlets: number };
+
+/** Page turns reuse an order for this long (the screen's Refresh sends `fresh=1` to bypass it). */
+export const REPORT_ORDER_TTL_MS = 60_000;
+/** At most this many cached orders … */
+export const REPORT_ORDER_MAX_ENTRIES = 50;
+/** … holding at most this many ids in total (~100 B each → ≤ ~30 MB), whichever bound bites first. */
+export const REPORT_ORDER_MAX_ITEMS = 300_000;
+
+/**
+ * A tiny per-instance LRU + TTL cache of {@link ReportOrder}s for the on-screen report's page turns.
+ * Keys are built by the caller from EVERYTHING that defines the result (caller role + user id + the
+ * fully-resolved scoped `where` + mode + sort), so an entry can never be served to another tenant,
+ * fleet or user. The .xlsx export never reads it (always fresh).
+ */
+export class ReportOrderCache {
+  private readonly map = new Map<string, { order: ReportOrder; at: number; size: number }>();
+  private items = 0;
+
+  constructor(
+    private readonly ttlMs = REPORT_ORDER_TTL_MS,
+    private readonly maxEntries = REPORT_ORDER_MAX_ENTRIES,
+    private readonly maxItems = REPORT_ORDER_MAX_ITEMS,
+  ) {}
+
+  get(key: string, now = Date.now()): ReportOrder | undefined {
+    const hit = this.map.get(key);
+    if (!hit) return undefined;
+    if (now - hit.at > this.ttlMs) {
+      this.delete(key);
+      return undefined;
+    }
+    // LRU touch: re-insert so Map order = least- → most-recently used.
+    this.map.delete(key);
+    this.map.set(key, hit);
+    return hit.order;
+  }
+
+  set(key: string, order: ReportOrder, now = Date.now()): void {
+    const size = order.kind === 'rows' ? order.entries.length : order.outlets.length;
+    this.delete(key);
+    if (size > this.maxItems) return; // too big to keep — served fresh every time
+    this.map.set(key, { order, at: now, size });
+    this.items += size;
+    while (this.map.size > this.maxEntries || this.items > this.maxItems) {
+      const oldest = this.map.keys().next().value as string;
+      this.delete(oldest);
+    }
+  }
+
+  get size(): number {
+    return this.map.size;
+  }
+
+  private delete(key: string): void {
+    const hit = this.map.get(key);
+    if (!hit) return;
+    this.items -= hit.size;
+    this.map.delete(key);
+  }
+}
 
 /**
  * The report's Site `orderBy` for the DTO's `sortBy`/`sortDir`. No (or an unmapped) `sortBy` → the
@@ -204,7 +382,7 @@ export function outletReportOrderBy(
   sortDir: string | undefined,
 ): Prisma.SiteOrderByWithRelationInput[] {
   const build = sortBy && Object.prototype.hasOwnProperty.call(OUTLET_SORT_MAP, sortBy)
-    ? OUTLET_SORT_MAP[sortBy as ReportSortKey]
+    ? OUTLET_SORT_MAP[sortBy as OutletSortKey]
     : undefined;
   if (!build) return DEFAULT_OUTLET_ORDER.map((o) => ({ ...o }));
   const dir: ReportSortDir = sortDir === 'desc' ? 'desc' : 'asc';
@@ -891,47 +1069,183 @@ export class ReportsService {
     return where;
   }
 
-  /** Load matching sites (with the mode's report include) and map each to one-row-per-recce rows. */
-  private async loadOutletRows(
-    user: JwtPayload,
-    q: ListOutletReportDto,
-    skip: number,
-    take: number,
-  ): Promise<{ rows: ReportRow[]; total: number }> {
-    const mode = reportMode(q.mode);
-    const where = this.outletReportWhere(user, q);
-    const [sites, total] = await Promise.all([
-      this.prisma.site.findMany({
+  /**
+   * The ROW SORT-KEY pass for a per-row column (anything not in OUTLET_SORT_KEYS): walk EVERY in-scope
+   * outlet (same `where` — tenant, fleet pin, filters, mode, drill-down siteIds) in light id-cursor
+   * batches, enumerate its rows with the REAL row builder (same within-outlet order + mode /
+   * `onlyRecceIds` filters) over a minimal select ({@link rowSortSelect}), and keep only each row's
+   * sort value — derived from the built cell ({@link cellSortValue}), so the order is exactly what is
+   * displayed. Sorted with blanks LAST in both directions and a stable tiebreak (outlet code, site id,
+   * the row's within-outlet position). Peak memory = one light batch + one small entry per row.
+   */
+  private async rowSortEntries(
+    where: Prisma.SiteWhereInput,
+    mode: ReportMode,
+    sortBy: string,
+    dir: ReportSortDir,
+    onlyRecceIds?: ReadonlySet<string>,
+  ): Promise<RowSortEntry[]> {
+    const kind = sortKindFor(sortBy);
+    const select = rowSortSelect(sortBy);
+    const entries: RowSortEntry[] = [];
+    let cursorId: string | undefined;
+    for (;;) {
+      const sites = await this.prisma.site.findMany({
         where,
-        // Click-to-sort (whitelisted) or the default code asc — ALWAYS with the unique `id`
-        // tiebreaker (matching the xlsx export): Site.code is unique only PER tenant and sortable
-        // outlet columns repeat freely, so without it skip/take could skip/duplicate across pages.
-        orderBy: outletReportOrderBy(q.sortBy, q.sortDir),
-        skip,
-        take,
-        include: outletReportInclude(mode),
-      }),
-      this.prisma.site.count({ where }),
-    ]);
-    // flatMap: each site expands to one row per recce (all mode: app-only → 1, mixed → 1 + N,
-    // none → 1 "Not started"; recce mode: same minus the "Not started" row (such outlets are not
-    // loaded); installed mode: one per recce WITH an installation).
-    const rows = sites.flatMap((s) => buildOutletExecutionRows(s as unknown as RepSite, mode));
-    return { rows, total };
+        orderBy: { id: 'asc' },
+        take: ROW_SORT_KEY_BATCH,
+        ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
+        select,
+      });
+      for (const s of sites) {
+        const rows = buildOutletExecutionRows(s as unknown as RepSite, mode, onlyRecceIds, sortBy);
+        rows.forEach((r, idx) =>
+          entries.push({ siteId: s.id, code: s.code, rowId: r.id, idx, value: cellSortValue(r.cells[sortBy], kind) }),
+        );
+      }
+      if (sites.length < ROW_SORT_KEY_BATCH) break;
+      cursorId = sites[sites.length - 1].id;
+    }
+    entries.sort(
+      (a, b) =>
+        compareSortValues(a.value, b.value, dir) ||
+        cmpStr(a.code, b.code) ||
+        cmpStr(a.siteId, b.siteId) ||
+        a.idx - b.idx,
+    );
+    return entries;
   }
 
   /**
-   * GET /v1/reports/outlet-execution — one paginated page of the report for the on-screen table.
-   * Paging is BY OUTLET (skip/take over Sites): `total` is the outlet count and page N holds `limit`
-   * outlets, but because an outlet expands to one row per recce (1 app + N manual), `rows.length` can
-   * EXCEED `limit`. The FE derives its page count from `total` (outlets), so a multi-recce outlet
-   * never straddles a page boundary — every row of an outlet stays on that outlet's page.
+   * Load the FULL report data for just the outlets behind `slice` (one `id in` query, scope ANDed on)
+   * and return their built rows in `slice` order. A row that vanished since the key pass (outlet /
+   * recce deleted mid-request) is simply dropped.
+   */
+  private async loadRowsForEntries(
+    where: Prisma.SiteWhereInput,
+    mode: ReportMode,
+    slice: readonly { siteId: string; rowId: string }[],
+    onlyRecceIds?: ReadonlySet<string>,
+  ): Promise<ReportRow[]> {
+    const siteIds = [...new Set(slice.map((e) => e.siteId))];
+    if (siteIds.length === 0) return [];
+    const sites = await this.prisma.site.findMany({
+      where: { AND: [where, { id: { in: siteIds } }] },
+      include: outletReportInclude(mode),
+    });
+    const byRowId = new Map<string, ReportRow>();
+    for (const s of sites) {
+      for (const r of buildOutletExecutionRows(s as unknown as RepSite, mode, onlyRecceIds)) byRowId.set(r.id, r);
+    }
+    return slice.map((e) => byRowId.get(e.rowId)).filter((r): r is ReportRow => r !== undefined);
+  }
+
+  /** Per-instance LRU of ordered row indexes for the on-screen report (see outletExecution). */
+  private readonly reportOrderCache = new ReportOrderCache();
+
+  /** A sorted row sort-key list → the cacheable row order (ids only; the sort values are dropped). */
+  private toRowOrder(entries: RowSortEntry[]): ReportOrder {
+    return {
+      kind: 'rows',
+      entries: entries.map((e) => ({ siteId: e.siteId, rowId: e.rowId })),
+      totalOutlets: new Set(entries.map((e) => e.siteId)).size,
+    };
+  }
+
+  /** DEFAULT / outlet-level order: outlet ids + per-outlet row counts in DB sort order (one light query). */
+  private async outletOrder(
+    where: Prisma.SiteWhereInput,
+    mode: ReportMode,
+    sortBy: string | undefined,
+    sortDir: string | undefined,
+  ): Promise<ReportOrder> {
+    const counted = await this.prisma.site.findMany({
+      where,
+      orderBy: outletReportOrderBy(sortBy, sortDir),
+      select: { id: true, _count: { select: { recces: reportRowCountSelect(mode) } } },
+    });
+    const outlets: { id: string; n: number }[] = [];
+    for (const s of counted) {
+      const n = rowsForCount(mode, s._count?.recces ?? 0);
+      if (n > 0) outlets.push({ id: s.id, n });
+    }
+    return { kind: 'outlets', outlets };
+  }
+
+  /**
+   * GET /v1/reports/outlet-execution — one page of the report for the on-screen table. Paging is BY
+   * REPORT ROW (owner decision 2026-11-23): one row per recce, plus — `all` mode only — one
+   * "Not started" row per outlet with no recce. `total` = the row count, `totalOutlets` = the distinct
+   * outlets those rows belong to, and page N holds `limit` rows (an outlet's recces may straddle a
+   * page boundary). Two exact orderings:
+   *   - DEFAULT / an OUTLET-LEVEL sort: the DB orders the outlets (fixed whitelisted `orderBy`, `id`
+   *     tiebreaker) and counts each outlet's rows (`_count`, mode-filtered) in ONE light query; the
+   *     page's outlets are then loaded in full and their rows sliced to the page window (rows keep the
+   *     builder's within-outlet order).
+   *   - Any other (per-row) column: the row sort-key pass ({@link rowSortEntries}), then only the
+   *     page's outlets are loaded in full.
    */
   async outletExecution(user: JwtPayload, q: ListOutletReportDto) {
     const page = Math.max(1, q.page ?? 1);
     const limit = Math.min(500, Math.max(1, q.limit ?? 50));
-    const { rows, total } = await this.loadOutletRows(user, q, (page - 1) * limit, limit);
-    return { columns: columnsForMode(reportMode(q.mode)), rows, total, page, limit };
+    const mode = reportMode(q.mode);
+    const where = this.outletReportWhere(user, q);
+    const columns = columnsForMode(mode);
+    const start = (page - 1) * limit;
+    const rowSort = !!q.sortBy && !isOutletSortKey(q.sortBy);
+    const dir: ReportSortDir = q.sortDir === 'desc' ? 'desc' : 'asc';
+
+    // The ORDERED row index (ids + counts only — never row data/photos) is cached ~60 s so page turns
+    // don't redo the ordering pass. The key is EVERYTHING that defines the result: the caller (role +
+    // user id) and the fully-resolved `where` (tenant scope, vendor fleet pin, every filter, the mode
+    // narrowing) + the sort. `fresh` (the screen's Refresh button) bypasses AND replaces the entry.
+    const cacheKey = JSON.stringify([
+      user.role,
+      user.sub,
+      where,
+      mode,
+      q.sortBy ?? null,
+      q.sortBy ? dir : null,
+    ]);
+    let order = q.fresh ? undefined : this.reportOrderCache.get(cacheKey);
+    if (!order) {
+      order = rowSort
+        ? this.toRowOrder(await this.rowSortEntries(where, mode, q.sortBy!, dir))
+        : await this.outletOrder(where, mode, q.sortBy, q.sortDir);
+      this.reportOrderCache.set(cacheKey, order);
+    }
+
+    if (order.kind === 'rows') {
+      const rows = await this.loadRowsForEntries(where, mode, order.entries.slice(start, start + limit));
+      return { columns, rows, total: order.entries.length, totalOutlets: order.totalOutlets, page, limit };
+    }
+
+    let total = 0;
+    let firstOffset = 0;
+    const pageSiteIds: string[] = [];
+    for (const s of order.outlets) {
+      const n = s.n;
+      if (total + n > start && total < start + limit) {
+        if (pageSiteIds.length === 0) firstOffset = start - total;
+        pageSiteIds.push(s.id);
+      }
+      total += n;
+    }
+    const totalOutlets = order.outlets.length;
+    let rows: ReportRow[] = [];
+    if (pageSiteIds.length > 0) {
+      const loaded = await this.prisma.site.findMany({
+        where: { AND: [where, { id: { in: pageSiteIds } }] },
+        include: outletReportInclude(mode),
+      });
+      const byId = new Map(loaded.map((s) => [s.id, s]));
+      rows = pageSiteIds
+        .map((id) => byId.get(id))
+        .filter((s) => s !== undefined)
+        .flatMap((s) => buildOutletExecutionRows(s as unknown as RepSite, mode))
+        .slice(firstOffset, firstOffset + limit);
+    }
+    return { columns, rows, total, totalOutlets, page, limit };
   }
 
   /**
@@ -986,8 +1300,9 @@ export class ReportsService {
    * GET /v1/reports/outlet-execution.xlsx — EVERY matching row as a streamed .xlsx (no row cap).
    * Rows follow the screen's click-to-sort (`sortBy`/`sortDir`, same whitelist as the JSON view) or the
    * default code order. Default order: pulled in {@link OUTLET_EXPORT_BATCH}-sized pages by a stable
-   * `id` cursor (unique, so inserts during a long export can't skip or duplicate rows); a custom sort
-   * pages over an ordered id snapshot instead (see below). Either way rows are written straight to the response
+   * `id` cursor (unique, so inserts during a long export can't skip or duplicate rows); an outlet-level
+   * sort pages over an ordered id snapshot instead, and a per-row column sort over the sorted row
+   * sort-key entries (see below) — the same row order the screen pages through. Either way rows are written straight to the response
    * stream, so peak memory is one batch regardless of tenant size. The explicit header list keeps a
    * zero-row export as a header-only sheet. Returns a Readable the controller hands to StreamableFile.
    */
@@ -1038,8 +1353,27 @@ export class ReportsService {
         }
         return [];
       };
+    } else if (!isOutletSortKey(q.sortBy)) {
+      // PER-ROW column sort: the same row sort-key pass as the screen (identical scope + mode +
+      // drill-down `onlyRecceIds`, identical comparator), then the full data for each
+      // OUTLET_EXPORT_BATCH-row slice is loaded by `id in` and emitted in exactly the sorted order.
+      const sortBy = q.sortBy;
+      const dir: ReportSortDir = q.sortDir === 'desc' ? 'desc' : 'asc';
+      let entries: RowSortEntry[] | null = null;
+      let offset = 0;
+      nextBatch = async () => {
+        if (entries === null) entries = await this.rowSortEntries(where, mode, sortBy, dir, onlyRecceIds);
+        while (offset < entries.length) {
+          const slice = entries.slice(offset, offset + OUTLET_EXPORT_BATCH);
+          offset += slice.length;
+          const rows = await this.loadRowsForEntries(where, mode, slice, onlyRecceIds);
+          const records = rows.map((r) => this.rowToXlsxRecord(r, origin, columns));
+          if (records.length > 0) return records;
+        }
+        return [];
+      };
     } else {
-      // CLICK-TO-SORT order: an ID SNAPSHOT, not a cursor. Prisma's cursor paging compares the
+      // OUTLET-LEVEL click-to-sort order: an ID SNAPSHOT, not a cursor. Prisma's cursor paging compares the
       // cursor row's orderBy values, which mis-pages on a NULL sort value (`= NULL` is never true →
       // rows after a blank region/state/… would be silently skipped). So: ONE light query takes every
       // matching Site id in the exact (whitelisted, id-tiebroken) sort order — ids only, no include,

@@ -432,15 +432,36 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
   Outlet Execution Report `GET /reports/outlet-execution(.xlsx/.pptx)` widened to VENDOR_HO
   (fleet-confined). ONE fixed 59-column layout (`CURATED_COLUMNS`; Beat Name / Address / Pincode from
   `Site.beatName/address/pincode` added 2026-11-18 after Name to be Printed / Outlet Status). Its `mode` (screen toggle **All | Recce | Installed**, default/omitted = `all`;
-  unknown → 400) narrows the Site `where` so `total`/paging match: `all` = every outlet incl. a
+  unknown → 400) narrows the Site `where`: `all` = every outlet incl. a
   "Not started" row; `recce` = outlets with ≥1 recce (`recces.some`), recce rows only; `installed` =
   outlets with ≥1 installed recce, installed recce rows only (+ before/after PPT slide; `all`/`recce` =
-  recce slide). The drill-down Excels call it with `all`/`installed`. Click-to-sort: `sortBy` (whitelist
-  `REPORT_SORT_KEYS` = outlet-level columns region/state/cluster/asmId/rsCode/rsName/outletCode/
-  outletName/beatName/outletStatus/address/pincode/outletUploadDate/vendor; else 400) + `sortDir` asc|desc → a fixed Site
-  `orderBy` (nullable fields `nulls: 'last'`) + `{ id: 'asc' }` tiebreaker, server-side across pages;
-  omitted = `code asc, id asc`. The .xlsx follows it (default: `id` cursor; custom sort: ordered id
-  snapshot, then `id in` batches re-ordered — no cursor on nullable sort keys). .pptx ignores it. Hourly `@Cron` digest, idempotent
+  recce slide). The drill-down Excels call it with `all`/`installed`. **Paging is BY REPORT ROW**
+  (owner 2026-11-23): 50 rows/page, `total` = row count, `totalOutlets` = distinct outlets (screen:
+  "1,812 rows · 1,503 outlets"); an outlet's recces may straddle pages. Click-to-sort on **every column
+  except the 4 photo columns** (`REPORT_SORT_KEYS` = `CURATED_COLUMNS` minus `PHOTO_COLUMN_KEYS`; else
+  400) + `sortDir` asc|desc, exact across pages. Two paths: (1) default / OUTLET-LEVEL key
+  (`OUTLET_SORT_KEYS` region/state/cluster/asmId/rsCode/rsName/outletCode/outletName/beatName/
+  outletStatus/address/pincode/lat/lng/outletUploadDate/vendor) → a fixed Site `orderBy` (nullable
+  `nulls: 'last'`; outletStatus = enum order, outletCode = raw code) + `{ id: 'asc' }`, ONE light query
+  of ids + mode-filtered `_count.recces` finds the page's outlets, which are loaded in full and sliced
+  to the 50-row window; (2) any other column → a ROW SORT-KEY pass: id-cursor batches of 2,000 outlets
+  with a minimal select (`rowSortSelect`: recce + installation scalars; posms only for `el1*/el2*`,
+  approver names only for approval columns), rows enumerated by the real builder in sort-key mode and
+  keyed off the BUILT cell (`cellSortValue`: dates by real IST date, numbers numerically, everything
+  else by the shown label, natural + case-insensitive), blanks LAST both directions, tiebreak outlet
+  code → site id → within-outlet row order; then only the page's outlets load in full. Measured
+  (in-memory, laptop) ~0.3–0.8 s at 20k rows, ~0.7–2.5 s at 50k (element-date columns slowest) + DB
+  time; memory = one light batch + ~150 B/row. **Page turns reuse the ordering:** the ORDERED row
+  index (ids + row counts only — never row data/photos) is cached per API instance (`ReportOrderCache`:
+  60 s TTL, LRU ≤ 50 entries and ≤ 300k ids total) keyed by caller role + user id + the fully-resolved
+  scoped `where` (tenant, vendor fleet pin, every filter, mode) + sort, so entries never cross tenants,
+  fleets or users. Consequence: between page turns the row ORDER/totals can be ≤ 60 s stale (row
+  CONTENT is always loaded live; a row deleted meanwhile just drops off its page). The screen's
+  **Refresh** (and error "Try again") sends `fresh=1` (DTO-whitelisted, only `1`) to bypass + replace
+  the entry; the .xlsx never uses the cache (always fresh). Omitted sort = code asc, id asc, recces app-first then
+  manual oldest-first. The .xlsx follows the same order (default: `id` cursor; outlet-level sort:
+  ordered id snapshot + `id in` batches; per-row sort: the same key pass, then 1,000-row slices).
+  .pptx ignores it (selection stays by outlet code). Hourly `@Cron` digest, idempotent
   via `EmailDigestLog`.
 - **`settings`** (floor admin): `GET/PUT /settings/capture` — per-tenant geo-fence config into
   `Client.settings.posmCapture`.

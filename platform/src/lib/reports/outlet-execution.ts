@@ -71,10 +71,13 @@ export interface Row {
   cells: Record<string, Cell>;
 }
 
+/** One page of the report. Paging is BY REPORT ROW (one per recce, + a "Not started" row per no-recce
+ *  outlet in `all` mode): `total` = the row count, `totalOutlets` = the distinct outlets behind them. */
 export interface OutletReportResult {
   columns: Column[];
   rows: Row[];
   total: number;
+  totalOutlets?: number;
   page: number;
   limit: number;
 }
@@ -87,40 +90,41 @@ export interface OutletReportFilters {
   vendorId?: string;
   /** The report variant. Omitted/`all` → every outlet; `recce` / `installed` narrow the outlets. */
   mode?: ReportMode;
-  /** Click-to-sort column (an OUTLET-LEVEL key from {@link SORTABLE_COLUMN_KEYS}); omitted → the
+  /** Click-to-sort column (any non-photo column key — see {@link isSortableColumn}); omitted → the
    *  server's default order (outlet code asc). Applied server-side across all pages + the .xlsx. */
   sortBy?: SortableColumnKey;
   sortDir?: SortDir;
+  /** On-screen fetch only: true ONLY for the Refresh button — the server skips its ~60 s cached row
+   *  ORDER (which page turns reuse) and re-orders from the DB now. Never sent by the .xlsx download
+   *  (the export is always fresh). */
+  fresh?: boolean;
   page?: number;
   limit?: number;
 }
 
 /**
- * The outlet-level report columns the server can sort by (mirrors the API's `REPORT_SORT_KEYS`
- * whitelist — any other key is a 400). Per-recce columns (recce / element / install / approval) are
- * NOT sortable: paging is by outlet.
+ * The 4 PHOTO columns — the ONLY report columns that are not click-to-sortable (mirrors the API's
+ * `PHOTO_COLUMN_KEYS`; its `REPORT_SORT_KEYS` whitelist = every other column, anything else → 400).
+ * Every other column sorts server-side, exactly across all pages (paging is by report row).
  */
-export const SORTABLE_COLUMN_KEYS = [
-  'region',
-  'state',
-  'cluster',
-  'asmId',
-  'rsCode',
-  'rsName',
-  'outletCode',
-  'outletName',
-  'beatName',
-  'outletStatus',
-  'address',
-  'pincode',
-  'outletUploadDate',
-  'vendor',
-] as const;
-export type SortableColumnKey = (typeof SORTABLE_COLUMN_KEYS)[number];
+export const PHOTO_COLUMN_KEYS = ['el1RecceImage', 'el2RecceImage', 'el1InstallImage', 'el2InstallImage'] as const;
+/** A click-to-sort column key (any non-photo report column). */
+export type SortableColumnKey = string;
 export type SortDir = 'asc' | 'desc';
 
 export function isSortableColumn(key: string): key is SortableColumnKey {
-  return (SORTABLE_COLUMN_KEYS as readonly string[]).includes(key);
+  return !!key && !(PHOTO_COLUMN_KEYS as readonly string[]).includes(key);
+}
+
+/**
+ * The header count text: rows AND outlets, honestly (paging is by row; an outlet can have several
+ * rows), e.g. "1,812 rows · 1,503 outlets". Falls back to rows only when the server sent no outlet count.
+ */
+export function reportCountLabel(total: number, totalOutlets: number | undefined): string {
+  const n = (v: number) => v.toLocaleString('en-IN');
+  const rows = `${n(total)} row${total === 1 ? '' : 's'}`;
+  if (totalOutlets == null) return rows;
+  return `${rows} · ${n(totalOutlets)} outlet${totalOutlets === 1 ? '' : 's'}`;
 }
 
 /** The header-click cycle for one column: unsorted → asc → desc → back to the default order (null). */
@@ -142,7 +146,7 @@ function toParams(f: OutletReportFilters): URLSearchParams {
   if (f.vendorId) p.set('vendorId', f.vendorId);
   // `all` is the server default → omitted (byte-identical to the pre-toggle request).
   if (f.mode === 'recce' || f.mode === 'installed') p.set('mode', f.mode);
-  // No sort → no params (byte-identical to the pre-sort request; the server keeps code asc).
+  // No sort → no params (the server keeps its default order: outlet code asc).
   if (f.sortBy && isSortableColumn(f.sortBy)) {
     p.set('sortBy', f.sortBy);
     p.set('sortDir', f.sortDir === 'desc' ? 'desc' : 'asc');
@@ -153,6 +157,7 @@ function toParams(f: OutletReportFilters): URLSearchParams {
 /** Fetch one on-screen page of the report. */
 export function fetchOutletReport(f: OutletReportFilters = {}): Promise<ApiResponse<OutletReportResult>> {
   const p = toParams(f);
+  if (f.fresh) p.set('fresh', '1');
   p.set('page', String(f.page ?? 1));
   p.set('limit', String(f.limit ?? 50));
   return api.get<OutletReportResult>(`/api/reports/outlet-execution?${p.toString()}`);

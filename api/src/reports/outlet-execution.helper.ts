@@ -27,6 +27,12 @@ import { reportOutletCode } from '../common/provisional-code';
 
 // ── Column + cell contract (authoritative — the FE builds to this verbatim) ────────────────────
 
+/**
+ * PAGING (owner decision 2026-11-23, "page by recce row"): the screen pages by REPORT ROW (50 rows per
+ * page; `total` = row count, `totalOutlets` = distinct outlets) and every non-photo column is
+ * click-to-sortable, sorted exactly across all pages — see the service's outletExecution.
+ */
+
 /** The display group a column belongs to (drives the FE's grouped header). */
 export type ColumnGroup =
   | 'outlet'
@@ -51,14 +57,12 @@ export type ReportMode = 'all' | 'recce' | 'installed';
 export const REPORT_MODES: readonly ReportMode[] = ['all', 'recce', 'installed'];
 
 /**
- * The OUTLET-LEVEL report columns the screen can click-to-sort (server-side, across all pages; the
- * .xlsx follows the same order). Each is a column `key` from {@link CURATED_COLUMNS} backed 1:1 by a
- * Site field (or the vendor relation's name) — the service maps them to a Prisma `orderBy` through a
- * fixed whitelist, so raw input never reaches the query. Recce / element / install / approval
- * columns are per-RECCE facts (an outlet has many) and are deliberately NOT sortable: paging is by
- * outlet. This is the DTO's `@IsIn` list (anything else → 400).
+ * The OUTLET-LEVEL report columns — each backed 1:1 by a Site field (or the vendor relation's name),
+ * so the service sorts them with a fixed Prisma `orderBy` (fast, DB-side). Every OTHER sortable column
+ * (recce / element / install / approval / audit / remarks …) is a per-ROW fact and is sorted by the
+ * service's row sort-key pass instead (see {@link cellSortValue}). Both paths page by REPORT ROW.
  */
-export const REPORT_SORT_KEYS = [
+export const OUTLET_SORT_KEYS = [
   'region',
   'state',
   'cluster',
@@ -71,10 +75,18 @@ export const REPORT_SORT_KEYS = [
   'outletStatus',
   'address',
   'pincode',
+  'lat',
+  'lng',
   'outletUploadDate',
   'vendor',
 ] as const;
-export type ReportSortKey = (typeof REPORT_SORT_KEYS)[number];
+export type OutletSortKey = (typeof OUTLET_SORT_KEYS)[number];
+
+/** The 4 PHOTO columns (their cells are `t: 'photo'`) — the only columns that are NOT sortable. */
+export const PHOTO_COLUMN_KEYS = ['el1RecceImage', 'el2RecceImage', 'el1InstallImage', 'el2InstallImage'] as const;
+
+/** A click-to-sort column key — any {@link CURATED_COLUMNS} key except a photo column. */
+export type ReportSortKey = string;
 export type ReportSortDir = 'asc' | 'desc';
 export const REPORT_SORT_DIRS: readonly ReportSortDir[] = ['asc', 'desc'];
 
@@ -195,6 +207,107 @@ export function columnsForMode(_mode: ReportMode): ReportColumn[] {
   return CURATED_COLUMNS;
 }
 
+/**
+ * The click-to-sort WHITELIST (the DTO's `@IsIn` list — anything else → 400): EVERY report column
+ * except the 4 photo columns, in column order. Sorting is server-side across all pages (paging is by
+ * REPORT ROW) and the .xlsx follows the same order.
+ */
+export const REPORT_SORT_KEYS: readonly string[] = CURATED_COLUMNS.map((c) => c.key).filter(
+  (k) => !(PHOTO_COLUMN_KEYS as readonly string[]).includes(k),
+);
+
+/** True when `key` is an outlet-level column the service can sort with a DB `orderBy`. */
+export function isOutletSortKey(key: string | undefined): key is OutletSortKey {
+  return !!key && (OUTLET_SORT_KEYS as readonly string[]).includes(key);
+}
+
+// ── Row sort keys (per-row columns) ─────────────────────────────────────────────────────────
+
+/** How a column's DISPLAYED value is compared: real date, number, or (natural) text. */
+export type SortKind = 'date' | 'number' | 'text';
+
+const DATE_SORT_COLUMNS = new Set([
+  'outletUploadDate',
+  'el1RecceDate',
+  'el2RecceDate',
+  'el1InstallDate',
+  'el2InstallDate',
+  'asmApprovalDate',
+  'hoApprovalDate',
+  'auditApprovalDate',
+  'installHoApprovalDate',
+]);
+const NUMBER_SORT_COLUMNS = new Set([
+  'lat',
+  'lng',
+  'el1TotalDimm',
+  'el2TotalDimm',
+  'el1RecceVar',
+  'el2RecceVar',
+  'el1InstallVar',
+  'el2InstallVar',
+]);
+
+export function sortKindFor(key: string): SortKind {
+  if (DATE_SORT_COLUMNS.has(key)) return 'date';
+  if (NUMBER_SORT_COLUMNS.has(key)) return 'number';
+  return 'text';
+}
+
+/** A row's comparable sort value; `null` = blank (always sorted LAST, in both directions). */
+export type SortValue = number | string | null;
+
+/**
+ * The sort value of a BUILT cell — derived from exactly what the report displays, so the order
+ * always matches the screen/xlsx: a date cell ("DD-MM-YYYY[ HH:mm]", IST) becomes a sortable
+ * YYYYMMDDHHmm number; a number cell ("3.2 m", "12.5", "19.240000") its numeric value; anything else
+ * the shown text (status chips by their LABEL). An empty cell / blank text / unparseable value → null.
+ */
+export function cellSortValue(cell: Cell | undefined, kind: SortKind): SortValue {
+  if (!cell || (cell.t !== 'text' && cell.t !== 'status')) return null;
+  const v = cell.v.trim();
+  if (!v) return null;
+  if (kind === 'date') {
+    const m = /^(\d{2})-(\d{2})-(\d{4})(?:\s+(\d{2}):(\d{2}))?$/.exec(v);
+    if (!m) return null;
+    return Number(`${m[3]}${m[2]}${m[1]}${m[4] ?? '00'}${m[5] ?? '00'}`);
+  }
+  if (kind === 'number') {
+    const n = Number.parseFloat(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  return v;
+}
+
+/** Natural, case-insensitive text order ("A2" < "A10"), shared so the sort is cheap at 50k rows. */
+const TEXT_COLLATOR = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
+
+/**
+ * Compare two sort values for direction `dir`; blanks (null) go LAST in BOTH directions. Returns 0 on
+ * a tie (the caller applies its stable outlet-code / site-id / row-order tiebreak).
+ */
+export function compareSortValues(a: SortValue, b: SortValue, dir: ReportSortDir): number {
+  if (a === null || b === null) return a === b ? 0 : a === null ? 1 : -1;
+  const c =
+    typeof a === 'number' && typeof b === 'number'
+      ? a - b
+      : TEXT_COLLATOR.compare(String(a), String(b));
+  return dir === 'desc' ? -c : c;
+}
+
+/**
+ * Which heavier relations the row sort-key pass must load to build `key`'s cell faithfully (the pass
+ * always loads the site identity + every recce's scalars + its installation's scalars; these flags
+ * add only what the column reads): `posms` for the per-element columns, `users` for the approver
+ * name / approver-gated date columns.
+ */
+export function rowSortNeeds(key: string): { posms: boolean; users: boolean } {
+  return {
+    posms: /^el[12]/.test(key),
+    users: /^(asm|ho|audit|installHo)Approv/.test(key),
+  };
+}
+
 // ── Minimal source shapes (a subset of the Prisma includes the service passes) ────────────────
 
 export interface RepPosmType {
@@ -310,16 +423,24 @@ const num = (v: unknown): number | null => {
   return Number.isFinite(n) ? n : null;
 };
 
+// Built ONCE (constructing an Intl.DateTimeFormat per cell is the dominant cost when the row sort-key
+// pass / a large xlsx formats tens of thousands of dates); formatting output is unchanged.
+const IST_DATE_TIME = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Kolkata',
+  day: '2-digit', month: '2-digit', year: 'numeric',
+  hour: '2-digit', minute: '2-digit', hour12: false,
+});
+const IST_DATE = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Kolkata',
+  day: '2-digit', month: '2-digit', year: 'numeric',
+});
+
 /** Deterministic IST date-time ("DD-MM-YYYY HH:mm"), or "" when absent/invalid. */
 export function fmtDateTime(d: Date | string | null | undefined): string {
   if (!d) return '';
   const date = typeof d === 'string' ? new Date(d) : d;
   if (Number.isNaN(date.getTime())) return '';
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Kolkata',
-    day: '2-digit', month: '2-digit', year: 'numeric',
-    hour: '2-digit', minute: '2-digit', hour12: false,
-  }).formatToParts(date);
+  const parts = IST_DATE_TIME.formatToParts(date);
   const g = (t: string) => parts.find((p) => p.type === t)?.value ?? '';
   return `${g('day')}-${g('month')}-${g('year')} ${g('hour')}:${g('minute')}`;
 }
@@ -329,10 +450,7 @@ export function fmtDate(d: Date | string | null | undefined): string {
   if (!d) return '';
   const date = typeof d === 'string' ? new Date(d) : d;
   if (Number.isNaN(date.getTime())) return '';
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Kolkata',
-    day: '2-digit', month: '2-digit', year: 'numeric',
-  }).formatToParts(date);
+  const parts = IST_DATE.formatToParts(date);
   const g = (t: string) => parts.find((p) => p.type === t)?.value ?? '';
   return `${g('day')}-${g('month')}-${g('year')}`;
 }
@@ -682,6 +800,8 @@ export function buildOutletExecutionRows(
   site: RepSite,
   mode: ReportMode = 'all',
   onlyRecceIds?: ReadonlySet<string>,
+  /** SORT-KEY mode — see {@link buildRecceRow}; rows/order are identical, only cells are trimmed. */
+  onlyColumn?: string,
 ): ReportRow[] {
   let recces = [...site.recces].sort((a, b) => {
     const [am, at, ai] = recceSortKey(a);
@@ -693,11 +813,11 @@ export function buildOutletExecutionRows(
   if (onlyRecceIds) recces = recces.filter((r) => onlyRecceIds.has(r.id));
   if (mode === 'installed') {
     recces = recces.filter((r) => !!r.installation);
-    return recces.map((r) => buildRecceRow(site, r, mode));
+    return recces.map((r) => buildRecceRow(site, r, mode, onlyColumn));
   }
   // Only `all` (unfiltered) emits the neutral "Not started" row for an outlet with no recce.
-  if (recces.length === 0) return onlyRecceIds || mode === 'recce' ? [] : [buildRecceRow(site, null, mode)];
-  return recces.map((r) => buildRecceRow(site, r, mode));
+  if (recces.length === 0) return onlyRecceIds || mode === 'recce' ? [] : [buildRecceRow(site, null, mode, onlyColumn)];
+  return recces.map((r) => buildRecceRow(site, r, mode, onlyColumn));
 }
 
 /**
@@ -710,6 +830,9 @@ export function buildRecceRow(
   site: RepSite,
   recce: RepRecce | null,
   _mode: ReportMode = 'all',
+  /** SORT-KEY mode (the service's row sort pass): only `onlyColumn`'s cell is guaranteed — the
+   *  per-element cells of the other slot / side are skipped. Never used for a displayed row. */
+  onlyColumn?: string,
 ): ReportRow {
   const bySlot = new Map<number, RepReccePosm & { id: string }>();
   for (const p of recce?.posms ?? []) bySlot.set(p.slotNo, p);
@@ -764,14 +887,32 @@ export function buildRecceRow(
     remarks: text(remarksLabel(recce, inst)),
   };
 
-  // Per-element (slot 1 / slot 2) recce + install cells.
-  for (const slot of [1, 2]) {
+  // Per-element (slot 1 / slot 2) recce + install cells. In SORT-KEY mode (`onlyColumn`) only the
+  // slot + side (recce vs install) that column lives in is built — the same code, just less of it.
+  const onlySlot = onlyColumn ? /^el([12])/.exec(onlyColumn)?.[1] : undefined;
+  const slots = !onlyColumn ? [1, 2] : onlySlot ? [Number(onlySlot)] : [];
+  const onlyInstallSide = !!onlyColumn && /^el[12]Install/.test(onlyColumn);
+  for (const slot of slots) {
     const rp = bySlot.get(slot) ?? null;
     const present = rp !== null;
     const k = `el${slot}`;
-    const recceGeo = present ? readPhoto(rp!.photo) : null;
     const ip = rp?.installPosm ?? null;
     const installGeo = ip ? readPhoto(ip.photo) : null;
+    if (!onlyColumn || onlyInstallSide) {
+      // Install side (built first so SORT-KEY mode can stop here for an install column).
+      cells[`${k}InstallDate`] = ip
+        ? text(fmtDateTime(installGeo!.capturedAt ?? inst?.capturedAt ?? null))
+        : empty();
+      // Lat/Long from the install photo geo, falling back to the InstallPosm capture coordinates.
+      const ilat = installGeo?.lat ?? num(ip?.captureLat) ?? undefined;
+      const ilng = installGeo?.lng ?? num(ip?.captureLng) ?? undefined;
+      cells[`${k}InstallLatLong`] = ip ? text(geoLatLngLabel(ilat, ilng)) : empty();
+      cells[`${k}InstallId`] = ip ? text(ip.id ?? '') : empty();
+      cells[`${k}InstallVar`] = ip ? text(metresLabel(num(ip.distanceFromRecce))) : empty();
+      cells[`${k}InstallImage`] = ip ? photoCell(ip.photo) : empty();
+      if (onlyInstallSide) continue;
+    }
+    const recceGeo = present ? readPhoto(rp!.photo) : null;
 
     // Recce side. "Element N Recce" shows what the rep ORIGINALLY recced: the originalElementName
     // snapshot when the element was later reclassified, else the live type name (FIX 5). "Element N
@@ -791,18 +932,6 @@ export function buildRecceRow(
     // committed reclassification naturally flows through posmType.name).
     cells[`${k}Audited`] = present ? text(rp!.posmType?.name) : empty();
     cells[`${k}RecceImage`] = present ? photoCell(rp!.photo, rp!.markup) : empty();
-
-    // Install side.
-    cells[`${k}InstallDate`] = ip
-      ? text(fmtDateTime(installGeo!.capturedAt ?? inst?.capturedAt ?? null))
-      : empty();
-    // Lat/Long from the install photo geo, falling back to the InstallPosm capture coordinates.
-    const ilat = installGeo?.lat ?? num(ip?.captureLat) ?? undefined;
-    const ilng = installGeo?.lng ?? num(ip?.captureLng) ?? undefined;
-    cells[`${k}InstallLatLong`] = ip ? text(geoLatLngLabel(ilat, ilng)) : empty();
-    cells[`${k}InstallId`] = ip ? text(ip.id ?? '') : empty();
-    cells[`${k}InstallVar`] = ip ? text(metresLabel(num(ip.distanceFromRecce))) : empty();
-    cells[`${k}InstallImage`] = ip ? photoCell(ip.photo) : empty();
   }
 
   return {

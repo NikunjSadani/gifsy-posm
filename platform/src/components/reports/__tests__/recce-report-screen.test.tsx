@@ -212,7 +212,7 @@ describe('RecceReportScreen — provisional (MAN-) outlet codes', () => {
   }, 15000);
 });
 
-describe('RecceReportScreen — click-to-sort (outlet-level columns, server-side)', () => {
+describe('RecceReportScreen — click-to-sort (every non-photo column, server-side)', () => {
   const columns = [
     { key: 'outletCode', label: 'Outlet Code', group: 'outlet', pinned: true },
     { key: 'outletName', label: 'Outlet Name', group: 'outlet', pinned: true },
@@ -224,6 +224,13 @@ describe('RecceReportScreen — click-to-sort (outlet-level columns, server-side
     { key: 'vendor', label: 'Vendor', group: 'location' },
     { key: 'recceStatus', label: 'Recce Status', group: 'profile' },
     { key: 'el1Type', label: 'Element 1 Recce', group: 'element1' },
+    { key: 'el1RecceDate', label: 'Element 1 Recce Date', group: 'element1' },
+    { key: 'el1InstallVar', label: 'Element 1 Installation Variation Distance', group: 'install' },
+    { key: 'remarks', label: 'Remarks', group: 'overall' },
+    { key: 'el1RecceImage', label: 'Element 1 Recce Image', group: 'element1' },
+    { key: 'el2RecceImage', label: 'Element 2 Recce Image', group: 'element2' },
+    { key: 'el1InstallImage', label: 'Element 1 Install Image', group: 'install' },
+    { key: 'el2InstallImage', label: 'Element 2 Install Image', group: 'install' },
   ];
   const pageOf = (page: number) => ({
     success: true,
@@ -231,6 +238,7 @@ describe('RecceReportScreen — click-to-sort (outlet-level columns, server-side
       columns,
       rows: [{ id: `r${page}`, outletCode: `P${page}`, outletName: `Outlet p${page}`, cells: {} }],
       total: 120,
+      totalOutlets: 97,
       page,
       limit: 50,
     },
@@ -243,21 +251,71 @@ describe('RecceReportScreen — click-to-sort (outlet-level columns, server-side
     fetchOutletReport.mockImplementation((q: { page: number }) => Promise.resolve(pageOf(q.page)));
   });
 
-  it('arrows/buttons only on sortable outlet columns; aria-sort none on those, absent elsewhere', async () => {
+  it('arrows/buttons on EVERY non-photo column; none on the 4 photo columns (aria-sort absent there)', async () => {
     render(<RecceReportScreen />);
     await screen.findByText('Page 1 of 3', undefined, { timeout: 5000 });
-    for (const l of ['Outlet Code', 'Outlet Name', 'Region', 'Beat Name', 'Outlet Status', 'Address', 'Pincode', 'Vendor']) {
-      expect(sortBtn(l)).toBeInTheDocument();
-      expect(th(l)).toHaveAttribute('aria-sort', 'none');
+    const photoKeys = ['el1RecceImage', 'el2RecceImage', 'el1InstallImage', 'el2InstallImage'];
+    for (const c of columns.filter((col) => !photoKeys.includes(col.key))) {
+      expect(screen.getByTestId(`sort-icon-${c.key}`)).toBeInTheDocument();
+      const btn = screen.getByRole('button', { name: `Sort by ${c.label} (ascending)` });
+      expect(btn.closest('th')).toHaveAttribute('aria-sort', 'none');
     }
-    for (const l of ['Recce Status', 'Element 1 Recce']) {
-      expect(screen.queryByRole('button', { name: new RegExp(`Sort by ${l}`) })).toBeNull();
-      expect(th(l)).not.toHaveAttribute('aria-sort');
+    for (const c of columns.filter((col) => photoKeys.includes(col.key))) {
+      expect(screen.queryByTestId(`sort-icon-${c.key}`)).toBeNull();
+      expect(screen.queryByRole('button', { name: new RegExp(`^Sort by ${c.label} `) })).toBeNull();
+      const header = screen.getAllByRole('columnheader').find((h) => h.textContent === c.label);
+      expect(header).toBeDefined();
+      expect(header).not.toHaveAttribute('aria-sort');
     }
-    expect(screen.queryByTestId('sort-icon-recceStatus')).toBeNull();
-    expect(screen.getByTestId('sort-icon-region')).toBeInTheDocument();
     // The first fetch carries no sort (server default order).
     expect(fetchOutletReport.mock.calls[0][0]).not.toHaveProperty('sortBy');
+  }, 15000);
+
+  it('the header shows rows AND outlets; a per-row column sorts server-side, resets to page 1, cycles to default', async () => {
+    render(<RecceReportScreen />);
+    await screen.findByText('Page 1 of 3', undefined, { timeout: 5000 });
+    expect(screen.getByTestId('report-count')).toHaveTextContent('120 rows · 97 outlets');
+
+    fireEvent.click(screen.getByRole('button', { name: /Next/ }));
+    await settled();
+    expect(lastQuery()).toMatchObject({ page: 2 });
+
+    const dateBtn = () => screen.getByRole('button', { name: /^Sort by Element 1 Recce Date / });
+    fireEvent.click(dateBtn());
+    await settled();
+    expect(lastQuery()).toMatchObject({ page: 1, sortBy: 'el1RecceDate', sortDir: 'asc' });
+    expect(dateBtn().closest('th')).toHaveAttribute('aria-sort', 'ascending');
+    fireEvent.click(dateBtn());
+    await settled();
+    expect(lastQuery()).toMatchObject({ page: 1, sortBy: 'el1RecceDate', sortDir: 'desc' });
+    fireEvent.click(dateBtn());
+    await settled();
+    expect(lastQuery()).not.toHaveProperty('sortBy');
+    expect(dateBtn().closest('th')).toHaveAttribute('aria-sort', 'none');
+
+    fireEvent.click(screen.getByRole('button', { name: /^Sort by Remarks / }));
+    await settled();
+    expect(lastQuery()).toMatchObject({ page: 1, sortBy: 'remarks', sortDir: 'asc' });
+  }, 15000);
+
+  it('Refresh sends fresh (bypasses the server\'s cached row order); page turns / sorts never do', async () => {
+    render(<RecceReportScreen />);
+    await screen.findByText('Page 1 of 3', undefined, { timeout: 5000 });
+    expect(fetchOutletReport.mock.calls[0][0]).not.toHaveProperty('fresh');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await settled();
+    expect(lastQuery()).toMatchObject({ page: 1, fresh: true });
+
+    fireEvent.click(screen.getByRole('button', { name: /Next/ }));
+    await settled();
+    expect(lastQuery()).toMatchObject({ page: 2 });
+    expect(lastQuery()).not.toHaveProperty('fresh');
+
+    fireEvent.click(screen.getByRole('button', { name: /^Sort by Region / }));
+    await settled();
+    expect(lastQuery()).toMatchObject({ page: 1, sortBy: 'region' });
+    expect(lastQuery()).not.toHaveProperty('fresh');
   }, 15000);
 
   it('Beat Name / Address / Pincode render in server order within their groups and sort server-side', async () => {

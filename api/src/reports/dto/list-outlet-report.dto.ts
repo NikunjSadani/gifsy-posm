@@ -59,10 +59,12 @@ export class ListOutletReportDto {
   mode?: ReportMode;
 
   /**
-   * Click-to-sort on an OUTLET-LEVEL column (server-side, across every page; the .xlsx download
-   * follows it). Whitelisted to {@link REPORT_SORT_KEYS} — any other value is a 400; the service maps
-   * the key to a fixed Prisma `orderBy` (raw input never reaches the query). Omitted ⇒ the default
-   * order (outlet code asc, id asc), byte-identical to the pre-sort behaviour. Ignored by .pptx.
+   * Click-to-sort on ANY non-photo report column (server-side, exact across every page — paging is by
+   * report row; the .xlsx download follows it). Whitelisted to {@link REPORT_SORT_KEYS} — any other
+   * value (incl. a photo column) is a 400. Outlet-level keys map to a fixed Prisma `orderBy`; every
+   * other key is sorted by the service's row sort-key pass (raw input never reaches the query).
+   * Omitted ⇒ the default order (outlet code asc, id asc, then the outlet's recces app-first /
+   * oldest-first). Ignored by .pptx.
    */
   @IsOptional()
   @IsIn([...REPORT_SORT_KEYS])
@@ -82,6 +84,14 @@ export class ListOutletReportDto {
   @IsOptional()
   @IsString()
   origin?: string;
+
+  /**
+   * `fresh=1` — the screen's Refresh button: bypass (and replace) the ~60 s cached row ORDER so the
+   * page reflects the DB right now. Page turns omit it and reuse the cached order. Only `1` accepted.
+   */
+  @IsOptional()
+  @IsIn(['1'])
+  fresh?: '1';
 
   @IsOptional()
   @Type(() => Number)
