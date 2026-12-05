@@ -30,6 +30,7 @@ export const GROUP_ORDER: ColumnGroup[] = [
   'element2',
   'install',
   'overall',
+  'cost',
   'audit',
 ];
 
@@ -43,6 +44,7 @@ export const GROUP_LABELS: Record<DisplayGroup, string> = {
   element2: 'Element 2',
   install: 'Installation',
   overall: 'Overall',
+  cost: 'Cost & payment',
   audit: 'Audit trail',
 };
 

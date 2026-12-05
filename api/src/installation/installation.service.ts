@@ -133,6 +133,10 @@ export class InstallationService {
             siteId: site.id,
             recceId: recce.id,
             submittedById: user.sub,
+            // The INSTALLING vendor, frozen now (payments are attributed to it even if this user is
+            // later moved to another vendor). The token's vendorId is the submitter's current vendor:
+            // a vendor change evicts every session, so a stale token can't carry an old one.
+            vendorId: user.vendorId ?? null,
             status: InstallationStatus.SUBMITTED,
             version: 1,
             capturedAt: prepared.capturedAt,

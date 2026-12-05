@@ -1,7 +1,8 @@
 'use client';
 
 /**
- * Users master — list + create + edit + deactivate/reactivate.
+ * Users master — list + create + edit + deactivate/reactivate, plus an "Activity" tab (the
+ * user-account activity log: who created users, changed roles / vendors, reset passwords).
  *
  * Roles: CLIENT_ADMIN · ASM · AUDITOR · VENDOR_HO · VENDOR_FIELD (GIFSY_ADMIN is not
  * provisionable here). The vendor picker shows ONLY for VENDOR_* roles (a vendor login must
@@ -23,6 +24,8 @@ import { ConfirmDialog } from '@/components/admin/confirm-dialog';
 import { StatusBadge } from '@/components/admin/status-badge';
 import { BulkActionPanel } from '@/components/admin/bulk-action-panel';
 import { Modal } from '@/components/ui/modal';
+import { Tabs } from '@/components/ui/tabs';
+import { UserActivityTab, EMPTY_ACTIVITY_FILTERS, type ActivityFilterState } from '@/components/users/user-activity-tab';
 import { cn } from '@/lib/utils';
 import { usersApi, vendorsApi, type UserCreate, type UserUpdate } from '@/lib/admin/api';
 import {
@@ -46,6 +49,8 @@ export default function UsersPage() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  // Kept here (not in the tab) so the Activity filters survive switching between the tabs.
+  const [activityFilters, setActivityFilters] = useState<ActivityFilterState>(EMPTY_ACTIVITY_FILTERS);
 
   const [editing, setEditing] = useState<Editing>(null);
   const [form, setForm] = useState({ ...emptyForm });
@@ -373,6 +378,13 @@ export default function UsersPage() {
         </div>
       </div>
 
+      <Tabs
+        items={[
+          {
+            value: 'users',
+            label: 'Users',
+            content: (
+              <>
       <div className="mb-4 max-w-sm">
         <div className="flex items-center gap-2 bg-white rounded-xl border border-gray-200 px-3 py-2 focus-within:border-[var(--brand-primary)] transition-colors">
           <Search className="h-4 w-4 text-gray-400 shrink-0" />
@@ -394,6 +406,17 @@ export default function UsersPage() {
         emptyTitle={search ? 'No matching users' : 'No users yet'}
         emptyDescription={search ? 'Try a different search.' : 'Create your first user to get started.'}
         rowClassName={(u) => (u.isActive ? undefined : 'opacity-60')}
+      />
+              </>
+            ),
+          },
+          // Who created users, changed roles / vendors, reset passwords, (de)activated logins (plan §6b).
+          {
+            value: 'activity',
+            label: 'Activity',
+            content: <UserActivityTab filters={activityFilters} onFiltersChange={setActivityFilters} />,
+          },
+        ]}
       />
 
       {/* Create user — tabbed Single entry / Bulk upload modal. */}

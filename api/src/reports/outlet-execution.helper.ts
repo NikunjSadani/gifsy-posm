@@ -44,7 +44,9 @@ export type ColumnGroup =
   | 'element2'
   | 'install'
   | 'overall'
-  | 'audit';
+  | 'audit'
+  /** Element cost / payment columns — ONLY for CLIENT_ADMIN / GIFSY_ADMIN callers. */
+  | 'cost';
 
 /** The report variant (the screen's All | Recce | Installed toggle). Every value resolves to the SAME
  *  full column layout (see {@link columnsForMode}); the mode only decides WHICH outlets/rows are listed
@@ -207,6 +209,50 @@ export const CURATED_COLUMNS: ReportColumn[] = [
  */
 export function columnsForMode(_mode: ReportMode): ReportColumn[] {
   return CURATED_COLUMNS;
+}
+
+/**
+ * The 4 COST columns (docs/plans/ELEMENT-COST-PAYMENTS-PLAN.md §5) — commercial data, so they are NOT
+ * part of {@link CURATED_COLUMNS}: they are appended (right after "Remarks", before the trailing photo
+ * links) ONLY for a caller allowed to see costs ({@link canSeeElementCosts}). A VENDOR_HO's report —
+ * screen JSON and .xlsx — and every other consumer of the shared builder (analytics drill-down xlsx,
+ * ASM approval-records xlsx) keep the exact 57-column layout. Their cells are filled by the payments
+ * module (`ElementCostService.costCellsForRecces`), never by the row builder.
+ *   - el1Cost / el2Cost — "₹1,234.50" (approved rate × final quantity, or the PAID snapshot amount);
+ *     a status chip "Rate missing" / "No state" / "Size missing" when it can't be costed; empty when
+ *     that element isn't installed.
+ *   - installCost — the sum of the installed elements' amounts; a status chip with the first problem
+ *     when any installed element can't be costed; empty when not installed.
+ *   - paymentStatus — "Unpaid" / "Paid PR-000N" / "Rate missing" / "No state" / "Size missing" /
+ *     "Not payable" (several distinct element statuses are joined with " · "); empty when not installed.
+ * NOT sortable (not in {@link REPORT_SORT_KEYS}; the DTO 400s them) — costs aren't part of the cached
+ * row-order pass.
+ */
+export const COST_COLUMNS: ReportColumn[] = [
+  { key: 'el1Cost', label: 'Element 1 Cost', group: 'cost' },
+  { key: 'el2Cost', label: 'Element 2 Cost', group: 'cost' },
+  { key: 'installCost', label: 'Installation Cost', group: 'cost' },
+  { key: 'paymentStatus', label: 'Payment Status', group: 'cost' },
+];
+
+/** The roles that may see the report's cost columns (owner 2026-12-05: HO admins only). */
+export const COST_VIEWER_ROLES: readonly string[] = ['CLIENT_ADMIN', 'GIFSY_ADMIN'];
+
+/** True when this role may see the cost columns. AUDITOR / VENDOR_HO / VENDOR_FIELD / ASM → false. */
+export function canSeeElementCosts(role: string | null | undefined): boolean {
+  return !!role && COST_VIEWER_ROLES.includes(role);
+}
+
+/**
+ * The report's column layout for a caller: {@link columnsForMode}, plus {@link COST_COLUMNS} inserted
+ * right after "Remarks" when `includeCosts` is true. With `includeCosts` false this returns the SAME
+ * array instance as columnsForMode (byte-identical output for everyone else).
+ */
+export function reportColumns(mode: ReportMode, includeCosts: boolean): ReportColumn[] {
+  const base = columnsForMode(mode);
+  if (!includeCosts) return base;
+  const at = base.findIndex((c) => c.key === 'remarks');
+  return [...base.slice(0, at + 1), ...COST_COLUMNS, ...base.slice(at + 1)];
 }
 
 /**
@@ -482,33 +528,83 @@ export function dimsLabel(dims: unknown): string {
   return 'NA';
 }
 
-/** Linear conversion → feet for every dimension unit (mirrors recce.service AREA_UNIT_TO_FT). */
-const AREA_UNIT_TO_FT: Record<string, number> = {
-  ft: 1, feet: 1, foot: 1,
-  in: 1 / 12, inch: 1 / 12, inches: 1 / 12,
-  cm: 0.0328084, mm: 0.00328084,
-  m: 3.28084, meter: 3.28084, metre: 3.28084,
+/**
+ * EXACT linear conversion → feet for every dimension unit the recce capture accepts (recce.service
+ * AREA_UNIT_TO_FT), as an integer ratio feet = value × num / den (1 ft = 12 in = 30.48 cm = 304.8 mm =
+ * 0.3048 m). Exact ratios replace the former rounded float factors (0.0328084…), so the area is the same
+ * on every path and never carries float noise.
+ */
+const UNIT_TO_FT_RATIO: Record<string, readonly [bigint, bigint]> = {
+  ft: [1n, 1n], feet: [1n, 1n], foot: [1n, 1n],
+  in: [1n, 12n], inch: [1n, 12n], inches: [1n, 12n],
+  cm: [25n, 762n], // 1 / 30.48
+  mm: [5n, 1524n], // 1 / 304.8
+  m: [1250n, 381n], meter: [1250n, 381n], metre: [1250n, 381n], // 1 / 0.3048
 };
+
+/** A finite JS number → its exact decimal value as (mantissa, scale): value = m / 10^scale. */
+function exactDecimal(n: number): { m: bigint; scale: number } | null {
+  if (!Number.isFinite(n)) return null;
+  const match = /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/i.exec(String(n));
+  if (!match) return null;
+  const [, sign, int, frac = '', exp = '0'] = match;
+  let m = BigInt(`${int}${frac}`);
+  let scale = frac.length - Number(exp);
+  if (scale < 0) {
+    m *= 10n ** BigInt(-scale);
+    scale = 0;
+  }
+  return { m: sign ? -m : m, scale };
+}
 
 /**
  * "Total Dimm(sqft)/unit" — for a DIMENSION element the total area in square feet (W×H normalised to
  * feet, mirroring the recce max-area math), rounded to 2 dp; for a UNIT element the unit count ("1"
- * per element line — a UNIT element stores no dimensions). "" when nothing renderable.
+ * per element line — a UNIT element stores no dimensions). "" when nothing renderable. (Display only:
+ * an unknown/blank unit is still shown as if feet, as before — the COST path refuses it instead, see
+ * {@link elementArea}.)
  */
 export function totalDimmLabel(dimensions: unknown, measurement: string | null | undefined): string {
   if (measurement === 'UNIT') return '1'; // one unit per element line (UNIT stores no W×H)
-  if (dimensions && typeof dimensions === 'object' && !Array.isArray(dimensions)) {
-    const d = dimensions as Record<string, unknown>;
-    const w = num(d.width);
-    const h = num(d.height);
-    if (w != null && h != null) {
-      const unit = typeof d.unit === 'string' ? d.unit.trim().toLowerCase() : 'ft';
-      const factor = AREA_UNIT_TO_FT[unit] ?? 1; // default to feet for an unknown/blank unit
-      const sqft = w * factor * (h * factor);
-      return String(Math.round(sqft * 100) / 100);
-    }
-  }
-  return '';
+  const centi = areaSqFtCenti(dimensions);
+  return centi == null ? '' : String(centi / 100);
+}
+
+/**
+ * THE area formula, shared by the report's "Total Dimm" column and the element-cost quantity: W × H
+ * normalised to feet with the EXACT unit ratio, in hundredths of a sq ft, rounded HALF-UP (away from
+ * zero) with integer maths — no float noise. Returns `{ centi, unit }`, where `unit` says whether the
+ * recorded unit was a known one ('known'), blank ('blank') or unrecognised ('unknown' — then `rawUnit`
+ * carries it); for blank/unknown the area is computed AS IF feet (the report's long-standing display
+ * default). Null when there is no numeric width + height.
+ */
+export function elementArea(
+  dimensions: unknown,
+): { centi: number; unit: 'known' | 'blank' | 'unknown'; rawUnit: string } | null {
+  if (!dimensions || typeof dimensions !== 'object' || Array.isArray(dimensions)) return null;
+  const d = dimensions as Record<string, unknown>;
+  const w = num(d.width);
+  const h = num(d.height);
+  if (w == null || h == null) return null;
+  const rawUnit = typeof d.unit === 'string' ? d.unit.trim() : '';
+  const ratio = UNIT_TO_FT_RATIO[rawUnit.toLowerCase()];
+  const [fn, fd] = ratio ?? [1n, 1n];
+  const W = exactDecimal(w);
+  const H = exactDecimal(h);
+  if (!W || !H) return null;
+  // centi = 100 · W · H · (fn/fd)²  =  N / D
+  const N = 100n * W.m * H.m * fn * fn;
+  const D = 10n ** BigInt(W.scale + H.scale) * fd * fd;
+  const neg = N < 0n;
+  const absN = neg ? -N : N;
+  const rounded = (2n * absN + D) / (2n * D); // half-up
+  const centi = Number(neg ? -rounded : rounded);
+  return { centi, unit: ratio ? 'known' : rawUnit ? 'unknown' : 'blank', rawUnit };
+}
+
+/** {@link elementArea}'s hundredths only (report display: an unknown/blank unit reads as feet). */
+export function areaSqFtCenti(dimensions: unknown): number | null {
+  return elementArea(dimensions)?.centi ?? null;
 }
 
 /**

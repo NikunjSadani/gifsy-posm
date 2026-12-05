@@ -197,6 +197,23 @@ export const HELP_CONTENT: Record<HelpRole, RoleGuide> = {
           'A rejection sends the work back so it can be corrected and re-submitted.',
         ],
       },
+      {
+        title: 'Enter element rates',
+        steps: [
+          'Open “Rates”. A rate is per vendor, state and element — ₹ per sq ft for sized elements, ₹ per piece for unit elements.',
+          'Use “Add rate” for one rate, or download the Excel template and upload many at once. Uploaded rows are saved as drafts.',
+          'Submit drafts to Head Office. Once approved a rate is locked — ask Head Office to unlock it if it needs to change.',
+        ],
+      },
+      {
+        title: 'Generate a payment report',
+        steps: [
+          'Open “Payments”, choose all vendors or some vendors, and click “Preview”. Nothing is saved yet.',
+          'Check the totals and the “Held” list — elements with no approved rate, no state on the outlet, or no size are left out and picked up by a later report once fixed.',
+          'Click “Generate payment report” and confirm. Everything in it is marked paid — this is final and cannot be undone.',
+          'The Excel downloads straight away and stays in the history for re-download.',
+        ],
+      },
     ],
   },
 
@@ -255,6 +272,14 @@ export const HELP_CONTENT: Record<HelpRole, RoleGuide> = {
         steps: [
           'Open “Analytics” for live dashboards on recce, install and audit progress.',
           'Open “Email reports” to set up scheduled email reports delivered to your inbox.',
+        ],
+      },
+      {
+        title: 'Approve element rates and track payments',
+        steps: [
+          'Open “Element rates” to approve the rates the auditor submitted, or send one back with a reason. Approved rates are locked.',
+          'To change an approved rate, “Unlock” it with a reason — the approved amount stays in force until the new amount is approved.',
+          'Open “Payments” for unpaid, paid and held costs per vendor and element, and to download past payment reports. The auditor generates payment reports.',
         ],
       },
     ],

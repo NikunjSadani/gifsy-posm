@@ -42,15 +42,18 @@ model Client {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  users     User[]
-  vendors   Vendor[]
-  sites     Site[]
-  posmTypes PosmType[]
+  users          User[]
+  vendors        Vendor[]
+  sites          Site[]
+  posmTypes      PosmType[]
   // Opposite relation fields required by Prisma for Recce.client / Installation.client
   // (the relations already exist on those models; these are the mandatory back-references).
-  recces    Recce[]
-  installs  Installation[]
-  bulkJobs  BulkJob[]
+  recces         Recce[]
+  installs       Installation[]
+  bulkJobs       BulkJob[]
+  // Element costs + payment reports (docs/plans/ELEMENT-COST-PAYMENTS-PLAN.md) — back-references.
+  elementRates   ElementRate[]
+  paymentReports PaymentReport[]
 
   @@map("clients")
 }
@@ -98,14 +101,20 @@ model User {
   sessions UserSession[]
 
   // reverse relations for actor stamps
-  asmSites             Site[]         @relation("SiteAsm")
-  approvedRecces       Recce[]        @relation("RecceApprover")
-  submittedRecces      Recce[]        @relation("RecceSubmitter")
-  auditedInstalls      Installation[] @relation("InstallAuditor")
-  submittedInstalls    Installation[] @relation("InstallSubmitter")
-  hoReviewedInstalls   Installation[] @relation("InstallHoReviewer")
-  hoReviewedRecces     Recce[]        @relation("RecceHoReviewer")
-  reclassifiedInstalls Installation[] @relation("InstallReclassifier")
+  asmSites             Site[]             @relation("SiteAsm")
+  approvedRecces       Recce[]            @relation("RecceApprover")
+  submittedRecces      Recce[]            @relation("RecceSubmitter")
+  auditedInstalls      Installation[]     @relation("InstallAuditor")
+  submittedInstalls    Installation[]     @relation("InstallSubmitter")
+  hoReviewedInstalls   Installation[]     @relation("InstallHoReviewer")
+  hoReviewedRecces     Recce[]            @relation("RecceHoReviewer")
+  reclassifiedInstalls Installation[]     @relation("InstallReclassifier")
+  // Element costs + payment reports — actor stamps.
+  submittedRates       ElementRate[]      @relation("ElementRateSubmitter")
+  approvedRates        ElementRate[]      @relation("ElementRateApprover")
+  updatedRates         ElementRate[]      @relation("ElementRateUpdater")
+  rateEvents           ElementRateEvent[]
+  generatedPayments    PaymentReport[]
 
   // Email is the login id — unique per tenant when set (Postgres NULLs are distinct, so pre-email
   // rows don't collide; a user can't log in until an admin assigns an email + password).
@@ -186,9 +195,12 @@ model Vendor {
   isActive  Boolean  @default(true)
   createdAt DateTime @default(now())
 
-  client Client @relation(fields: [clientId], references: [id])
-  users  User[]
-  sites  Site[]
+  client       Client              @relation(fields: [clientId], references: [id])
+  users        User[]
+  sites        Site[]
+  elementRates ElementRate[]
+  paymentLines PaymentReportLine[]
+  installs     Installation[]      @relation("InstallVendor")
 
   @@unique([clientId, code])
   @@map("vendors")
@@ -278,9 +290,11 @@ model PosmType {
   measurement       ElementMeasurement @default(DIMENSION)
   maxAreaSqFt       Float?
 
-  client               Client        @relation(fields: [clientId], references: [id])
+  client               Client              @relation(fields: [clientId], references: [id])
   reccePosms           ReccePosm[]
-  proposedInstallPosms InstallPosm[] @relation("InstallPosmProposedType")
+  proposedInstallPosms InstallPosm[]       @relation("InstallPosmProposedType")
+  elementRates         ElementRate[]
+  paymentLines         PaymentReportLine[]
 
   @@unique([clientId, code])
   @@map("posm_types")
@@ -406,14 +420,14 @@ model Recce {
 
 /// A single POSM planned at a site during recce (max 2 per recce).
 model ReccePosm {
-  id           String @id @default(cuid())
-  recceId      String
-  slotNo       Int // 1 or 2
-  posmTypeId   String
-  dimensions   Json // {width,height,unit} entered by the rep (numeric)
-  photo        Json // MediaValue {key, geo?} — the marked recce photo
-  markup       Json? // the on-image marked install-area annotation
-  qualityFlags Json? // {blur,lowLight,overexposed,lowAccuracy} — soft, computed at submit (duplicate stays a recce-level flag)
+  id                  String  @id @default(cuid())
+  recceId             String
+  slotNo              Int // 1 or 2
+  posmTypeId          String
+  dimensions          Json // {width,height,unit} entered by the rep (numeric)
+  photo               Json // MediaValue {key, geo?} — the marked recce photo
+  markup              Json? // the on-image marked install-area annotation
+  qualityFlags        Json? // {blur,lowLight,overexposed,lowAccuracy} — soft, computed at submit (duplicate stays a recce-level flag)
   // Snapshot of the element's AS-RECCED type name, captured the first time an auditor reclassifies
   // this element (so posmTypeId can hold the corrected/audited type while the report's "Element N
   // Recce" column still shows what the field rep originally recced). Null = never reclassified.
@@ -456,6 +470,12 @@ model Installation {
   // the report's "Direct Installation" column reads "No" for the normal recce→install path today.
   isDirect Boolean @default(false)
 
+  // The INSTALLING vendor, frozen at submit from the submitter's vendor at that moment (element-cost
+  // payments are attributed to it — docs/plans/ELEMENT-COST-PAYMENTS-PLAN.md §3). Nullable: legacy
+  // rows were back-filled best-effort from the submitter's vendor at migration time; a submitter with no
+  // vendor leaves it null (payments then fall back to the submitter's current vendor → outlet vendor).
+  vendorId String?
+
   // Auditor element-change (reclassify) proposal — SEPARATE from the audit-reject HO escalation above
   // so the two never collide on the install-HO queue (that one keys on status=AUDIT_REJECTED). The
   // auditor proposes a new element TYPE per element at audit (staged on InstallPosm.proposedPosmTypeId);
@@ -476,6 +496,7 @@ model Installation {
   auditedBy            User?         @relation("InstallAuditor", fields: [auditedById], references: [id])
   hoReviewedBy         User?         @relation("InstallHoReviewer", fields: [hoReviewedById], references: [id])
   reclassifyProposedBy User?         @relation("InstallReclassifier", fields: [reclassifyProposedById], references: [id])
+  vendor               Vendor?       @relation("InstallVendor", fields: [vendorId], references: [id], onDelete: Restrict)
   posms                InstallPosm[]
 
   @@index([clientId, status])
@@ -484,6 +505,7 @@ model Installation {
   // Per-outlet lookups (map pin detail's `site.installs`, the site→installs cascade): there was NO
   // siteId index at all (recceId is unique, but nothing led with siteId).
   @@index([siteId])
+  @@index([vendorId])
   @@map("installations")
 }
 
@@ -503,9 +525,12 @@ model InstallPosm {
   // ReccePosm.posmTypeId is untouched until commit; on HO approve it is written to ReccePosm and this clears. Null = no proposal.
   proposedPosmTypeId String?
 
-  installation     Installation @relation(fields: [installationId], references: [id], onDelete: Cascade)
-  reccePosm        ReccePosm    @relation(fields: [reccePosmId], references: [id])
-  proposedPosmType PosmType?    @relation("InstallPosmProposedType", fields: [proposedPosmTypeId], references: [id])
+  installation     Installation       @relation(fields: [installationId], references: [id], onDelete: Cascade)
+  reccePosm        ReccePosm          @relation(fields: [reccePosmId], references: [id])
+  proposedPosmType PosmType?          @relation("InstallPosmProposedType", fields: [proposedPosmTypeId], references: [id])
+  // The payment line that paid this installed element (null = not paid yet). UNIQUE on the line side
+  // (`installPosmId @unique`) is the "never paid twice" guarantee.
+  paymentLine      PaymentReportLine?
 
   @@map("install_posms")
 }
@@ -691,4 +716,171 @@ model AsmReminderLog {
   @@unique([clientId, asmUserId, periodKey])
   @@index([clientId])
   @@map("asm_reminder_logs")
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// ELEMENT COSTS + PAYMENT REPORTS — docs/plans/ELEMENT-COST-PAYMENTS-PLAN.md (owner 2026-12-05)
+//   A rate is per VENDOR × STATE × ELEMENT TYPE (D1). The AUDITOR enters it (DRAFT), submits it
+//   (SUBMITTED); HO (CLIENT_ADMIN / GIFSY_ADMIN) approves it (APPROVED = LOCKED), sends it back
+//   (→ DRAFT, reason) or unlocks it (→ DRAFT, reason; the last APPROVED amount stays in force).
+//   Costs and payment reports only ever use `approvedPaise`. Money = integer PAISE (BigInt).
+//   A payment line is unique per installed element (`installPosmId @unique`) — never paid twice.
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// The unit a rate is quoted in — follows the element type's `measurement`
+/// (DIMENSION → ₹ per sq ft; UNIT → ₹ per piece).
+enum ElementRateUnit {
+  SQFT
+  PIECE
+}
+
+/// DRAFT (auditor may edit) → SUBMITTED (waiting for HO; not editable) → APPROVED (= locked).
+enum ElementRateStatus {
+  DRAFT
+  SUBMITTED
+  APPROVED
+}
+
+/// One row per rate transition (the on-screen rate history).
+enum ElementRateAction {
+  CREATED
+  EDITED
+  SUBMITTED
+  APPROVED
+  SENT_BACK
+  UNLOCKED
+  UPLOADED
+}
+
+model ElementRate {
+  id              String            @id @default(cuid())
+  clientId        String
+  vendorId        String
+  /// Normalised state key: lower(trim(collapse-inner-spaces(state))) — common/state-key.ts (D5).
+  stateKey        String
+  /// The state as FIRST entered (display only; never re-written by later edits/uploads).
+  stateLabel      String
+  posmTypeId      String
+  unit            ElementRateUnit
+  /// The auditor's working amount (paise). Null only transiently; always set once created.
+  draftPaise      BigInt?
+  /// The amount IN FORCE (paise) — the last HO-approved amount. Null = never approved.
+  approvedPaise   BigInt?
+  /// The UNIT the approved amount was approved in — set ONLY on approve, together with approvedPaise +
+  /// approvedVersion. Costing pairs approvedPaise with THIS (never the draft `unit`), so an edited draft
+  /// unit / a measurement switch can't re-interpret an approved ₹/piece as ₹/sq ft without HO approval.
+  approvedUnit    ElementRateUnit?
+  /// Bumped on every approval (0 = never approved). Snapshotted onto each payment line.
+  approvedVersion Int               @default(0)
+  status          ElementRateStatus @default(DRAFT)
+  submittedById   String?
+  submittedAt     DateTime?
+  approvedById    String?
+  approvedAt      DateTime?
+  updatedById     String?
+  updatedAt       DateTime          @updatedAt
+  createdAt       DateTime          @default(now())
+
+  client       Client              @relation(fields: [clientId], references: [id])
+  vendor       Vendor              @relation(fields: [vendorId], references: [id])
+  posmType     PosmType            @relation(fields: [posmTypeId], references: [id])
+  submittedBy  User?               @relation("ElementRateSubmitter", fields: [submittedById], references: [id])
+  approvedBy   User?               @relation("ElementRateApprover", fields: [approvedById], references: [id])
+  updatedBy    User?               @relation("ElementRateUpdater", fields: [updatedById], references: [id])
+  events       ElementRateEvent[]
+  paymentLines PaymentReportLine[]
+
+  @@unique([clientId, vendorId, stateKey, posmTypeId])
+  @@index([clientId, status])
+  @@map("element_rates")
+}
+
+/// Immutable rate history: who did what, when, old → new amount, reason.
+model ElementRateEvent {
+  id        String            @id @default(cuid())
+  rateId    String
+  clientId  String
+  action    ElementRateAction
+  fromPaise BigInt?
+  toPaise   BigInt?
+  reason    String?
+  actorId   String
+  createdAt DateTime          @default(now())
+
+  rate  ElementRate @relation(fields: [rateId], references: [id])
+  actor User        @relation(fields: [actorId], references: [id])
+
+  @@index([rateId, createdAt])
+  @@index([clientId])
+  @@map("element_rate_events")
+}
+
+/// One generated payment report (FINAL — no undo, owner D3). `number` is a per-tenant sequence;
+/// `code` = PR-0001, PR-0002, … The Excel is ALWAYS rebuilt from the stored lines + `heldItems`.
+model PaymentReport {
+  id            String   @id @default(cuid())
+  clientId      String
+  number        Int
+  code          String
+  /// Vendor scope the auditor picked (empty = all vendors).
+  vendorIds     String[]
+  lineCount     Int
+  totalPaise    BigInt
+  heldCount     Int
+  /// Snapshot of the HELD (not included) elements at generation time — the "Held" sheet.
+  heldItems     Json     @default("[]")
+  generatedById String
+  generatedAt   DateTime @default(now())
+
+  client      Client              @relation(fields: [clientId], references: [id])
+  generatedBy User                @relation(fields: [generatedById], references: [id])
+  lines       PaymentReportLine[]
+
+  @@unique([clientId, number])
+  @@index([clientId, generatedAt])
+  @@map("payment_reports")
+}
+
+/// One PAID installed element — a frozen snapshot (qty, unit, rate, amount, rate id + version, and the
+/// outlet / vendor / element labels as they were) so later edits never alter a past report.
+model PaymentReportLine {
+  id             String          @id @default(cuid())
+  reportId       String
+  clientId       String
+  /// UNIQUE — an installed element can be paid at most once (the never-paid-twice guarantee).
+  installPosmId  String          @unique
+  installationId String
+  recceId        String
+  siteId         String
+  vendorId       String
+  stateLabel     String
+  posmTypeId     String
+  elementName    String
+  unit           ElementRateUnit
+  qty            Decimal         @db.Decimal(12, 2)
+  ratePaise      BigInt
+  amountPaise    BigInt
+  rateId         String
+  rateVersion    Int
+  // Display snapshot (added by the builder so the Excel is reproducible from the line alone).
+  slotNo         Int
+  outletCode     String
+  outletName     String
+  vendorCode     String
+  vendorName     String
+  elementCode    String
+  /// Set ("paid to outlet's vendor — installer has no vendor") when the line is attributed to the
+  /// outlet's vendor because the installation's submitter has no vendor (owner rule 2026-12-05).
+  vendorNote     String?
+  createdAt      DateTime        @default(now())
+
+  report      PaymentReport @relation(fields: [reportId], references: [id])
+  installPosm InstallPosm   @relation(fields: [installPosmId], references: [id])
+  rate        ElementRate   @relation(fields: [rateId], references: [id])
+  vendor      Vendor        @relation(fields: [vendorId], references: [id])
+  posmType    PosmType      @relation(fields: [posmTypeId], references: [id])
+
+  @@index([reportId])
+  @@index([clientId, vendorId])
+  @@map("payment_report_lines")
 }

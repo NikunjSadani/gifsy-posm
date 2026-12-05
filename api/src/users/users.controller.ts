@@ -6,6 +6,7 @@ import {
   Delete,
   Param,
   Body,
+  Query,
   HttpCode,
   HttpStatus,
   UploadedFile,
@@ -19,6 +20,7 @@ import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import { UsersService } from './users.service';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
+import { UserActivityQueryDto } from './dto/user-activity-query.dto';
 
 /**
  * Human-login admin API — served under /v1/users.
@@ -32,6 +34,18 @@ export class UsersController {
   @Get()
   list(@CurrentUser() user: JwtPayload) {
     return this.users.list(user);
+  }
+
+  /**
+   * GET /v1/users/activity?page&limit&action&targetUserId&actorId&from&to — the user-account activity
+   * log (plan §6b), newest first → `{ items: [{ id, at, action, actions[], actorId, actorName,
+   * actorRole, targetUserId, targetName, targetEmail, summary, changes: [{ field, label, from, to }],
+   * sensitive, source }], total, page, limit, truncated }`. Never contains a password value or hash.
+   * Declared BEFORE `:id` so the literal segment wins.
+   */
+  @Get('activity')
+  activity(@CurrentUser() user: JwtPayload, @Query() q: UserActivityQueryDto) {
+    return this.users.activity(user, q);
   }
 
   @Get(':id')

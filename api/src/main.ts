@@ -6,6 +6,7 @@ import { json, urlencoded }       from 'express';
 import { Logger as PinoLogger }   from 'nestjs-pino';
 import { AppModule }              from './app.module';
 import { configuredProxySecret }  from './common/throttle/client-ip';
+import { noStoreMiddleware }      from './common/http/no-store';
 
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
@@ -71,6 +72,10 @@ async function bootstrap() {
 
   // ── Security headers (Helmet) ────────────────────────────────────────────
   app.use(helmet());
+  // Every API response defaults to `Cache-Control: private, no-store` (+ Pragma) so no edge cache
+  // (Cloudflare) can ever store an auth-gated response or file download. Routes may override with
+  // another PRIVATE policy (media view: `private, max-age=300`). See common/http/no-store.ts.
+  app.use(noStoreMiddleware);
 
   // ── CORS ────────────────────────────────────────────────────────────────
   // Allow the configured frontend origin(s). Set CORS_ORIGINS in .env (comma-separated).

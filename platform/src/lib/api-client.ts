@@ -13,7 +13,7 @@
 
 export type ApiResponse<T> =
   | { success: true; data: T }
-  | { success: false; error: string; status?: number };
+  | { success: false; error: string; status?: number; details?: unknown };
 
 /**
  * AF-6: auth is the httpOnly `token` cookie, which same-origin fetches send
@@ -80,7 +80,15 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<ApiRespo
       if (res.status === 429) {
         return { success: false, error: TOO_MANY_REQUESTS_MESSAGE, status: 429 };
       }
-      return { success: false, error: body?.error ?? res.statusText, status: res.status };
+      // `details` = the error envelope's optional machine-readable `data` (e.g. the 409 problem list of
+      // POST /payments/reports). Only present when the server sent one.
+      const details = (body as { data?: unknown } | null)?.data;
+      return {
+        success: false,
+        error: body?.error ?? res.statusText,
+        status: res.status,
+        ...(details !== undefined ? { details } : {}),
+      };
     }
     // A bodyless 2xx (204 / empty) is a success with no payload.
     if (body == null) return { success: true, data: undefined as T };

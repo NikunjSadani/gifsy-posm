@@ -38,7 +38,9 @@ export type ColumnGroup =
   | 'element2'
   | 'install'
   | 'overall'
-  | 'audit';
+  | 'audit'
+  /** Element cost / payment columns — sent by the API ONLY to CLIENT_ADMIN / GIFSY_ADMIN (never AUDITOR / VENDOR_HO / ASM). */
+  | 'cost';
 
 /** A server-described column. The server owns the full column set, order, grouping, which are
  *  pinned sticky-left, and which are excel-only — the UI never hardcodes columns. */
@@ -51,6 +53,9 @@ export interface Column {
   /** Present only in the .xlsx export (audit-trail approver/date columns) — the on-screen
    *  table omits it to stay uncongested. */
   excelOnly?: boolean;
+  /** Cell alignment hint — `right` for money / numeric columns (e.g. the HO-admin-only
+   *  "Element 1 Cost" / "Installation Cost" columns). Absent → left. */
+  align?: 'left' | 'right';
 }
 
 /** A single curated cell. The `t` discriminant picks the renderer. */
@@ -112,8 +117,25 @@ export const PHOTO_COLUMN_KEYS = ['el1RecceImage', 'el2RecceImage', 'el1InstallI
 export type SortableColumnKey = string;
 export type SortDir = 'asc' | 'desc';
 
+/**
+ * The HO-admin-only (CLIENT_ADMIN / GIFSY_ADMIN) cost columns (api `COST_COLUMNS`, group `cost`). NOT sortable — the API's
+ * `REPORT_SORT_KEYS` excludes them (a sort on one would 400). The three money columns right-align.
+ */
+export const COST_COLUMN_KEYS = ['el1Cost', 'el2Cost', 'installCost', 'paymentStatus'] as const;
+export const MONEY_COLUMN_KEYS = ['el1Cost', 'el2Cost', 'installCost'] as const;
+
 export function isSortableColumn(key: string): key is SortableColumnKey {
-  return !!key && !(PHOTO_COLUMN_KEYS as readonly string[]).includes(key);
+  return (
+    !!key &&
+    !(PHOTO_COLUMN_KEYS as readonly string[]).includes(key) &&
+    !(COST_COLUMN_KEYS as readonly string[]).includes(key)
+  );
+}
+
+/** A column's alignment: the server's `align` hint when sent, else right for the known money columns. */
+export function columnAlign(c: Pick<Column, 'key' | 'align'>): 'left' | 'right' {
+  if (c.align) return c.align;
+  return (MONEY_COLUMN_KEYS as readonly string[]).includes(c.key) ? 'right' : 'left';
 }
 
 /**

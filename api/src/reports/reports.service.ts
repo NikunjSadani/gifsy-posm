@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import PptxGenJS from 'pptxgenjs';
 import { Jimp, defaultFormats } from 'jimp';
@@ -18,7 +18,9 @@ import {
 } from './outlet-pptx.helper';
 import {
   readPhoto,
-  columnsForMode,
+  reportColumns,
+  canSeeElementCosts,
+  COST_COLUMNS,
   cellSortValue,
   compareSortValues,
   isOutletSortKey,
@@ -44,6 +46,7 @@ import { ASM_REJECTED_WHERE } from '../common/asm-rejected';
 import { findSitesByOutletCodes, outletCodeKey, sameOutletCode } from '../common/outlet-code';
 import { displayOutletCode, PROVISIONAL_CODE_PREFIX } from '../common/provisional-code';
 import { streamXlsx, type HyperlinkCell } from '../common/xlsx';
+import { ElementCostService } from '../payments/element-cost.loader';
 import type { Readable } from 'node:stream';
 import {
   buildOutletExecutionRows,
@@ -437,6 +440,9 @@ export class ReportsService {
     private readonly prisma: PrismaService,
     private readonly msg91: Msg91Service,
     private readonly posmMedia: PosmMediaService,
+    // Element-cost columns (payments module). Optional so the many unit tests that build the service
+    // by hand keep working; without it the report simply never carries cost columns.
+    @Optional() private readonly elementCosts?: ElementCostService,
   ) {}
 
   // ── Config (tenant-scoped by the caller's clientId) ───────────────────────────────
@@ -1193,12 +1199,13 @@ export class ReportsService {
    *   - Any other (per-row) column: the row sort-key pass ({@link rowSortEntries}), then only the
    *     page's outlets are loaded in full.
    */
-  async outletExecution(user: JwtPayload, q: ListOutletReportDto) {
+  async outletExecution(user: JwtPayload, q: ListOutletReportDto, opts: { includeCosts?: boolean } = {}) {
     const page = Math.max(1, q.page ?? 1);
     const limit = Math.min(500, Math.max(1, q.limit ?? 50));
     const mode = reportMode(q.mode);
     const where = this.outletReportWhere(user, q);
-    const columns = columnsForMode(mode);
+    const withCosts = this.withCosts(user, opts.includeCosts);
+    const columns = reportColumns(mode, withCosts);
     const start = (page - 1) * limit;
     const rowSort = !!q.sortBy && !isOutletSortKey(q.sortBy);
     const dir: ReportSortDir = q.sortDir === 'desc' ? 'desc' : 'asc';
@@ -1225,6 +1232,7 @@ export class ReportsService {
 
     if (order.kind === 'rows') {
       const rows = await this.loadRowsForEntries(where, mode, order.entries.slice(start, start + limit));
+      if (withCosts) await this.attachCostCells(user, rows);
       return { columns, rows, total: order.entries.length, totalOutlets: order.totalOutlets, page, limit };
     }
 
@@ -1253,7 +1261,33 @@ export class ReportsService {
         .flatMap((s) => buildOutletExecutionRows(s as unknown as RepSite, mode))
         .slice(firstOffset, firstOffset + limit);
     }
+    if (withCosts) await this.attachCostCells(user, rows);
     return { columns, rows, total, totalOutlets, page, limit };
+  }
+
+  /**
+   * Cost columns gate (docs/plans/ELEMENT-COST-PAYMENTS-PLAN.md §5): ONLY when the caller explicitly
+   * asked for them (the reports controller does, for the Recce Report screen + xlsx) AND the caller's
+   * role may see costs (CLIENT_ADMIN / GIFSY_ADMIN only — never AUDITOR / VENDOR_HO / VENDOR_FIELD / ASM)
+   * AND the payments module is wired. Every other consumer (analytics drill-down xlsx, ASM approval
+   * records xlsx) passes nothing → the unchanged 57-column layout.
+   */
+  private withCosts(user: JwtPayload, requested: boolean | undefined): boolean {
+    return !!requested && canSeeElementCosts(user.role) && !!this.elementCosts;
+  }
+
+  /**
+   * Fill the 4 cost cells on each row (in place) — one batched lookup per page / export batch. A row
+   * whose recce has no installation (or a "Not started" row) gets empty cells, so every row always
+   * carries every cost key.
+   */
+  private async attachCostCells(user: JwtPayload, rows: ReportRow[]): Promise<void> {
+    if (!this.elementCosts || rows.length === 0) return;
+    const cells = await this.elementCosts.costCellsForRecces(rows.map((r) => r.id), tenantScope(user));
+    for (const r of rows) {
+      const c = cells.get(r.id);
+      for (const col of COST_COLUMNS) r.cells[col.key] = c?.[col.key] ?? { t: 'empty' };
+    }
   }
 
   /**
@@ -1320,22 +1354,27 @@ export class ReportsService {
     // Optional narrowing for the analytics drill-down export: restrict to these SITE IDS (exact cuid —
     // `id in`), and/or keep only rows for these RECCE ids (record-strict status tiles). Both only
     // ever NARROW the already-scoped query; an empty `siteIds` → `id in []` → zero rows.
-    opts: { siteIds?: ReadonlySet<string>; onlyRecceIds?: ReadonlySet<string> } = {},
+    // `includeCosts`: ONLY the Recce Report's own xlsx route sets it (role-gated again in withCosts);
+    // the analytics drill-down + ASM approval-records exports never do → unchanged 57 columns.
+    opts: { siteIds?: ReadonlySet<string>; onlyRecceIds?: ReadonlySet<string>; includeCosts?: boolean } = {},
   ): Readable {
     const mode = reportMode(q.mode);
     const where = this.outletReportWhere(user, q);
     if (opts.siteIds) where.id = { in: [...opts.siteIds] }; // exact outlet scoping for the drill-down export
-    const columns = columnsForMode(mode);
+    const withCosts = this.withCosts(user, opts.includeCosts);
+    const columns = reportColumns(mode, withCosts);
     const include = outletReportInclude(mode);
     const onlyRecceIds = opts.onlyRecceIds;
     // The FE passes its own `window.location.origin` so photo links can be ABSOLUTE on the public
     // app surface (the backend sits behind the Next proxy and can't reliably know it). Validated +
     // remapped per-cell in mediaHyperlinkTarget; an absent/invalid origin degrades to a relative link.
     const origin = q.origin;
+    const rowsToRecords = async (rows: ReportRow[]) => {
+      if (withCosts) await this.attachCostCells(user, rows);
+      return rows.map((r) => this.rowToXlsxRecord(r, origin, columns));
+    };
     const toRecords = (sites: unknown[]) =>
-      sites
-        .flatMap((s) => buildOutletExecutionRows(s as RepSite, mode, onlyRecceIds))
-        .map((r) => this.rowToXlsxRecord(r, origin, columns));
+      rowsToRecords(sites.flatMap((s) => buildOutletExecutionRows(s as RepSite, mode, onlyRecceIds)));
 
     let nextBatch: () => Promise<Record<string, string | HyperlinkCell>[]>;
     if (!q.sortBy) {
@@ -1356,7 +1395,7 @@ export class ReportsService {
           });
           if (sites.length < OUTLET_EXPORT_BATCH) exhausted = true;
           if (sites.length > 0) cursorId = sites[sites.length - 1].id;
-          const records = toRecords(sites);
+          const records = await toRecords(sites);
           if (records.length > 0) return records;
         }
         return [];
@@ -1375,7 +1414,7 @@ export class ReportsService {
           const slice = entries.slice(offset, offset + OUTLET_EXPORT_BATCH);
           offset += slice.length;
           const rows = await this.loadRowsForEntries(where, mode, slice, onlyRecceIds);
-          const records = rows.map((r) => this.rowToXlsxRecord(r, origin, columns));
+          const records = await rowsToRecords(rows);
           if (records.length > 0) return records;
         }
         return [];
@@ -1405,7 +1444,7 @@ export class ReportsService {
             include,
           });
           const byId = new Map(loaded.map((s) => [s.id, s]));
-          const records = toRecords(slice.map((id) => byId.get(id)).filter((s) => s !== undefined));
+          const records = await toRecords(slice.map((id) => byId.get(id)).filter((s) => s !== undefined));
           if (records.length > 0) return records;
         }
         return [];

@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { ReportsController } from './reports.controller';
 import { ReportsService } from './reports.service';
 import { ReportsCron } from './reports.cron';
+import { PaymentsModule } from '../payments/payments.module';
 
 /**
  * Reports module — per-tenant automated email digest (config + preview + manual send) and the
@@ -10,6 +11,8 @@ import { ReportsCron } from './reports.cron';
  * @Cron scheduler.
  */
 @Module({
+  // ElementCostService → the Recce Report's admin-only cost columns.
+  imports: [PaymentsModule],
   controllers: [ReportsController],
   providers: [ReportsService, ReportsCron],
   exports: [ReportsService],

@@ -19,7 +19,7 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
   LogOut, Building2, Users, Tags, MapPin, ClipboardList, BarChart3,
-  Mail, Settings, HelpCircle, ShieldCheck, ClipboardCheck, FileSpreadsheet, Menu, X, type LucideIcon,
+  Mail, Settings, HelpCircle, ShieldCheck, ClipboardCheck, FileSpreadsheet, Menu, X, IndianRupee, Wallet, type LucideIcon,
 } from 'lucide-react';
 import { RequireAuth } from '@/components/auth/require-auth';
 import { logout } from '@/lib/auth-client';
@@ -56,6 +56,13 @@ const SECTIONS: NavSection[] = [
       { href: '/admin/manual', label: 'Manual tasks', icon: ClipboardList },
       { href: '/admin/recce-ho-review', label: 'HO recce review', icon: ClipboardCheck },
       { href: '/admin/ho-review', label: 'HO review', icon: ShieldCheck },
+    ],
+  },
+  {
+    title: 'Costs',
+    items: [
+      { href: '/admin/rates', label: 'Element rates', icon: IndianRupee },
+      { href: '/admin/payments', label: 'Payments', icon: Wallet },
     ],
   },
   {

@@ -18,6 +18,12 @@ const del = async (label, fn) => {
 async function main() {
   await del('sessions', () => prisma.userSession.deleteMany({ where: { user: { clientId: cid, email: { notIn: KEEP } } } }));
   await del('bulkJobs', () => prisma.bulkJob.deleteMany({ where: { clientId: cid } })); // outlet upload/deactivate jobs
+  // Payment lines RESTRICT the install_posms the site cascade below removes, and rates RESTRICT
+  // vendors/posm types — so payments + rates go first (lines → reports → rate events → rates).
+  await del('paymentLines', () => prisma.paymentReportLine.deleteMany({ where: { clientId: cid } }));
+  await del('paymentReports', () => prisma.paymentReport.deleteMany({ where: { clientId: cid } }));
+  await del('rateEvents', () => prisma.elementRateEvent.deleteMany({ where: { clientId: cid } }));
+  await del('elementRates', () => prisma.elementRate.deleteMany({ where: { clientId: cid } }));
   await del('sites', () => prisma.site.deleteMany({ where: { clientId: cid } })); // cascades recces/installs/posms
   await del('imageHashes', () => prisma.imageHash.deleteMany({ where: { clientId: cid } }));
   await del('asmReminders', () => prisma.asmReminderLog.deleteMany({ where: { clientId: cid } }));

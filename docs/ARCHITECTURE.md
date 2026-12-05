@@ -39,7 +39,7 @@ mismatch).
 | `GIFSY_ADMIN` | platform operator | everything; **bypasses every `@Roles` check** (`guards/roles.guard.ts`); platform-wide reads when un-assumed |
 | `CLIENT_ADMIN` | tenant admin | full admin of their own tenant |
 | `ASM` | area sales manager | approve/reject recces **in their territory** (`site.asmUserId = user.sub`) |
-| `AUDITOR` | auditor | approve/reject installations (their tenant) |
+| `AUDITOR` | auditor | approve/reject installations (their tenant); enter/submit/upload element rates and generate payment reports (§15) |
 | `VENDOR_HO` | vendor head office | read-only, **confined to their vendor fleet** |
 | `VENDOR_FIELD` | field rep | capture recces + installations for their vendor fleet |
 
@@ -214,7 +214,9 @@ columns stay camelCase.
 - **Installation** — one per recce. **`recceId @unique`** (one install per recce). `submittedById`,
   `status` (SUBMITTED | AUDIT_APPROVED | AUDIT_REJECTED), `version`, auditor fields, **install-HO fields**
   (`hoReviewStatus`, `hoReviewedById?`, `hoReviewedAt?`, `hoRejectionReason?` — note install has **no**
-  rejection reason *code*, unlike recce), and **`isDirect Boolean @default(false)`** (dormant
+  rejection reason *code*, unlike recce), **`vendorId?`** (the INSTALLING vendor, frozen at submit from
+  the submitter's vendor; FK RESTRICT, indexed; back-filled best-effort by migration
+  `20261205120000_element_costs_payments` — payments attribution, §15), and **`isDirect Boolean @default(false)`** (dormant
   "direct installation" flag).
 - **InstallPosm** — the installed-Element photo. **`reccePosmId @unique`** (1:1 to its recce Element).
   `captureLat/Lng`, `geoFenceOk?`, `distanceFromRecce?`, `beforeAfterDiffOk?`, `qualityFlags?`
@@ -241,7 +243,28 @@ columns stay camelCase.
   `createdById`. Raw partial unique index `bulk_jobs_one_active_per_tenant` (clientId) WHERE status
   IN (QUEUED, RUNNING) = ONE active outlet job per tenant across both kinds (§10).
 
+### Element costs + payments (migration `20261205120000_element_costs_payments`, additive; §15)
+- **ElementRate** (`element_rates`) — one rate per `(clientId, vendorId, stateKey, posmTypeId)` (UNIQUE).
+  `stateKey` = `common/state-key.ts` normalisation, `stateLabel` = as first entered, `unit` SQFT|PIECE,
+  `draftPaise` (auditor's working amount) vs `approvedPaise` + `approvedUnit` (the amount IN FORCE and
+  the unit it was approved in — set only on approve; null = never approved),
+  `approvedVersion` (0 = never), `status` DRAFT|SUBMITTED|APPROVED, submitted/approved/updated actor stamps.
+- **ElementRateEvent** (`element_rate_events`) — immutable history: `action` (CREATED, EDITED, SUBMITTED,
+  APPROVED, SENT_BACK, UNLOCKED, UPLOADED), `fromPaise`/`toPaise`, `reason`, `actorId`.
+- **PaymentReport** (`payment_reports`) — FINAL; `@@unique([clientId, number])`, `code` PR-0001…,
+  `vendorIds[]` (empty = all), `lineCount`, `totalPaise`, `heldCount`, `heldItems` (JSON snapshot of the
+  held list), `generatedById/At`.
+- **PaymentReportLine** (`payment_report_lines`) — one PAID installed element. **`installPosmId @unique`
+  = never paid twice.** Frozen snapshot: qty Decimal(12,2), unit, ratePaise, amountPaise, rateId,
+  rateVersion, stateLabel, slotNo, outlet code/name, vendor code/name (the INSTALLING vendor), element
+  code/name, `vendorNote` (set when the outlet's vendor was paid because the installer had none).
+- Money is integer **paise** (BigInt) everywhere; APIs return paise as JSON numbers (`…Paise`).
+- FKs are RESTRICT: a site/installation with a paid element can't be hard-deleted (the app only
+  soft-deletes; `api/scripts/cleanup-e2e-fixtures.mjs` deletes payment lines/reports + rates first).
+
 ### Enums
+`ElementRateUnit` (SQFT, PIECE) · `ElementRateStatus` (DRAFT, SUBMITTED, APPROVED) · `ElementRateAction`
+(CREATED, EDITED, SUBMITTED, APPROVED, SENT_BACK, UNLOCKED, UPLOADED) ·
 `UserRole` (GIFSY_ADMIN, CLIENT_ADMIN, ASM, AUDITOR, VENDOR_HO, VENDOR_FIELD) · `AuditAction` (CREATE,
 UPDATE, DELETE, LOGIN, LOGOUT, APPROVE, REJECT, EXPORT, IMPORT) · `SiteStatus` (ACTIVE, INACTIVE) ·
 `ElementMeasurement` (DIMENSION, UNIT) · `RecceStatus` (SUBMITTED, APPROVED, REJECTED) · `RecceMode`
@@ -398,6 +421,24 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
   none); last-active-admin + self-lockout guards; deactivate / role-or-vendor change / password reset
   **evict all sessions**; **bulk upsert keys on `(clientId, email)`** and an existing login updates only
   name/phone/promoter/password (never role/vendor/isActive); GIFSY_ADMIN emails reserved from upload.
+  **User activity log** (plan §6b, 2026-12-05): `GET /users/activity?page&limit&action&targetUserId&
+  actorId&from&to` (admin; tenant-scoped via `AuditLog.metadata.clientId`, legacy logout-all rows by
+  tenant user ids; un-assumed GIFSY platform-wide) → `{ items: [{ id, at, action, actions[], actorId,
+  actorName, actorRole, targetUserId, targetName, targetEmail, summary, changes[{field,label,from,to}],
+  sensitive, source }], total, page, limit, truncated }`, newest first, derived in
+  `users/user-activity.ts` from USER CREATE / UPDATE / DELETE / IMPORT rows + SESSION
+  `logout_all_sessions`. Actions: USER_CREATED, ROLE_CHANGED, VENDOR_CHANGED, PASSWORD_RESET,
+  USER_ACTIVATED, USER_DEACTIVATED, DETAILS_CHANGED, BULK_UPLOAD, BULK_DEACTIVATE, SESSIONS_LOGGED_OUT.
+  `sensitive` = role change into/out of AUDITOR or CLIENT_ADMIN (or created in one), or a password reset
+  of an AUDITOR / CLIENT_ADMIN / GIFSY_ADMIN account (owner D-B). Legacy rows read honestly: a create
+  without the flag → "password status not recorded"; an unflagged no-change update → "no recorded change
+  (older entry)". The bulk upload writes its per-user rows INSIDE its transaction, and an UPDATE row only
+  when a field (or the password) actually changed. `from`/`to` =
+  `YYYY-MM-DD` IST days (inclusive). The action filter + paging run over the derived items of at most
+  the 20,000 newest matching rows (`truncated`). Every user write records non-secret flags in
+  `metadata` — `passwordSet` / `passwordReset` / `sessionsRevoked` / `source: 'BULK_UPLOAD'` — never a
+  password or hash; the bulk upload writes one row per created / password-reset user besides its batch
+  row. Password resets before 2026-12-05 were not flagged, so they don't appear.
 
 ### Pipeline
 - **`recce`** (floor VENDOR_FIELD): `POST /recce` (APP), `POST /recce/manual`, `GET /recce`,
@@ -474,6 +515,17 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
   ordered id snapshot + `id in` batches; per-row sort: the same key pass, then 1,000-row slices).
   .pptx ignores it (selection stays by outlet code). Hourly `@Cron` digest, idempotent
   via `EmailDigestLog`.
+- **Recce Report cost columns** (2026-12-05, §15): for a CLIENT_ADMIN / GIFSY_ADMIN caller the
+  report's `columns` (screen JSON) and the `.xlsx` gain 4 columns right after Remarks — `el1Cost`
+  "Element 1 Cost", `el2Cost` "Element 2 Cost", `installCost` "Installation Cost", `paymentStatus`
+  "Payment Status" (group `cost`, `COST_COLUMNS`) — filled per page / per export batch by
+  `ElementCostService.costCellsForRecces` (one query for the rows' installed elements + one for the
+  approved rates). **VENDOR_HO never receives them** (neither columns nor cells, JSON or xlsx); the
+  analytics drill-down xlsx and the ASM approval-records xlsx never opt in (unchanged 57 columns). Gate =
+  the reports controller passes `includeCosts: canSeeElementCosts(role)` and the service re-checks the
+  role. Cost columns are **not sortable** (not in `REPORT_SORT_KEYS` → 400); the 60 s order cache key
+  already includes role + user id. `COST_VIEWER_ROLES` = CLIENT_ADMIN, GIFSY_ADMIN only (owner
+  2026-12-05: auditors have no Recce Report access).
 - **`settings`** (floor admin): `GET/PUT /settings/capture` — per-tenant geo-fence config into
   `Client.settings.posmCapture`.
 - **`media`** (all authenticated): `POST /media/upload` (5 MB, magic-byte sniff, stores original bytes,
@@ -527,6 +579,26 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
   - The PPTX export reads ORIGINALS via `viewMedia` and downscales itself (unchanged, bar the decode
     guard; it does NOT apply EXIF orientation); the xlsx export only links to `/api/media/view?key=`.
 - **`manual`** — the ad-hoc survey module (see §11).
+
+### Element costs + payments (§15) — tenant-pinned; un-assumed GIFSY_ADMIN → 400 "Assume a tenant"
+| Route | Roles | Notes |
+|---|---|---|
+| `GET /element-rates?vendorId&state&posmTypeId&status` | AUDITOR, CLIENT_ADMIN, GIFSY_ADMIN | `{ rates }` |
+| `PUT /element-rates` `{vendorId, state, posmTypeId, amount}` | **AUDITOR only** | create/edit DRAFT → `{ rate, warning }`; 409 if SUBMITTED/APPROVED |
+| `POST /element-rates/:id/submit`, `POST /element-rates/submit {ids}` | **AUDITOR only** | DRAFT → SUBMITTED |
+| `POST /element-rates/:id/approve {expectedDraftPaise}`, `POST /element-rates/approve {items:[{id, expectedDraftPaise}]}` | CLIENT_ADMIN, GIFSY_ADMIN | SUBMITTED → APPROVED (approvedPaise + approvedUnit := draft, version+1); draft ≠ expected → 409 / failed item |
+| `POST /element-rates/:id/send-back {reason}` | CLIENT_ADMIN, GIFSY_ADMIN | SUBMITTED → DRAFT |
+| `POST /element-rates/:id/unlock {reason}` | CLIENT_ADMIN, GIFSY_ADMIN | APPROVED → DRAFT, approved amount stays in force |
+| `GET /element-rates/:id/history` | AUDITOR, CLIENT_ADMIN, GIFSY_ADMIN | `{ rate, events }` |
+| `GET /element-rates/vendors` | AUDITOR, CLIENT_ADMIN, GIFSY_ADMIN | `{ vendors: [{id, code, name, isActive}] }` by name: ACTIVE + inactive-with-a-rate (the auditor can't call admin-only `GET /vendors`; element types come from `GET /posm-types`, already AUDITOR-readable, active only) |
+| `GET /element-rates/template.xlsx`, `POST /element-rates/upload` | **AUDITOR only** | sync; ≤ 5 MB / 5,000 rows; error + success base64 files |
+| `GET /payments/summary?vendorId` | AUDITOR, CLIENT_ADMIN, GIFSY_ADMIN | vendor × element: unpaid / paid / held / not payable |
+| `POST /payments/preview {vendorIds}` | **AUDITOR only** | no writes |
+| `POST /payments/reports {vendorIds, confirmTotalPaise, confirmLineCount, fingerprint}` | **AUDITOR only** | FINAL; 409 on total / count / fingerprint mismatch or a concurrent run |
+| `GET /payments/reports`, `GET /payments/reports/:id.xlsx` | AUDITOR, CLIENT_ADMIN, GIFSY_ADMIN | history; xlsx from the stored snapshot |
+VENDOR_HO / VENDOR_FIELD / ASM → 403 on every route. "**only**" routes are re-checked in the service
+(GIFSY_ADMIN passes every `@Roles`, so without it an operator could both enter and approve a rate, or
+generate a payment report).
 
 ---
 
@@ -744,7 +816,8 @@ bulk-deactivate. Rules that matter:
 - **Vendor HO** (`/vendor/*`, VENDOR_HO): `/vendor` (fleet dashboard), `/vendor/execution-report`
   (fleet-scoped report).
 - **Admin** (`/admin/*`, CLIENT_ADMIN + GIFSY_ADMIN): `/admin` (→ analytics), `/admin/analytics`,
-  `/admin/vendors`, `/admin/sites`, `/admin/posm-types`, `/admin/users`, `/admin/settings`,
+  `/admin/vendors`, `/admin/sites`, `/admin/posm-types`, `/admin/users` (tabs **Users** + **Activity** —
+  the user-activity log, `components/users/user-activity-tab.tsx`), `/admin/settings`,
   `/admin/reports`, `/admin/execution-report`, `/admin/ho-review(/[id])` (install escalation),
   `/admin/recce-ho-review(/[id])` (recce HO review), `/admin/manual` + `/admin/manual/new` +
   `/admin/manual/[id]` + `/admin/manual/submissions/[id]` (ad-hoc tasks).
@@ -792,3 +865,77 @@ Full topology, the "how to tell what's serving" commands, and a serving-SHA log:
 - The deploy pipeline runs the same gates (`.github/workflows/test.yml`); a red suite blocks the deploy.
 - Money/auth/identity/destructive paths get a dual adversarial audit; user-facing changes get a UI/UX
   review lane (working agreement #5).
+
+---
+
+## 15. Element costs, rate approval & payment reports (2026-12-05)
+
+Design + owner decisions: [plans/ELEMENT-COST-PAYMENTS-PLAN.md](plans/ELEMENT-COST-PAYMENTS-PLAN.md).
+Modules `api/src/element-rates/` and `api/src/payments/`; shared helpers `common/state-key.ts`,
+`common/money.ts`.
+
+- **Rates** — per vendor × state × element type. State key = `lower(trim(collapse-spaces(strip
+  zero-width(state))))` (zero-width = U+200B–U+200F incl. LRM/RLM, U+00AD soft hyphen, U+2060, U+FEFF; one helper for the rate AND the outlet
+  side; state ≤ 100 chars). Unit follows the element type's `measurement` (DIMENSION → ₹/sq ft, UNIT →
+  ₹/piece); amount > 0, ≤ 2 dp, ≤ ₹10,00,000, stored as paise. Inactive vendors / element types are
+  refused (PUT 400, upload row error). State machine (status-guarded writes + an event row + a central
+  `AuditLog` row `ELEMENT_RATE` per submit / approve / send-back / unlock, 409 on a lost race):
+  DRAFT ─submit→ SUBMITTED ─approve→ APPROVED (locked); SUBMITTED ─send-back(reason)→ DRAFT;
+  APPROVED ─unlock(reason)→ DRAFT with `approvedPaise` + **`approvedUnit`** KEPT in force until the next
+  approval. **Approve sets `approvedPaise`, `approvedUnit` (= the draft unit) and `approvedVersion`
+  together — costing only ever pairs `approvedPaise` with `approvedUnit`**, never the editable draft
+  `unit`. **Approve-what-you-saw:** approve takes `{ expectedDraftPaise }` (bulk: `{ items: [{ id,
+  expectedDraftPaise }] }`); a different current draft → 409 (bulk: a `failed` item). Submit / approve
+  refuse a rate whose unit no longer matches the element's measurement. A PUT / upload whose state
+  matches no outlet the vendor INSTALLED (same attribution as costing) or services saves but returns a
+  typo `warning`.
+- **Upload** (synchronous): `vendor_code, state, element_code, unit (optional check), rate`; rows become
+  / overwrite DRAFTs (event UPLOADED); SUBMITTED / APPROVED rows are rejected "Locked — …"; unknown,
+  inactive or **ambiguous** (codes colliding ignoring case) vendor/element, blank or > 100-char state, bad
+  rate/unit, in-file duplicates → error rows. The 5,000-row cap counts real DATA rows (formatted-but-empty
+  rows never count; error rows keep their real sheet row number); a hard cap refuses a sheet whose
+  recorded extent exceeds 2,00,000 rows (file ≤ 5 MB). Draft create / edit also write a central
+  `AuditLog` row (same transaction). All valid rows + an `IMPORT` audit row save
+  in ONE transaction (a row locked mid-upload → 409, nothing saved). Reports are formula-injection safe.
+- **Cost of an installed element** (`payments/element-cost.ts`, pure): qty = DIMENSION → area in sq ft
+  from the FINAL `ReccePosm.dimensions` via `elementArea` (reports helper — EXACT integer maths with exact
+  unit ratios: 1 ft = 12 in = 30.48 cm = 304.8 mm = 0.3048 m; half-up to 2 dp; shared with the report's
+  "Total Dimm" display), UNIT → 1. An unknown or blank size unit is held SIZE_MISSING for costing ("Unknown
+  size unit 'cms'") — the report display keeps treating it as feet. Rate = the APPROVED rate (amount +
+  `approvedUnit`) for (attributed vendor, outlet state key, current element type). Amount =
+  round-half-up(qty × rate) in paise; an amount that rounds to ₹0 is held AMOUNT_ZERO. **Payable** =
+  audit-approved (`isInstallAudited`). Status order: PAID (payment line snapshot wins) → NOT_PAYABLE →
+  NO_STATE → SIZE_MISSING → RATE_MISSING (no vendor, no approved rate, or approvedUnit ≠ the element's
+  measurement) → AMOUNT_ZERO → UNPAID.
+- **Vendor attribution (owner 2026-12-05) = the vendor who INSTALLED** (`attributedVendor` /
+  `attributedVendorWhere` in `payments/element-cost.loader.ts`): (1) `Installation.vendorId` — frozen at
+  submit from the submitter's vendor (`installation.service` create; legacy rows back-filled best-effort
+  in the migration from the submitter's vendor AT MIGRATION TIME); else (2) the submitter's CURRENT
+  vendor; else (3) the outlet's current vendor, flagged (`PaymentReportLine.vendorNote` "paid to outlet's
+  vendor — installer has no vendor", Excel "Note", preview `fallbackLineCount`, held `detail`). Used for
+  the rate lookup, summary, preview + generate vendor filter, line snapshot, held items, the state-typo
+  warning and the report cost cells. An outlet re-assigned (or a rep moved to another vendor) after
+  installing still pays the original installing vendor — unlike the report's "Vendor" column / HO fleet
+  scoping, which follow the outlet's CURRENT vendor.
+- **Payment report** — preview and generate run the same scan (unpaid install posms in scope, cursor
+  batches of 5,000). Lines = payable + costable; Held = payable but RATE_MISSING / NO_STATE /
+  SIZE_MISSING / AMOUNT_ZERO (listed with a reason); not-payable elements are only counted. Preview
+  returns `fingerprint` = sha256 (hex) over the sorted `installPosmId|vendorId|amountPaise|rateId|
+  rateVersion` lines (LF-joined), the previewed `installPosmIds` and a signed `previewToken` (HMAC with
+  `PAYMENT_PREVIEW_SECRET` or else `JWT_SECRET`, binding tenant + auditor + vendor scope + issued-at +
+  fingerprint; valid 30 min). **Generate pays EXACTLY the previewed elements (owner D-A):** it REQUIRES
+  `installPosmIds`, `previewToken`, `fingerprint`, `confirmTotalPaise`, `confirmLineCount`, verifies the
+  token, and in ONE transaction: `pg_advisory_xact_lock(hashtext('posm-payments:'||clientId))` →
+  re-cost ONLY those ids → 409 (`data: { lineCount, totalPaise, problems: [{ installPosmId, outletCode,
+  elementCode, reason }], problemCount }`) if any is gone / out of scope / already paid / not payable /
+  not costable, or the fingerprint / total / count differs; work approved after the preview waits for
+  the next report → next number (max+1,
+  `@@unique([clientId, number])`) → report + lines (createMany ×1,000) + held snapshot + AuditLog
+  `PAYMENT_REPORT`. A P2002 (lines' `installPosmId` or the number) → clean 409, nothing saved. The next
+  report contains every payable element without a line. The xlsx (Summary / Lines / Held) is rebuilt ONLY
+  from the stored lines + `heldItems`; every download writes an `EXPORT` AuditLog row (who, when, code).
+- **Recce Report**: the 4 cost columns for admin callers only — see §6 `reports`.
+- **Caching (all API responses):** `common/http/no-store.ts` middleware (main.ts) sets `Cache-Control:
+  private, no-store` + `Pragma: no-cache` on EVERY response by default, so Cloudflare can never edge-cache
+  an auth-gated JSON or file download (payment / rate / report / drill-down xlsx, pptx). A route may set
+  another PRIVATE policy (`GET /media/view`: `private, max-age=300`).

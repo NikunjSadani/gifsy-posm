@@ -6,6 +6,7 @@ import { CurrentUser } from '../common/decorators/current-user.decorator';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import { UpdateEmailReportsConfigDto } from './dto/update-email-reports-config.dto';
 import { ListOutletReportDto } from './dto/list-outlet-report.dto';
+import { canSeeElementCosts } from './outlet-execution.helper';
 
 /**
  * Reports console — per-tenant automated email digest configuration + preview + manual test send.
@@ -58,11 +59,16 @@ export class ReportsController {
    * GET /v1/reports/outlet-execution — one paginated page of the Outlet Execution Report
    * ({ columns, rows, total, page, limit }) for the on-screen table. Tenant-scoped in the service;
    * a VENDOR_HO is additionally fleet-confined (fail-closed) to their own outlets.
+   *
+   * Element costs (docs/plans/ELEMENT-COST-PAYMENTS-PLAN.md §5): for a CLIENT_ADMIN / GIFSY_ADMIN
+   * caller `columns` additionally holds the 4 cost columns (group `cost`: el1Cost, el2Cost,
+   * installCost, paymentStatus — inserted after `remarks`) and every row carries those cells. A
+   * VENDOR_HO never receives the columns or the cells (commercial data).
    */
   @Roles('CLIENT_ADMIN', 'GIFSY_ADMIN', 'VENDOR_HO')
   @Get('outlet-execution')
   outletExecution(@CurrentUser() user: JwtPayload, @Query() query: ListOutletReportDto) {
-    return this.reports.outletExecution(user, query);
+    return this.reports.outletExecution(user, query, { includeCosts: canSeeElementCosts(user.role) });
   }
 
   /**
@@ -78,7 +84,11 @@ export class ReportsController {
     @CurrentUser() user: JwtPayload,
     @Query() query: ListOutletReportDto,
   ): StreamableFile {
-    const stream = this.reports.outletExecutionXlsxStream(user, query);
+    // Cost columns (Element 1/2 Cost, Installation Cost, Payment Status) only for an admin caller —
+    // never in a VENDOR_HO download.
+    const stream = this.reports.outletExecutionXlsxStream(user, query, {
+      includeCosts: canSeeElementCosts(user.role),
+    });
     // IST date (en-CA → YYYY-MM-DD) so the fallback filename matches the IST dates in the report.
     // In the real FE flow the blob's `a.download` overrides this; it only surfaces on a direct hit.
     const stamp = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });

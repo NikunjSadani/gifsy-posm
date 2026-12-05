@@ -49,6 +49,10 @@ import { AnalyticsModule }    from './analytics/analytics.module';
 import { ReportsModule }      from './reports/reports.module';
 import { SettingsModule }     from './settings/settings.module';
 
+// Element costs — rates (vendor × state × element) + payment reports (docs/plans/ELEMENT-COST-PAYMENTS-PLAN.md)
+import { ElementRatesModule } from './element-rates/element-rates.module';
+import { PaymentsModule }     from './payments/payments.module';
+
 /**
  * Chassis (Wave 0) + domain masters (Wave 1) + the field pipeline (Wave 2: recce → ASM
  * approval → installation → auditor review, capture integrity, media view). The global APP_GUARD chain
@@ -102,6 +106,10 @@ import { SettingsModule }     from './settings/settings.module';
     // Reports — per-tenant automated email digest + hourly cron
     ReportsModule,
     SettingsModule,
+
+    // Element costs — rates + payment reports
+    ElementRatesModule,
+    PaymentsModule,
   ],
   controllers: [AppController],
   providers: [

@@ -53,6 +53,7 @@ import {
   downloadOutletReportPptx,
   PPTX_MAX_OUTLETS,
   isSortableColumn,
+  columnAlign,
   nextSort,
   reportCountLabel,
   type OutletReportResult,
@@ -485,6 +486,7 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
                         }
                         className={cn(
                           'sticky top-9 h-9 px-3 text-left text-[11px] font-bold uppercase tracking-wide text-gray-500 bg-gray-50 border-b border-gray-200 whitespace-nowrap',
+                          columnAlign(c.column) === 'right' && 'text-right',
                           pinned ? 'z-30' : 'z-20',
                           c.column.key === lastPinnedKey && 'border-r-2 border-r-gray-200',
                           c.groupStart && 'border-l border-l-gray-200',
@@ -574,6 +576,7 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
                           }
                           className={cn(
                             'h-12 px-3 align-middle text-gray-700 whitespace-nowrap border-b border-gray-50',
+                            columnAlign(c.column) === 'right' && 'text-right tabular-nums',
                             pinned ? 'sticky z-10 bg-white group-hover:bg-gray-50 truncate font-medium text-gray-900' : '',
                             c.column.key === lastPinnedKey && 'border-r-2 border-r-gray-200',
                             c.groupStart && 'border-l border-l-gray-100',

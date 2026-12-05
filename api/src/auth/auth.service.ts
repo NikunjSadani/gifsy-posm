@@ -492,7 +492,8 @@ export class AuthService {
         entityType: 'SESSION',
         entityId: user.sub,
         actorId: user.sub,
-        metadata: { event: 'logout_all_sessions', revoked },
+        // clientId lets the admin user-activity log scope this row to the tenant (GET /users/activity).
+        metadata: { event: 'logout_all_sessions', revoked, clientId: user.clientId },
       },
     });
 

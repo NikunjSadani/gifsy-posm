@@ -36,7 +36,8 @@ export function Tabs({ defaultValue, value, onValueChange, items, className }: T
               'border-b-2 border-transparent -mb-px',
               'hover:text-gray-700 transition-colors',
               'data-[state=active]:text-[var(--brand-primary)] data-[state=active]:border-[var(--brand-primary)]',
-              'focus:outline-none',
+              // Visible keyboard focus (never a bare outline-none).
+              'focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand-primary)]/50 focus-visible:ring-offset-1 rounded-t-md',
             )}
           >
             {item.label}

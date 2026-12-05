@@ -50,7 +50,7 @@ function makePrisma(opts: {
   const prisma = {
     user: { upsert, findMany: userFindMany },
     vendor: { findMany: vendorFindMany },
-    auditLog: { create: auditCreate },
+    auditLog: { create: auditCreate, createMany: jest.fn().mockImplementation((args) => ({ __createMany: args })) },
     $transaction,
   } as unknown as PrismaService;
   const auth = { invalidateAllSessions: jest.fn() } as unknown as AuthService;
@@ -79,7 +79,8 @@ describe('UsersService.bulkUpload (email + password)', () => {
     expect(res.errorCount).toBe(6);
     expect(upsert).toHaveBeenCalledTimes(1);
     expect($transaction).toHaveBeenCalledTimes(1);
-    expect($transaction.mock.calls[0][0]).toHaveLength(2); // 1 upsert + 1 audit
+    // 1 upsert + the per-user activity rows (createMany, same transaction) + the batch IMPORT audit row.
+    expect($transaction.mock.calls[0][0]).toHaveLength(3);
 
     // Good row → create keyed on (clientId, email), full payload incl a bcrypt hash.
     const c = upsert.mock.calls[0][0];

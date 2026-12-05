@@ -14,6 +14,9 @@ import { JwtPayload } from '../common/decorators/current-user.decorator';
 import { tenantScope, platformWide } from '../common/tenant-scope';
 import { normalizeIndianPhone } from '../common/phone';
 import { hashPassword, normalizeEmail, MIN_PASSWORD_LENGTH } from '../common/password';
+import { toActivityItem, type UserActivityItem } from './user-activity';
+import { cuid } from '../common/cuid';
+import { UserActivityQueryDto } from './dto/user-activity-query.dto';
 import { aoaToSheetSafe } from '../common/xlsx';
 import { BulkUploadResult } from '../common/bulk-result';
 import { CreateUserDto, ManagedRole, MANAGED_ROLES } from './dto/create-user.dto';
@@ -95,6 +98,19 @@ const PUBLIC_SELECT = {
  * evicts every live session via AuthService.invalidateAllSessions (re-audit-required eviction).
  * Every mutation appends an AuditLog row.
  */
+/** The activity feed reads at most this many newest audit rows per request. */
+export const ACTIVITY_SCAN_CAP = 20_000;
+
+/**
+ * A `from` / `to` filter (`YYYY-MM-DD`, an IST calendar day) → a Date: start 00:00 / end 23:59:59.999
+ * IST. Anything else (the DTO already refuses it) → undefined.
+ */
+export function activityBound(v: string | undefined, edge: 'start' | 'end'): Date | undefined {
+  if (!v || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return undefined;
+  const d = new Date(`${v}T${edge === 'start' ? '00:00:00.000' : '23:59:59.999'}+05:30`);
+  return Number.isNaN(d.getTime()) ? undefined : d;
+}
+
 @Injectable()
 export class UsersService {
   private readonly logger = new Logger(UsersService.name);
@@ -121,6 +137,100 @@ export class UsersService {
 
   async get(user: JwtPayload, id: string) {
     return this.findScopedOrThrow(user, id);
+  }
+
+  /**
+   * GET /users/activity — the user-account activity feed (plan §6b): user created, role / vendor
+   * changed, password reset, activated / deactivated, details changed, bulk upload / deactivate, and
+   * "logged out of all devices", newest first, from the central AuditLog (derived in
+   * {@link toActivityItem}; never a password value or hash). Tenant-scoped like {@link list}: an
+   * un-assumed GIFSY_ADMIN reads platform-wide. Rows are matched in the DB by tenant, date, actor and
+   * target; the action filter + paging run over the derived items (user-account events are low-volume;
+   * the scan is capped at {@link ACTIVITY_SCAN_CAP} newest rows — `truncated` says so).
+   */
+  async activity(user: JwtPayload, q: UserActivityQueryDto): Promise<{
+    items: UserActivityItem[];
+    total: number;
+    page: number;
+    limit: number;
+    truncated: boolean;
+  }> {
+    const page = Math.max(1, q.page ?? 1);
+    const limit = Math.min(200, Math.max(1, q.limit ?? 50));
+    const scope = tenantScope(user);
+    const and: Prisma.AuditLogWhereInput[] = [
+      {
+        OR: [
+          { entityType: 'USER', action: { in: ['CREATE', 'UPDATE', 'DELETE', 'IMPORT'] } },
+          { entityType: 'SESSION', action: 'LOGOUT', metadata: { path: ['event'], equals: 'logout_all_sessions' } },
+        ],
+      },
+    ];
+    if (scope) {
+      // USER rows carry metadata.clientId; logout-all rows written before 2026-12-05 don't, so those
+      // are matched by the user being in this tenant.
+      const tenantUserIds = (await this.prisma.user.findMany({ where: { clientId: scope }, select: { id: true } })).map((u) => u.id);
+      and.push({
+        OR: [
+          { metadata: { path: ['clientId'], equals: scope } },
+          { entityType: 'SESSION', entityId: { in: tenantUserIds } },
+        ],
+      });
+    }
+    const from = activityBound(q.from, 'start');
+    const to = activityBound(q.to, 'end');
+    if (from || to) and.push({ createdAt: { ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) } });
+    if (q.actorId) and.push({ actorId: q.actorId });
+    if (q.targetUserId) and.push({ entityId: q.targetUserId, entityType: { in: ['USER', 'SESSION'] }, action: { not: 'IMPORT' } });
+
+    const rows = await this.prisma.auditLog.findMany({
+      where: { AND: and },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: ACTIVITY_SCAN_CAP + 1,
+      select: { id: true, action: true, entityType: true, entityId: true, actorId: true, oldValues: true, newValues: true, metadata: true, createdAt: true },
+    });
+    const truncated = rows.length > ACTIVITY_SCAN_CAP;
+    const scanned = rows.slice(0, ACTIVITY_SCAN_CAP);
+
+    // Resolve the people + vendors the rows mention (scope-pinned: a tenant admin only resolves names
+    // within its tenant — GIFSY operators acting inside it appear by their own record).
+    const personIds = new Set<string>();
+    const vendorIds = new Set<string>();
+    for (const r of scanned) {
+      if (r.actorId) personIds.add(r.actorId);
+      if (r.action !== 'IMPORT') personIds.add(r.entityId);
+      for (const v of [r.oldValues, r.newValues]) {
+        const vid = v && typeof v === 'object' ? (v as { vendorId?: unknown }).vendorId : undefined;
+        if (typeof vid === 'string') vendorIds.add(vid);
+      }
+    }
+    const [people, vendors] = await Promise.all([
+      personIds.size
+        ? this.prisma.user.findMany({
+            where: { id: { in: [...personIds] }, ...(scope ? { OR: [{ clientId: scope }, { role: 'GIFSY_ADMIN' }] } : {}) },
+            select: { id: true, name: true, role: true, email: true },
+          })
+        : Promise.resolve([] as { id: string; name: string; role: string; email: string | null }[]),
+      vendorIds.size
+        ? this.prisma.vendor.findMany({
+            where: { id: { in: [...vendorIds] }, ...(scope ? { clientId: scope } : {}) },
+            select: { id: true, code: true, name: true },
+          })
+        : Promise.resolve([] as { id: string; code: string; name: string }[]),
+    ]);
+    const peopleById = new Map(people.map((p) => [p.id, p]));
+    const vendorById = new Map(vendors.map((v) => [v.id, v]));
+    const vendorLabel = (id: string | null) => {
+      if (!id) return null;
+      const v = vendorById.get(id);
+      return v ? `${v.code} — ${v.name}` : '(unknown vendor)';
+    };
+
+    const items = scanned
+      .map((r) => toActivityItem(r, peopleById, vendorLabel))
+      .filter((i): i is UserActivityItem => i !== null)
+      .filter((i) => !q.action || i.actions.includes(q.action));
+    return { items: items.slice((page - 1) * limit, page * limit), total: items.length, page, limit, truncated };
   }
 
   // ── Writes ─────────────────────────────────────────────────────────────────────
@@ -153,7 +263,8 @@ export class UsersService {
         },
         select: PUBLIC_SELECT,
       });
-      await this.audit(user, 'CREATE', created.id, undefined, created);
+      // `passwordSet` only says WHETHER a password was set — never a value or hash (activity log).
+      await this.audit(user, 'CREATE', created.id, undefined, created, { passwordSet: !!passwordHash });
       return created;
     } catch (e) {
       this.rethrowDuplicate(e, { phone, email, promoterCode });
@@ -209,8 +320,6 @@ export class UsersService {
         },
         select: PUBLIC_SELECT,
       });
-      await this.audit(user, 'UPDATE', updated.id, existing, updated);
-
       // Session-eviction triggers (immediate enforcement, not merely within the access-token
       // TTL). A reactivation (false→true) needs no eviction; otherwise evict when:
       //  - the update DEACTIVATES (isActive true→false), OR
@@ -221,7 +330,14 @@ export class UsersService {
       const roleOrVendorChanged =
         nextRole !== existing.role || nextVendorId !== existing.vendorId;
       const passwordChanged = nextPasswordHash !== undefined;
-      if (deactivating || roleOrVendorChanged || passwordChanged) {
+      const evict = deactivating || roleOrVendorChanged || passwordChanged;
+      // The activity log (GET /users/activity) needs to SEE a password reset — PUBLIC_SELECT never
+      // carries the hash, so the before/after alone can't show it. Recorded as a flag only (no value).
+      await this.audit(user, 'UPDATE', updated.id, existing, updated, {
+        passwordReset: passwordChanged,
+        sessionsRevoked: evict,
+      });
+      if (evict) {
         await this.authService.invalidateAllSessions(updated.id);
       }
       return updated;
@@ -267,7 +383,7 @@ export class UsersService {
       data: { isActive: false },
       select: PUBLIC_SELECT,
     });
-    await this.audit(user, 'DELETE', updated.id, existing, updated);
+    await this.audit(user, 'DELETE', updated.id, existing, updated, { sessionsRevoked: true });
     // Eviction wiring — stamp sessionsInvalidBefore + revoke live sessions.
     const revoked = await this.authService.invalidateAllSessions(updated.id);
     this.logger.log(`Deactivated user ${updated.id} — ${revoked} live session(s) revoked`);
@@ -343,7 +459,8 @@ export class UsersService {
       this.prisma.vendor.findMany({ where: { clientId }, select: { id: true, code: true, isActive: true } }),
       this.prisma.user.findMany({
         where: { clientId, role: { not: 'GIFSY_ADMIN' } },
-        select: { email: true, phone: true, promoterCode: true },
+        // id/name/asmIdCode/role feed the per-user activity rows (before → after of what the upload changes).
+        select: { id: true, email: true, name: true, phone: true, promoterCode: true, asmIdCode: true, role: true },
       }),
       this.prisma.user.findMany({
         where: { clientId, role: 'GIFSY_ADMIN' },
@@ -355,8 +472,10 @@ export class UsersService {
     const phoneOwner = new Map<string, string>();
     const promoterOwner = new Map<string, string>();
     const existingEmails = new Set<string>(); // emails that already exist (→ this row is an UPDATE)
+    const existingByEmail = new Map<string, (typeof existingUsers)[number]>();
     for (const u of existingUsers) {
       if (u.email) existingEmails.add(u.email.toLowerCase());
+      if (u.email) existingByEmail.set(u.email.toLowerCase(), u);
       if (u.phone) phoneOwner.set(u.phone.toLowerCase(), (u.email ?? '').toLowerCase());
       if (u.promoterCode) promoterOwner.set(u.promoterCode.toLowerCase(), (u.email ?? '').toLowerCase());
     }
@@ -493,11 +612,15 @@ export class UsersService {
     };
 
     if (successRows.length > 0) {
+      // New logins get an app-generated id up front so their activity rows can be written in the SAME
+      // transaction as the upserts (all-or-nothing: no user change without its log row, and vice versa).
+      const newIds = successRows.map((r) => (existingEmails.has(r.email) ? null : cuid()));
       const ops: Prisma.PrismaPromise<unknown>[] = successRows.map((r, i) => {
         const passwordHash = passwordHashes[i];
         return this.prisma.user.upsert({
           where: { clientId_email: { clientId, email: r.email } },
           create: {
+            ...(newIds[i] ? { id: newIds[i]! } : {}),
             clientId, email: r.email, name: r.name, role: r.role,
             phone: r.phone, vendorId: r.vendorId, promoterCode: r.promoterCode,
             asmIdCode: r.asmIdCode,
@@ -518,6 +641,51 @@ export class UsersService {
           },
         });
       });
+      // Per-user activity rows (GET /users/activity): every login the upload CREATED, and every existing
+      // login it actually CHANGED (name / phone / employee ID / ASM Id, or a password reset) with before →
+      // after of just those fields. An unchanged existing row writes nothing. Non-secret only: a password
+      // is a flag (passwordSet / passwordReset), never a value or hash.
+      const perUser = successRows.flatMap((r, i): Prisma.AuditLogCreateManyInput[] => {
+        const pw = !!passwordHashes[i];
+        if (newIds[i]) {
+          return [{
+            actorId: user.sub,
+            action: 'CREATE' as const,
+            entityType: 'USER',
+            entityId: newIds[i]!,
+            newValues: toJson({
+              id: newIds[i], email: r.email, name: r.name, role: r.role, vendorId: r.vendorId, isActive: true,
+              phone: r.phone, promoterCode: r.promoterCode, asmIdCode: r.asmIdCode || null,
+            }),
+            metadata: { clientId, source: 'BULK_UPLOAD', batchId, passwordSet: pw } as Prisma.InputJsonValue,
+          }];
+        }
+        const before = existingByEmail.get(r.email);
+        if (!before?.id) return [];
+        const oldV: Record<string, unknown> = {};
+        const newV: Record<string, unknown> = {};
+        const diff = (k: string, from: unknown, to: unknown) => {
+          if ((from ?? null) !== (to ?? null)) {
+            oldV[k] = from ?? null;
+            newV[k] = to ?? null;
+          }
+        };
+        diff('name', before.name, r.name);
+        if (r.phonePresent) diff('phone', before.phone, r.phone);
+        if (r.promoterPresent) diff('promoterCode', before.promoterCode, r.promoterCode);
+        if (r.asmIdPresent) diff('asmIdCode', before.asmIdCode, r.asmIdCode || null);
+        if (Object.keys(newV).length === 0 && !pw) return []; // nothing actually changed → no row
+        return [{
+          actorId: user.sub,
+          action: 'UPDATE' as const,
+          entityType: 'USER',
+          entityId: before.id,
+          oldValues: toJson({ name: before.name, role: before.role, email: before.email, ...oldV }),
+          newValues: toJson({ name: r.name, role: before.role, email: r.email, ...newV }),
+          metadata: { clientId, source: 'BULK_UPLOAD', batchId, passwordReset: pw, sessionsRevoked: pw } as Prisma.InputJsonValue,
+        }];
+      });
+      if (perUser.length > 0) ops.push(this.prisma.auditLog.createMany({ data: perUser }));
       ops.push(this.prisma.auditLog.create({ data: auditData }));
       try {
         await this.prisma.$transaction(ops);
@@ -904,12 +1072,18 @@ export class UsersService {
     throw e;
   }
 
+  /**
+   * One USER AuditLog row. `oldValues`/`newValues` are PUBLIC_SELECT snapshots (never a password or
+   * hash); `extra` adds non-secret flags to `metadata` (passwordSet / passwordReset / sessionsRevoked /
+   * source) that the user activity log reads. `metadata.clientId` = the tenant the action happened in.
+   */
   private async audit(
     user: JwtPayload,
     action: 'CREATE' | 'UPDATE' | 'DELETE',
     entityId: string,
     oldValues?: unknown,
     newValues?: unknown,
+    extra: Record<string, unknown> = {},
   ) {
     await this.prisma.auditLog.create({
       data: {
@@ -919,7 +1093,7 @@ export class UsersService {
         entityId,
         ...(oldValues !== undefined ? { oldValues: toJson(oldValues) } : {}),
         ...(newValues !== undefined ? { newValues: toJson(newValues) } : {}),
-        metadata: { clientId: user.clientId } as Prisma.InputJsonValue,
+        metadata: { clientId: user.clientId, ...extra } as Prisma.InputJsonValue,
       },
     });
   }

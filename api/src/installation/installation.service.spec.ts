@@ -149,6 +149,8 @@ describe('InstallationService', () => {
     const created = tx.installation.create.mock.calls[0][0].data;
     expect(created.status).toBe('SUBMITTED');
     expect(created.recceId).toBe('r1');
+    // The INSTALLING vendor is frozen on the installation at submit (element-cost payment attribution).
+    expect(created.vendorId).toBe('vA');
     expect(created.posms.create[0]).toMatchObject({ reccePosmId: 'rp1', beforeAfterDiffOk: true, geoFenceOk: true });
     expect(mockMedia.recordImageHashes).toHaveBeenCalledWith(tx, 'kwality', { ownerKind: 'INSTALL', ownerId: 'i1' }, ['ihash-1'], { hardBlock: true });
     expect(tx.auditLog.create.mock.calls[0][0].data).toMatchObject({ action: 'CREATE', entityType: 'INSTALLATION', entityId: 'i1' });

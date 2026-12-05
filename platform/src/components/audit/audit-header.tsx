@@ -9,12 +9,14 @@
 import Image from 'next/image';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { LayoutDashboard, ListChecks, HelpCircle, LogOut } from 'lucide-react';
+import { LayoutDashboard, ListChecks, HelpCircle, LogOut, IndianRupee, Wallet } from 'lucide-react';
 import { logout } from '@/lib/auth-client';
 
 const NAV = [
   { href: '/audit', label: 'Dashboard', icon: LayoutDashboard, exact: true },
   { href: '/audit/installations', label: 'Review queue', icon: ListChecks, exact: false },
+  { href: '/audit/rates', label: 'Rates', icon: IndianRupee, exact: false },
+  { href: '/audit/payments', label: 'Payments', icon: Wallet, exact: false },
 ];
 
 export function AuditHeader() {
@@ -42,6 +44,8 @@ export function AuditHeader() {
               <Link
                 key={href}
                 href={href}
+                aria-label={label}
+                aria-current={active ? 'page' : undefined}
                 className={`flex items-center gap-1.5 rounded-xl px-2.5 sm:px-3 py-2 text-xs sm:text-sm font-medium active:scale-95 transition-all ${
                   active ? 'bg-white text-[var(--brand-primary)]' : 'text-white/90 hover:text-white hover:bg-white/15'
                 }`}
