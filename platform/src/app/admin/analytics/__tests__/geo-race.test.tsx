@@ -68,4 +68,14 @@ describe('Admin analytics — geo stale-response guard', () => {
     });
     expect(screen.getByTestId('geo-points')).toHaveTextContent('1');
   }, 15000);
+
+  it('Refresh also re-checks the no-auditor banner', async () => {
+    await act(async () => {
+      render(<AdminAnalyticsPage />);
+    });
+    const teamCalls = () => apiGet.mock.calls.filter(([u]) => String(u).startsWith('/api/audit/team-stats')).length;
+    await waitFor(() => expect(teamCalls()).toBe(1), { timeout: 10000 });
+    fireEvent.click(screen.getByRole('button', { name: /Refresh/ }));
+    await waitFor(() => expect(teamCalls()).toBe(2), { timeout: 10000 });
+  }, 15000);
 });

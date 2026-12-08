@@ -163,13 +163,14 @@ function busyLoginUrl(status: number | null, request: NextRequest): URL {
 
 /**
  * PAGE-route → allowed roles. POSM role set: GIFSY_ADMIN, CLIENT_ADMIN, ASM, AUDITOR,
- * VENDOR_HO, VENDOR_FIELD. These are the portal prefixes the later waves build out; the
+ * AUDITOR_ADMIN, VENDOR_HO, VENDOR_FIELD. Prefixes match WHOLE path segments (see `inArea`). These are the portal prefixes the later waves build out; the
  * map only gates PAGE navigation (API-route role enforcement is the backend's job).
  */
 export const ROLE_ROUTES: Record<string, string[]> = {
   '/admin':  ['GIFSY_ADMIN', 'CLIENT_ADMIN'], // masters, config, dashboards
   '/review': ['ASM', 'CLIENT_ADMIN', 'GIFSY_ADMIN'], // ASM recce-approval console
   '/audit':  ['AUDITOR', 'CLIENT_ADMIN', 'GIFSY_ADMIN'], // auditor console
+  '/auditor-admin': ['AUDITOR_ADMIN'], // auditing-agency lead: team snapshot, read-only queues, rates, payments, reports
   '/vendor': ['VENDOR_HO'], // vendor head-office console
   '/field':  ['VENDOR_FIELD'], // vendor field recce/install app
 }
@@ -336,13 +337,9 @@ function forwardAuthed(
   const { pathname } = request.nextUrl
   const role = payload.role as string
 
-  for (const [prefix, allowedRoles] of Object.entries(ROLE_ROUTES)) {
-    if (pathname.startsWith(prefix) && !allowedRoles.includes(role)) {
-      // ROLE_ROUTES lists only PAGE prefixes — an /api/* path never matches one, so a
-      // wrong-role match here is always a page request → redirect to login.
-      return NextResponse.redirect(new URL('/auth/login', request.url))
-    }
-  }
+  // ROLE_ROUTES lists only PAGE prefixes — an /api/* path never matches one, so a
+  // wrong-role match here is always a page request → redirect to login.
+  if (!roleMayOpen(pathname, role)) return NextResponse.redirect(new URL('/auth/login', request.url))
 
   headers.set('authorization', `Bearer ${token}`)
   headers.set('x-user-id', payload.sub as string) // JWT user id is the `sub` claim
@@ -373,10 +370,19 @@ function forwardServerAction(
   return NextResponse.next({ request: { headers } })
 }
 
+/**
+ * Is `pathname` inside the `prefix` area? WHOLE path segments only (`/audit` matches `/audit` and
+ * `/audit/x`, never `/auditor-admin`) — a bare `startsWith` would let the `/audit` rule bounce the
+ * Auditor Admin out of `/auditor-admin` (and wave an AUDITOR through the wrong rule).
+ */
+function inArea(pathname: string, prefix: string): boolean {
+  return pathname === prefix || pathname.startsWith(`${prefix}/`)
+}
+
 /** Does `role` pass the {@link ROLE_ROUTES} page gate for `pathname`? */
 function roleMayOpen(pathname: string, role: string): boolean {
   for (const [prefix, allowedRoles] of Object.entries(ROLE_ROUTES)) {
-    if (pathname.startsWith(prefix) && !allowedRoles.includes(role)) return false
+    if (inArea(pathname, prefix) && !allowedRoles.includes(role)) return false
   }
   return true
 }
@@ -397,11 +403,8 @@ function expiredButGenuinePayload(e: unknown): JWTPayload | null {
  */
 function forwardPageWithoutAuth(request: NextRequest, headers: Headers, payload: JWTPayload): NextResponse {
   const { pathname } = request.nextUrl
-  const role = payload.role as string
-  for (const [prefix, allowedRoles] of Object.entries(ROLE_ROUTES)) {
-    if (pathname.startsWith(prefix) && !allowedRoles.includes(role)) {
-      return NextResponse.redirect(new URL('/auth/login', request.url))
-    }
+  if (!roleMayOpen(pathname, payload.role as string)) {
+    return NextResponse.redirect(new URL('/auth/login', request.url))
   }
   return NextResponse.next({ request: { headers } })
 }

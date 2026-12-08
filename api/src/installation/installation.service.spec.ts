@@ -2,9 +2,12 @@
 // Proves: install-before-approval → 409, vendor-scope fail-closed foreign site → 404,
 // missing-photo (1:1 incompleteness) hard block, and a happy submit → SUBMITTED + integrity.
 
-import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException, ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException,
+} from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { InstallationService } from './installation.service';
+import { ASSIGNMENT_BUSY_MESSAGE, REQUEST_TX_OPTIONS } from '../audit-assignment/audit-assignment.service';
 
 const mockPrisma = {
   site: { findFirst: jest.fn() },
@@ -25,6 +28,9 @@ const mockIntegrity = {
   isClockSkewed: jest.fn(),
 };
 
+// Multi-auditor split engine: create() must hand the new installation to assignNext INSIDE the same tx.
+const mockAssignment = { assignNext: jest.fn().mockResolvedValue('aud1') };
+
 const vendorField = {
   sub: 'u1', role: 'VENDOR_FIELD', clientId: 'kwality', vendorId: 'vA', phone: '9', name: 'Field',
 } as any;
@@ -38,7 +44,8 @@ describe('InstallationService', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    service = new InstallationService(mockPrisma as any, mockMedia as any, mockIntegrity as any);
+    service = new InstallationService(mockPrisma as any, mockMedia as any, mockIntegrity as any, mockAssignment as any);
+    mockAssignment.assignNext.mockResolvedValue('aud1');
     mockIntegrity.fetchImageBytes.mockResolvedValue(null);
     mockIntegrity.beforeAfterHamming.mockResolvedValue(null);
     mockIntegrity.qualityFlags.mockReturnValue({ blur: false, blank: false, lowLight: false, overexposed: false, duplicate: false, lowAccuracy: false });
@@ -154,9 +161,78 @@ describe('InstallationService', () => {
     expect(created.posms.create[0]).toMatchObject({ reccePosmId: 'rp1', beforeAfterDiffOk: true, geoFenceOk: true });
     expect(mockMedia.recordImageHashes).toHaveBeenCalledWith(tx, 'kwality', { ownerKind: 'INSTALL', ownerId: 'i1' }, ['ihash-1'], { hardBlock: true });
     expect(tx.auditLog.create.mock.calls[0][0].data).toMatchObject({ action: 'CREATE', entityType: 'INSTALLATION', entityId: 'i1' });
+    // Multi-auditor: the new installation is given to the next auditor in the SAME transaction.
+    expect(mockAssignment.assignNext).toHaveBeenCalledTimes(1);
+    expect(mockAssignment.assignNext).toHaveBeenCalledWith(tx, 'kwality', 'i1', 'u1');
     expect(res.status).toBe('SUBMITTED');
     expect(res.posms[0].installPhoto?.viewPath).toContain('/v1/media/view?key=');
     expect(res.posms[0].reccePhoto?.viewPath).toContain('/v1/media/view?key=');
+  });
+
+  describe('assignment lock busy (finding 1) — the vendor gets a clean 503, the submission is not silently lost', () => {
+    const arrange = () => {
+      mockPrisma.site.findFirst.mockResolvedValue(activeSite);
+      mockPrisma.recce.findFirst.mockResolvedValue({
+        id: 'r1', status: 'APPROVED', hoReviewStatus: 'APPROVED',
+        posms: [{ id: 'rp1', photo: { key: 'posm-media/kwality/recce.jpg', geo } }],
+        installation: null,
+      });
+      mockPrisma.client.findUnique.mockResolvedValue({ settings: { geoFence: { enabled: true, radiusMeters: 100 } } });
+      mockPrisma.imageHash.findMany.mockResolvedValue([]);
+      mockMedia.recordImageHashes.mockResolvedValue({ dupHashes: [] });
+      const tx = {
+        installation: { create: jest.fn().mockResolvedValue({ id: 'i1', status: 'SUBMITTED', posms: [] }) },
+        auditLog: { create: jest.fn().mockResolvedValue({}) },
+      };
+      mockPrisma.$transaction.mockImplementation(async (cb: any) => cb(tx));
+      return tx;
+    };
+    const submit = () =>
+      service.create(vendorField, { siteId: 's1', posms: [{ reccePosmId: 'rp1', photo: { key: KEY, geo } }] });
+
+    it('runs the create transaction with an explicit timeout', async () => {
+      arrange();
+      await submit().catch(() => undefined);
+      expect(mockPrisma.$transaction.mock.calls[0][1]).toEqual(REQUEST_TX_OPTIONS);
+    });
+
+    it('a lock-timeout 503 from assignNext reaches the caller unchanged', async () => {
+      arrange();
+      mockAssignment.assignNext.mockRejectedValueOnce(new ServiceUnavailableException(ASSIGNMENT_BUSY_MESSAGE));
+      const err = await submit().catch((e) => e);
+      expect(err).toBeInstanceOf(ServiceUnavailableException);
+      expect(err.message).toBe(ASSIGNMENT_BUSY_MESSAGE);
+    });
+
+    it('a Prisma interactive-tx timeout (P2028) → the same 503, not a 500', async () => {
+      arrange();
+      mockPrisma.$transaction.mockRejectedValueOnce(
+        new Prisma.PrismaClientKnownRequestError('Transaction already closed', { code: 'P2028', clientVersion: 'x' } as any),
+      );
+      const err = await submit().catch((e) => e);
+      expect(err).toBeInstanceOf(ServiceUnavailableException);
+      expect(err.message).toBe(ASSIGNMENT_BUSY_MESSAGE);
+    });
+  });
+
+  it('a failed create never assigns (assignNext is not called when the tx write throws)', async () => {
+    mockPrisma.site.findFirst.mockResolvedValue(activeSite);
+    mockPrisma.recce.findFirst.mockResolvedValue({
+      id: 'r1', status: 'APPROVED', hoReviewStatus: 'APPROVED',
+      posms: [{ id: 'rp1', photo: { key: 'posm-media/kwality/recce.jpg', geo } }],
+      installation: null,
+    });
+    mockPrisma.client.findUnique.mockResolvedValue({ settings: { geoFence: { enabled: true, radiusMeters: 100 } } });
+    mockPrisma.imageHash.findMany.mockResolvedValue([]);
+    const tx = {
+      installation: { create: jest.fn().mockRejectedValue(new Error('boom')) },
+      auditLog: { create: jest.fn() },
+    };
+    mockPrisma.$transaction.mockImplementation(async (cb: any) => cb(tx));
+    await expect(
+      service.create(vendorField, { siteId: 's1', posms: [{ reccePosmId: 'rp1', photo: { key: KEY, geo } }] }),
+    ).rejects.toThrow('boom');
+    expect(mockAssignment.assignNext).not.toHaveBeenCalled();
   });
 
   const approvedRecce = () => ({

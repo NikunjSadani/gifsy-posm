@@ -6,20 +6,30 @@
  */
 
 import Link from 'next/link';
-import { ChevronRight, Package, User, AlertTriangle, Clock } from 'lucide-react';
+import { ChevronRight, Package, User, AlertTriangle, Clock, Clock3, UserCheck } from 'lucide-react';
 import { MediaImage } from './media-image';
 import { OutletCode } from '@/components/ui/outlet-code';
 import { formatRelativeTime } from '@/lib/utils';
 import { hasIntegrityWarning, type QueueItem } from '@/lib/audit/api';
 
-export function InstallRow({ item }: { item: QueueItem }) {
+export function InstallRow({
+  item,
+  href = `/audit/installations/${item.id}`,
+  showAssignee = false,
+}: {
+  item: QueueItem;
+  /** Detail link (the Auditor Admin's read-only queue links into its own area). */
+  href?: string;
+  /** HO / Auditor Admin: show who the installation is assigned to (multi-auditor plan §4.5). */
+  showAssignee?: boolean;
+}) {
   const flagged = item.compare.filter((c) => hasIntegrityWarning(c)).length;
   const thumbs = item.compare.slice(0, 3);
   const extra = item.compare.length - thumbs.length;
 
   return (
     <Link
-      href={`/audit/installations/${item.id}`}
+      href={href}
       className="block bg-white rounded-2xl border border-gray-100 shadow-sm hover:border-[var(--brand-primary)] hover:shadow-md transition-all active:scale-[0.99]"
     >
       <div className="flex items-stretch gap-3 p-3">
@@ -63,6 +73,26 @@ export function InstallRow({ item }: { item: QueueItem }) {
               {formatRelativeTime(item.receivedAt)}
             </span>
           </div>
+
+          {showAssignee && (
+            <p className="mt-1.5 inline-flex items-center gap-1 text-[11px]">
+              <UserCheck className="h-3 w-3 text-gray-400" aria-hidden="true" />
+              <span className="text-gray-500">Assigned to</span>
+              {item.assignedAuditor ? (
+                <span className="font-semibold text-gray-800">{item.assignedAuditor.name}</span>
+              ) : (
+                <span className="font-semibold text-red-700">No auditor</span>
+              )}
+            </p>
+          )}
+
+          {/* An element change is waiting with Kwality HO — the item is locked until HO decides. */}
+          {item.reclassifyStatus === 'PENDING' && (
+            <span className="inline-flex items-center gap-1 mt-1.5 mr-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-semibold text-blue-700">
+              <Clock3 className="h-3 w-3" aria-hidden="true" />
+              With HO
+            </span>
+          )}
 
           {flagged > 0 && (
             <span className="inline-flex items-center gap-1 mt-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-700">

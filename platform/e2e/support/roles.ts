@@ -15,11 +15,13 @@ export interface Role {
   label: string;
 }
 
-/** The six seeded roles (seed-verify.mjs). `home` mirrors auth-client.getRoleHome. */
+/** The seeded roles (seed-verify.mjs). `home` mirrors auth-client.getRoleHome. */
 export const ROLES: Record<string, Role> = {
   admin: { key: 'admin', email: `admin@${DOMAIN}`, home: '/admin', label: 'CLIENT_ADMIN' },
   asm: { key: 'asm', email: `asm@${DOMAIN}`, home: '/review', label: 'ASM' },
   auditor: { key: 'auditor', email: `auditor@${DOMAIN}`, home: '/audit', label: 'AUDITOR' },
+  // Multi-auditor plan §5. Needs an `auditoradmin@` login in the seed (local/staging only).
+  auditoradmin: { key: 'auditoradmin', email: `auditoradmin@${DOMAIN}`, home: '/auditor-admin', label: 'AUDITOR_ADMIN' },
   field: { key: 'field', email: `fielda@${DOMAIN}`, home: '/field', label: 'VENDOR_FIELD' },
   vendorho: { key: 'vendorho', email: `vendorho@${DOMAIN}`, home: '/vendor', label: 'VENDOR_HO' },
 };

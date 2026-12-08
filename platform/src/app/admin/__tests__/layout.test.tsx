@@ -40,6 +40,16 @@ describe('AdminLayout', () => {
     expect(usersLink.className).not.toContain('bg-[var(--brand-primary)]/10');
   });
 
+  it('shows "Auditor team" to HO, but hides it for an un-assumed Gifsy operator (platform view)', async () => {
+    render(<AdminLayout><p>page</p></AdminLayout>);
+    expect(screen.getAllByRole('link', { name: 'Auditor team' }).length).toBeGreaterThan(0);
+    cleanup();
+    localStorage.setItem('user', JSON.stringify({ id: 'g1', name: 'Op', role: 'GIFSY_ADMIN', phone: '' }));
+    render(<AdminLayout><p>page</p></AdminLayout>);
+    expect(await screen.findAllByRole('link', { name: 'Vendors' })).not.toHaveLength(0);
+    expect(screen.queryByRole('link', { name: 'Auditor team' })).toBeNull();
+  });
+
   it('closes the mobile drawer when the route changes', () => {
     const { rerender } = render(<AdminLayout><p>page</p></AdminLayout>);
     const toggle = screen.getByRole('button', { name: 'Toggle navigation menu' });

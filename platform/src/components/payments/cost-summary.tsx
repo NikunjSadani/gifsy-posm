@@ -13,15 +13,23 @@ const HELD_ORDER: HeldReason[] = ['RATE_MISSING', 'NO_STATE', 'SIZE_MISSING', 'A
 /**
  * The cost summary (plan §6): approved-but-unpaid, paid and held (by reason) per vendor × element, with
  * a vendor filter + refresh. Read-only; shared by HO admin (/admin/payments) and the auditor
- * (/audit/payments — plan: auditors see costs via the summary). Shows a vendor-list failure honestly.
+ * (/auditor-admin/payments). Shows a vendor-list failure honestly. `reloadKey` lets the parent refetch it
+ * (the payments console bumps it after a generate, whose result changes the paid / unpaid totals).
  */
-export function CostSummary() {
+export function CostSummary({ reloadKey: externalKey = 0 }: { reloadKey?: number } = {}) {
   const [vendors, setVendors] = useState<VendorOption[]>([]);
   const [vendorId, setVendorId] = useState('');
   const [summary, setSummary] = useState<PaymentSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+
+  // A parent-driven reload shows the spinner again (adjusted during render, not in the effect).
+  const [prevExternalKey, setPrevExternalKey] = useState(externalKey);
+  if (prevExternalKey !== externalKey) {
+    setPrevExternalKey(externalKey);
+    setLoading(true);
+  }
 
   const [vendorsError, setVendorsError] = useState<string | null>(null);
   useEffect(() => {
@@ -51,7 +59,7 @@ export function CostSummary() {
     return () => {
       cancelled = true;
     };
-  }, [vendorId, reloadKey]);
+  }, [vendorId, reloadKey, externalKey]);
 
   const reload = () => {
     setLoading(true);

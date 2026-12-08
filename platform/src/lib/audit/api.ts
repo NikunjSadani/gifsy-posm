@@ -145,6 +145,13 @@ export interface QueueItem {
     lng: number | null;
   };
   submittedBy: { id: string; name: string } | null;
+  /**
+   * Multi-auditor (plan §4.5): the AUDITOR who owns this item in the queue; null = waiting with no
+   * auditor. Optional: absent on an older API.
+   */
+  assignedAuditor?: { id: string; name: string } | null;
+  /** When it was (last) given to the assigned auditor (ISO); null when unassigned / pre-launch. */
+  assignedAt?: string | null;
   capturedAt: string | null;
   receivedAt: string;
   recceGeo: {
@@ -168,6 +175,11 @@ export interface QueueResult {
 export interface QueueFilters {
   siteCode?: string;
   town?: string;
+  /**
+   * HO / Auditor Admin only: one auditor's id, or `'unassigned'` for items with no auditor. Empty =
+   * everyone. Never sent by the auditor screens — an AUDITOR only ever receives their own items.
+   */
+  assignedAuditorId?: string;
   page?: number;
   limit?: number;
 }
@@ -359,6 +371,19 @@ export function hasIntegrityWarning(row: Pick<CompareRow, 'geoFenceOk' | 'before
   return activeQualityFlags(row.qualityFlags).length > 0;
 }
 
+// ── Multi-auditor: the "moved" conflict ────────────────────────────────────────
+
+/**
+ * The API's exact 409 message when an AUDITOR acts on an installation that was moved to another
+ * auditor (rebalance / deactivation) while they had it open (plan §4.5).
+ */
+export const MOVED_TO_ANOTHER_AUDITOR_MESSAGE = 'This installation was moved to another auditor — refresh your queue.';
+
+/** Is this failed response the "moved to another auditor" 409? */
+export function isMovedToAnotherAuditor(res: { success: boolean; status?: number; error?: string }): boolean {
+  return !res.success && res.status === 409 && /moved to another auditor/i.test(res.error ?? '');
+}
+
 // ── Endpoint wrappers ─────────────────────────────────────────────────────────
 
 /** Fetch one page of the SUBMITTED audit queue. */
@@ -366,6 +391,7 @@ export function fetchAuditQueue(filters: QueueFilters = {}): Promise<ApiResponse
   const params = new URLSearchParams();
   if (filters.siteCode?.trim()) params.set('siteCode', filters.siteCode.trim());
   if (filters.town?.trim()) params.set('town', filters.town.trim());
+  if (filters.assignedAuditorId) params.set('assignedAuditorId', filters.assignedAuditorId);
   params.set('page', String(filters.page ?? 1));
   params.set('limit', String(filters.limit ?? 50));
   return api.get<QueueResult>(`/api/audit/installations?${params.toString()}`);

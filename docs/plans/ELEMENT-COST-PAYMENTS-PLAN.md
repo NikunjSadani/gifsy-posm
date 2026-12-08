@@ -1,6 +1,14 @@
 # Element costs, rate approval & payment reports — build plan
 
-Status: APPROVED DESIGN (owner, 2026-12-05) — build to staging; prod only on owner go.
+Status: ✅ LIVE ON PROD `e531c11` (2026-12-08); staging since 2026-12-06 (signed-in auditor + admin
+checks passed 2026-12-08). Design approved by the owner 2026-12-05. Not yet used on prod: no rates
+entered, no outlets uploaded.
+
+> **Superseded roles (2026-12-08, `docs/plans/MULTI-AUDITOR-PLAN.md`, branch `feat/multi-auditor`, not
+> yet released):** payment preview + generate move to the new **AUDITOR_ADMIN** role only (D4 below);
+> plain AUDITORs lose all payment screens. Rates: AUDITOR **and** AUDITOR_ADMIN enter; HO approves.
+> Report cost columns: CLIENT_ADMIN / GIFSY_ADMIN **and AUDITOR_ADMIN**. `docs/ARCHITECTURE.md` §15
+> holds the current role table.
 Money path → dual adversarial audit (correctness + data-scope/security) + UI/UX audit before staging.
 
 ## 1. What the owner asked for

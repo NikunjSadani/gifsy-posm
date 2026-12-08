@@ -1,4 +1,4 @@
-import { IsOptional, IsString, IsInt, Min, Max } from 'class-validator';
+import { IsOptional, IsString, IsInt, Min, Max, MaxLength } from 'class-validator';
 import { Type } from 'class-transformer';
 
 /**
@@ -14,6 +14,16 @@ export class ListInstallQueueDto {
   @IsOptional()
   @IsString()
   town?: string;
+
+  /**
+   * Multi-auditor (MULTI-AUDITOR-PLAN §4.5): CLIENT_ADMIN / GIFSY_ADMIN / AUDITOR_ADMIN may narrow the
+   * queue to one auditor's items (a user id) or to items with no auditor (the literal `unassigned`).
+   * Ignored for an AUDITOR, who always sees only their own items.
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  assignedAuditorId?: string;
 
   @IsOptional()
   @Type(() => Number)

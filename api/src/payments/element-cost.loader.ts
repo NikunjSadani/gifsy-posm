@@ -190,7 +190,8 @@ export function rowStateKey(row: CostElementRow): string {
 
 /**
  * The Recce Report's cost columns (plan §5). The report service calls this ONLY for a caller allowed
- * to see costs (CLIENT_ADMIN / GIFSY_ADMIN only) — AUDITOR / VENDOR_HO / ASM never reach it.
+ * to see costs (CLIENT_ADMIN / GIFSY_ADMIN / AUDITOR_ADMIN — owner O2) — AUDITOR / VENDOR_HO /
+ * VENDOR_FIELD / ASM never reach it.
  */
 @Injectable()
 export class ElementCostService {

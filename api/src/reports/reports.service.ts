@@ -1268,7 +1268,8 @@ export class ReportsService {
   /**
    * Cost columns gate (docs/plans/ELEMENT-COST-PAYMENTS-PLAN.md §5): ONLY when the caller explicitly
    * asked for them (the reports controller does, for the Recce Report screen + xlsx) AND the caller's
-   * role may see costs (CLIENT_ADMIN / GIFSY_ADMIN only — never AUDITOR / VENDOR_HO / VENDOR_FIELD / ASM)
+   * role may see costs (CLIENT_ADMIN / GIFSY_ADMIN / AUDITOR_ADMIN only — never AUDITOR / VENDOR_HO /
+   * VENDOR_FIELD / ASM)
    * AND the payments module is wired. Every other consumer (analytics drill-down xlsx, ASM approval
    * records xlsx) passes nothing → the unchanged 57-column layout.
    */

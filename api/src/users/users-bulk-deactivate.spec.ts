@@ -45,20 +45,64 @@ function makePrisma(seed: UserRow[], opts: { activeAdmins?: number } = {}) {
   });
   const count = jest.fn().mockResolvedValue(opts.activeAdmins ?? 5);
   const auditCreate = jest.fn().mockResolvedValue({});
-  const prisma = {
-    user: { findMany, update, count },
+  // The in-transaction fresh re-read of role / isActive (multi-auditor finding 5).
+  const findFirst = jest.fn().mockImplementation(({ where }: any) => {
+    const u = seed.find((x) => x.id === where.id);
+    return Promise.resolve(u ? withClient(u) : null);
+  });
+  const prisma: Record<string, unknown> = {
+    user: { findMany, findFirst, update, count },
     auditLog: { create: auditCreate },
-  } as unknown as PrismaService;
+  };
+  // Each deactivation runs in an interactive transaction (user flip + audit + auditor re-share).
+  prisma.$transaction = jest.fn((cb: (tx: unknown) => unknown) => cb(prisma));
   const auth = { invalidateAllSessions: jest.fn().mockResolvedValue(1) } as unknown as AuthService;
-  return { prisma, auth, findMany, update, count, auditCreate };
+  return { prisma: prisma as unknown as PrismaService, auth, findMany, update, count, auditCreate };
 }
+
+/** Multi-auditor split engine mock — each deactivated AUDITOR's pending work is re-shared. */
+const assignment = { rebalance: jest.fn(), auditorLeft: jest.fn(), lockTenant: jest.fn() };
+beforeEach(() => {
+  assignment.rebalance.mockReset();
+  assignment.auditorLeft.mockReset();
+  assignment.lockTenant.mockReset();
+});
+
+describe('UsersService.bulkDeactivate — multi-auditor (MULTI-AUDITOR-PLAN §4.3)', () => {
+  it('each deactivated active AUDITOR → auditorLeft for that user; other roles → nothing', async () => {
+    const { prisma, auth } = makePrisma([
+      { id: 'a1', email: 'a1@kw.in', name: 'Aud 1', role: 'AUDITOR', isActive: true },
+      { id: 'a2', email: 'a2@kw.in', name: 'Aud 2', role: 'AUDITOR', isActive: true },
+      { id: 's1', email: 's1@kw.in', name: 'Asm', role: 'ASM', isActive: true },
+      { id: 'a3', email: 'a3@kw.in', name: 'Aud 3', role: 'AUDITOR', isActive: false },
+    ]);
+    const svc = new UsersService(prisma, auth, assignment as never);
+    const res = await svc.bulkDeactivate(admin, {
+      originalname: 'x.xlsx', buffer: buildXlsxBuffer(['a1@kw.in', 'a2@kw.in', 's1@kw.in', 'a3@kw.in']),
+    } as Express.Multer.File);
+    expect(res.successCount).toBe(4);
+    expect(assignment.auditorLeft.mock.calls.map((c) => c.slice(1))).toEqual([
+      ['c1', 'a1', 'admin1'],
+      ['c1', 'a2', 'admin1'],
+    ]);
+    expect(assignment.rebalance).not.toHaveBeenCalled();
+    // Deadlock fix: the tenant lock is taken for each deactivated AUDITOR (a1, a2 — a3 is already
+    // inactive, a no-op), BEFORE its user.update; never for the ASM.
+    expect(assignment.lockTenant).toHaveBeenCalledTimes(2);
+    for (const k of [0, 1]) {
+      expect(assignment.lockTenant.mock.invocationCallOrder[k]).toBeLessThan(
+        (prisma as any).user.update.mock.invocationCallOrder[k],
+      );
+    }
+  });
+});
 
 describe('UsersService.bulkDeactivate', () => {
   it('found + active → deactivated via the shared path (isActive=false + sessions evicted)', async () => {
     const { prisma, auth, update } = makePrisma([
       { id: 'u1', email: 'f1@kw.in', name: 'Field One', role: 'ASM', isActive: true },
     ]);
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const res = await svc.bulkDeactivate(admin, { originalname: 'x.xlsx', buffer: buildXlsxBuffer(['f1@kw.in']) } as Express.Multer.File);
 
     expect(res.successCount).toBe(1);
@@ -76,7 +120,7 @@ describe('UsersService.bulkDeactivate', () => {
     const { prisma, auth, update } = makePrisma([
       { id: 'admin1', email: 'me@kw.in', name: 'Admin', role: 'CLIENT_ADMIN', isActive: true },
     ]);
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const res = await svc.bulkDeactivate(admin, { originalname: 'x.xlsx', buffer: buildXlsxBuffer(['me@kw.in']) } as Express.Multer.File);
 
     expect(res.successCount).toBe(0);
@@ -92,7 +136,7 @@ describe('UsersService.bulkDeactivate', () => {
       [{ id: 'ca2', email: 'ca2@kw.in', name: 'CA2', role: 'CLIENT_ADMIN', isActive: true }],
       { activeAdmins: 1 },
     );
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const res = await svc.bulkDeactivate(admin, { originalname: 'x.xlsx', buffer: buildXlsxBuffer(['ca2@kw.in']) } as Express.Multer.File);
 
     expect(res.successCount).toBe(0);
@@ -119,10 +163,16 @@ describe('UsersService.bulkDeactivate', () => {
     );
     // Live count = 2 minus however many admin deactivations have already committed (one update each).
     const count = jest.fn().mockImplementation(() => Promise.resolve(2 - update.mock.calls.length));
-    const prisma = { user: { findMany, update, count }, auditLog: { create: jest.fn().mockResolvedValue({}) } } as unknown as PrismaService;
+    // The in-transaction fresh re-read of role / isActive (multi-auditor finding 5).
+    const findFirst = jest.fn().mockImplementation(({ where }: any) =>
+      Promise.resolve(withClient(seed.find((x) => x.id === where.id)!)),
+    );
+    const prismaObj: Record<string, unknown> = { user: { findMany, findFirst, update, count }, auditLog: { create: jest.fn().mockResolvedValue({}) } };
+    prismaObj.$transaction = jest.fn((cb: (tx: unknown) => unknown) => cb(prismaObj));
+    const prisma = prismaObj as unknown as PrismaService;
     const auth = { invalidateAllSessions: jest.fn().mockResolvedValue(1) } as unknown as AuthService;
 
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const res = await svc.bulkDeactivate(admin, { originalname: 'x.xlsx', buffer: buildXlsxBuffer(['ca2@kw.in', 'ca3@kw.in']) } as Express.Multer.File);
 
     expect(res.successCount).toBe(1); // ca2 deactivated
@@ -136,7 +186,7 @@ describe('UsersService.bulkDeactivate', () => {
 
   it('not-found email → an error row', async () => {
     const { prisma, auth, update } = makePrisma([]);
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const res = await svc.bulkDeactivate(admin, { originalname: 'x.xlsx', buffer: buildXlsxBuffer(['ghost@kw.in']) } as Express.Multer.File);
 
     expect(res.successCount).toBe(0);
@@ -151,7 +201,7 @@ describe('UsersService.bulkDeactivate', () => {
     const { prisma, auth, update } = makePrisma([
       { id: 'u3', email: 'x@kw.in', name: 'X', role: 'ASM', isActive: false },
     ]);
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const res = await svc.bulkDeactivate(admin, { originalname: 'x.xlsx', buffer: buildXlsxBuffer(['x@kw.in']) } as Express.Multer.File);
 
     expect(res.successCount).toBe(1);
@@ -166,7 +216,7 @@ describe('UsersService.bulkDeactivate', () => {
     const { prisma, auth, update } = makePrisma([
       { id: 'u1', email: 'f1@kw.in', name: 'Field One', role: 'ASM', isActive: true },
     ]);
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const res = await svc.bulkDeactivate(admin, { originalname: 'x.xlsx', buffer: buildXlsxBuffer(['  F1@KW.in ']) } as Express.Multer.File);
     expect(res.successCount).toBe(1);
     expect(update.mock.calls[0][0].where).toEqual({ id: 'u1' });
@@ -174,7 +224,7 @@ describe('UsersService.bulkDeactivate', () => {
 
   it('enforces the 5000-row cap before any DB work', async () => {
     const { prisma, auth, update, findMany } = makePrisma([]);
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const many = Array.from({ length: 5001 }, (_, i) => `u${i}@kw.in`);
     await expect(
       svc.bulkDeactivate(admin, { originalname: 'x.xlsx', buffer: buildXlsxBuffer(many) } as Express.Multer.File),
@@ -185,7 +235,7 @@ describe('UsersService.bulkDeactivate', () => {
 
   it('throws when the required `email` column is missing', async () => {
     const { prisma, auth } = makePrisma([]);
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const buffer = buildXlsxBuffer(['x@kw.in'], 'mail'); // wrong header
     await expect(
       svc.bulkDeactivate(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File),
@@ -194,7 +244,7 @@ describe('UsersService.bulkDeactivate', () => {
 
   it('F8: an un-assumed GIFSY_ADMIN is refused (400), no DB work', async () => {
     const { prisma, auth, findMany } = makePrisma([]);
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const gifsy = { sub: 'op1', role: 'GIFSY_ADMIN', clientId: 'gifsy', name: 'Op' } as unknown as JwtPayload;
     await expect(
       svc.bulkDeactivate(gifsy, { originalname: 'x.xlsx', buffer: buildXlsxBuffer(['x@kw.in']) } as Express.Multer.File),

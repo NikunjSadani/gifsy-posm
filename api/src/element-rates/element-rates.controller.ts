@@ -30,9 +30,10 @@ import { MAX_RATE_UPLOAD_BYTES } from './element-rates.constants';
 /**
  * Element rates — /v1/element-rates (docs/plans/ELEMENT-COST-PAYMENTS-PLAN.md §5).
  *
- * Roles: reads = AUDITOR + HO (CLIENT_ADMIN; GIFSY_ADMIN passes every @Roles check). Enter / edit /
- * submit / upload = AUDITOR. Approve / send back / unlock = HO. VENDOR_HO / VENDOR_FIELD / ASM → 403 on
- * every route. The service RE-CHECKS the auditor-only / HO-only split itself (GIFSY_ADMIN would
+ * Roles: reads = AUDITOR + AUDITOR_ADMIN + HO (CLIENT_ADMIN; GIFSY_ADMIN passes every @Roles check).
+ * Enter / edit / submit / upload / template = AUDITOR + AUDITOR_ADMIN (owner rule 10, multi-auditor
+ * plan). Approve / send back / unlock = HO only (AUDITOR_ADMIN → 403). VENDOR_HO / VENDOR_FIELD / ASM →
+ * 403 on every route. The service RE-CHECKS the maker / HO-only split itself (GIFSY_ADMIN would
  * otherwise pass the auditor routes too — maker = checker on a money path), and pins every query to the
  * caller's tenant (un-assumed GIFSY_ADMIN → 400 "Assume a tenant").
  *
@@ -48,7 +49,7 @@ export class ElementRatesController {
   constructor(private readonly rates: ElementRatesService) {}
 
   /** GET /v1/element-rates?vendorId&state&posmTypeId&status → `{ rates: ElementRateDto[] }`. */
-  @Roles('AUDITOR', 'CLIENT_ADMIN', 'GIFSY_ADMIN')
+  @Roles('AUDITOR', 'AUDITOR_ADMIN', 'CLIENT_ADMIN', 'GIFSY_ADMIN')
   @Get()
   list(@CurrentUser() user: JwtPayload, @Query() q: ListElementRatesDto) {
     return this.rates.list(user, q);
@@ -57,16 +58,16 @@ export class ElementRatesController {
   /**
    * GET /v1/element-rates/vendors → `{ vendors: [{ id, code, name, isActive }] }` sorted by name: ACTIVE
    * vendors + any inactive vendor that already has a rate (isActive:false). The element-type list comes
-   * from GET /v1/posm-types (already readable by AUDITOR; active types, with `measurement`).
+   * from GET /v1/posm-types (readable by AUDITOR + AUDITOR_ADMIN; active types, with `measurement`).
    */
-  @Roles('AUDITOR', 'CLIENT_ADMIN', 'GIFSY_ADMIN')
+  @Roles('AUDITOR', 'AUDITOR_ADMIN', 'CLIENT_ADMIN', 'GIFSY_ADMIN')
   @Get('vendors')
   vendors(@CurrentUser() user: JwtPayload) {
     return this.rates.vendors(user);
   }
 
   /** GET /v1/element-rates/template.xlsx — the upload template (header row + "How to fill" sheet). */
-  @Roles('AUDITOR')
+  @Roles('AUDITOR', 'AUDITOR_ADMIN')
   @Get('template.xlsx')
   template(): StreamableFile {
     return new StreamableFile(this.rates.buildTemplate(), {
@@ -80,7 +81,7 @@ export class ElementRatesController {
    * → `{ rate: ElementRateDto, warning: string | null }` (warning = no outlet of that vendor has that
    * state — likely a typo). 409 when the rate is SUBMITTED or APPROVED (locked).
    */
-  @Roles('AUDITOR')
+  @Roles('AUDITOR', 'AUDITOR_ADMIN')
   @Put()
   upsert(@CurrentUser() user: JwtPayload, @Body() dto: UpsertElementRateDto) {
     return this.rates.upsertDraft(user, dto);
@@ -91,7 +92,7 @@ export class ElementRatesController {
    * `{ batchId, rowCount, successCount, errorCount, created, updated, unchanged, warningCount,
    *    errorFileBase64: string|null, successFileBase64: string|null }`.
    */
-  @Roles('AUDITOR')
+  @Roles('AUDITOR', 'AUDITOR_ADMIN')
   @Post('upload')
   @HttpCode(HttpStatus.OK)
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_RATE_UPLOAD_BYTES } }))
@@ -100,7 +101,7 @@ export class ElementRatesController {
   }
 
   /** POST /v1/element-rates/submit {ids[]} → `{ succeeded: ElementRateDto[], failed: {id, error}[] }`. */
-  @Roles('AUDITOR')
+  @Roles('AUDITOR', 'AUDITOR_ADMIN')
   @Post('submit')
   @HttpCode(HttpStatus.OK)
   bulkSubmit(@CurrentUser() user: JwtPayload, @Body() dto: ElementRateIdsDto) {
@@ -123,14 +124,14 @@ export class ElementRatesController {
    * GET /v1/element-rates/:id/history → `{ rate: ElementRateDto, events: [{ id, action, fromPaise,
    * toPaise, reason, actorId, actorName, actorRole, createdAt }] }` (oldest first).
    */
-  @Roles('AUDITOR', 'CLIENT_ADMIN', 'GIFSY_ADMIN')
+  @Roles('AUDITOR', 'AUDITOR_ADMIN', 'CLIENT_ADMIN', 'GIFSY_ADMIN')
   @Get(':id/history')
   history(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
     return this.rates.history(user, id);
   }
 
   /** POST /v1/element-rates/:id/submit — DRAFT → SUBMITTED → `{ rate }`. */
-  @Roles('AUDITOR')
+  @Roles('AUDITOR', 'AUDITOR_ADMIN')
   @Post(':id/submit')
   @HttpCode(HttpStatus.OK)
   submit(@CurrentUser() user: JwtPayload, @Param('id') id: string) {

@@ -81,7 +81,8 @@ same-origin so there is **no CORS** for the app. `NEXT_PUBLIC_API_URL` defaults 
 
 ## Role → portal map (`ROLE_ROUTES` in `src/proxy.ts`)
 
-Six roles: `GIFSY_ADMIN`, `CLIENT_ADMIN`, `ASM`, `AUDITOR`, `VENDOR_HO`, `VENDOR_FIELD`.
+Seven roles: `GIFSY_ADMIN`, `CLIENT_ADMIN`, `ASM`, `AUDITOR`, `AUDITOR_ADMIN`, `VENDOR_HO`, `VENDOR_FIELD`.
+Prefixes match whole path segments (`/audit` never covers `/auditor-admin`).
 The proxy only gates **page** navigation; the API enforces roles on `/v1/*` itself.
 
 | Prefix | Allowed roles |
@@ -89,6 +90,7 @@ The proxy only gates **page** navigation; the API enforces roles on `/v1/*` itse
 | `/admin` | `GIFSY_ADMIN`, `CLIENT_ADMIN` |
 | `/review` | `ASM`, `CLIENT_ADMIN`, `GIFSY_ADMIN` |
 | `/audit` | `AUDITOR`, `CLIENT_ADMIN`, `GIFSY_ADMIN` |
+| `/auditor-admin` | `AUDITOR_ADMIN` |
 | `/vendor` | `VENDOR_HO` |
 | `/field` | `VENDOR_FIELD` |
 

@@ -23,6 +23,7 @@ export type UserRole =
   | 'CLIENT_ADMIN'
   | 'ASM'
   | 'AUDITOR'
+  | 'AUDITOR_ADMIN'
   | 'VENDOR_HO'
   | 'VENDOR_FIELD';
 
@@ -62,6 +63,20 @@ const AUDITOR_PERMISSIONS: Permission[] = [
   'reports:read',
 ];
 
+/**
+ * AUDITOR_ADMIN: auditing-agency lead (multi-auditor plan §5) — tenant-wide READ over the pipeline
+ * and element types, HO reports incl. export. Never audits (no install:audit) and writes nothing
+ * here: payments + element rates are gated by @Roles + service re-checks, not by this catalog.
+ */
+const AUDITOR_ADMIN_PERMISSIONS: Permission[] = [
+  'sites:read',
+  'recce:read',
+  'install:read',
+  'posm_types:read',
+  'reports:read',
+  'reports:export',
+];
+
 /** VENDOR_HO: vendor head-office — read-only over its fleet. */
 const VENDOR_HO_PERMISSIONS: Permission[] = [
   'sites:read',
@@ -91,6 +106,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<UserRole, Permission[]> = {
   CLIENT_ADMIN: CLIENT_ADMIN_PERMISSIONS,
   ASM:          ASM_PERMISSIONS,
   AUDITOR:      AUDITOR_PERMISSIONS,
+  AUDITOR_ADMIN: AUDITOR_ADMIN_PERMISSIONS,
   VENDOR_HO:    VENDOR_HO_PERMISSIONS,
   VENDOR_FIELD: VENDOR_FIELD_PERMISSIONS,
 };

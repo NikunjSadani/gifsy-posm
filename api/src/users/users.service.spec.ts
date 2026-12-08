@@ -9,6 +9,7 @@ import { Prisma } from '@prisma/client';
 import { UsersService } from './users.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuthService } from '../auth/auth.service';
+import { AuditAssignmentService } from '../audit-assignment/audit-assignment.service';
 
 const mockPrisma = {
   user: {
@@ -22,7 +23,12 @@ const mockPrisma = {
   auditLog: { create: jest.fn() },
 };
 
+// Interactive transactions hand the same mock back as the tx client.
+(mockPrisma as any).$transaction = jest.fn((cb: (tx: unknown) => unknown) => cb(mockPrisma));
+
 const mockAuth = { invalidateAllSessions: jest.fn() };
+// Multi-auditor split engine (proven in audit-assignment.service.spec) — here we prove the HOOKS.
+const mockAssignment = { rebalance: jest.fn(), auditorLeft: jest.fn(), lockTenant: jest.fn() };
 
 const owner = { sub: 'op1', role: 'GIFSY_ADMIN', clientId: 'gifsy', phone: '9', name: 'Op' } as any;
 const clientAdmin = { sub: 'ca1', role: 'CLIENT_ADMIN', clientId: 'kwality', phone: '9', name: 'CA' } as any;
@@ -39,6 +45,7 @@ describe('UsersService', () => {
         UsersService,
         { provide: PrismaService, useValue: mockPrisma },
         { provide: AuthService, useValue: mockAuth },
+        { provide: AuditAssignmentService, useValue: mockAssignment },
       ],
     }).compile();
     service = module.get(UsersService);
@@ -336,6 +343,183 @@ describe('UsersService', () => {
       mockPrisma.user.count.mockResolvedValue(1);
       await expect(service.update(clientAdmin, 'ca2', { role: 'ASM' })).rejects.toBeInstanceOf(BadRequestException);
       expect(mockPrisma.user.update).not.toHaveBeenCalled();
+    });
+  });
+
+  // ── Multi-auditor split hooks (MULTI-AUDITOR-PLAN §4.2 / §4.3) ──────────────────
+  describe('multi-auditor hooks — join → rebalance, leave → auditorLeft, in the SAME transaction', () => {
+    const row = (over: Record<string, unknown>) => ({
+      id: 'u1', clientId: 'kwality', phone: null, name: 'Aud', role: 'AUDITOR', vendorId: null,
+      isActive: true, createdAt: new Date(), updatedAt: new Date(), ...over,
+    });
+
+    it('create AUDITOR (active) → rebalance once, with the tx client', async () => {
+      mockPrisma.user.create.mockResolvedValue(row({}));
+      await service.create(clientAdmin, { email: 'a@kw.in', name: 'Aud', role: 'AUDITOR' } as any);
+      expect(mockAssignment.rebalance).toHaveBeenCalledTimes(1);
+      expect(mockAssignment.rebalance).toHaveBeenCalledWith(mockPrisma, 'kwality', 'ca1');
+      expect(mockAssignment.auditorLeft).not.toHaveBeenCalled();
+      expect((mockPrisma as any).$transaction).toHaveBeenCalledTimes(1);
+    });
+
+    it('create ASM / AUDITOR_ADMIN → no re-share', async () => {
+      for (const role of ['ASM', 'AUDITOR_ADMIN']) {
+        mockPrisma.user.create.mockResolvedValue(row({ role }));
+        await service.create(clientAdmin, { email: 'x@kw.in', name: 'X', role } as any);
+      }
+      expect(mockAssignment.rebalance).not.toHaveBeenCalled();
+      expect(mockAssignment.auditorLeft).not.toHaveBeenCalled();
+    });
+
+    it('a rebalance failure fails the create (all-or-nothing, never silent)', async () => {
+      mockPrisma.user.create.mockResolvedValue(row({}));
+      mockAssignment.rebalance.mockRejectedValueOnce(new Error('lock timeout'));
+      await expect(
+        service.create(clientAdmin, { email: 'a@kw.in', name: 'Aud', role: 'AUDITOR' } as any),
+      ).rejects.toThrow('lock timeout');
+    });
+
+    it('role changed INTO AUDITOR → rebalance', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(row({ role: 'ASM' }));
+      mockPrisma.user.update.mockResolvedValue(row({}));
+      await service.update(clientAdmin, 'u1', { role: 'AUDITOR' });
+      expect(mockAssignment.rebalance).toHaveBeenCalledWith(mockPrisma, 'kwality', 'ca1');
+      expect(mockAssignment.auditorLeft).not.toHaveBeenCalled();
+    });
+
+    it('re-activating an AUDITOR → rebalance', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(row({ isActive: false }));
+      mockPrisma.user.update.mockResolvedValue(row({}));
+      await service.update(clientAdmin, 'u1', { isActive: true });
+      expect(mockAssignment.rebalance).toHaveBeenCalledTimes(1);
+    });
+
+    it('role changed AWAY from AUDITOR (e.g. to AUDITOR_ADMIN) → auditorLeft for that user', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(row({}));
+      mockPrisma.user.update.mockResolvedValue(row({ role: 'AUDITOR_ADMIN' }));
+      await service.update(clientAdmin, 'u1', { role: 'AUDITOR_ADMIN' } as any);
+      expect(mockAssignment.auditorLeft).toHaveBeenCalledWith(mockPrisma, 'kwality', 'u1', 'ca1');
+      expect(mockAssignment.rebalance).not.toHaveBeenCalled();
+    });
+
+    it('deactivating an AUDITOR via update(isActive=false) → auditorLeft', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(row({}));
+      mockPrisma.user.update.mockResolvedValue(row({ isActive: false }));
+      await service.update(clientAdmin, 'u1', { isActive: false });
+      expect(mockAssignment.auditorLeft).toHaveBeenCalledWith(mockPrisma, 'kwality', 'u1', 'ca1');
+    });
+
+    it('deactivate() of an active AUDITOR → auditorLeft (and sessions still evicted)', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(row({}));
+      mockPrisma.user.update.mockResolvedValue(row({ isActive: false }));
+      await service.deactivate(clientAdmin, 'u1');
+      expect(mockAssignment.auditorLeft).toHaveBeenCalledWith(mockPrisma, 'kwality', 'u1', 'ca1');
+      expect(mockAuth.invalidateAllSessions).toHaveBeenCalledWith('u1');
+    });
+
+    it('an auditorLeft failure rolls the deactivation back and evicts nothing', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(row({}));
+      mockPrisma.user.update.mockResolvedValue(row({ isActive: false }));
+      mockAssignment.auditorLeft.mockRejectedValueOnce(new Error('boom'));
+      await expect(service.deactivate(clientAdmin, 'u1')).rejects.toThrow('boom');
+      expect(mockAuth.invalidateAllSessions).not.toHaveBeenCalled();
+    });
+
+    it('name-only edit of an AUDITOR, or deactivating an ASM → no re-share', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(row({}));
+      mockPrisma.user.update.mockResolvedValue(row({ name: 'New' }));
+      await service.update(clientAdmin, 'u1', { name: 'New' });
+      mockPrisma.user.findFirst.mockResolvedValue(row({ role: 'ASM' }));
+      mockPrisma.user.update.mockResolvedValue(row({ role: 'ASM', isActive: false }));
+      await service.deactivate(clientAdmin, 'u1');
+      expect(mockAssignment.rebalance).not.toHaveBeenCalled();
+      expect(mockAssignment.auditorLeft).not.toHaveBeenCalled();
+    });
+
+    it('deactivating an already-inactive AUDITOR → no re-share', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(row({ isActive: false }));
+      mockPrisma.user.update.mockResolvedValue(row({ isActive: false }));
+      await service.deactivate(clientAdmin, 'u1');
+      expect(mockAssignment.auditorLeft).not.toHaveBeenCalled();
+    });
+
+    // ── Finding 2 (deadlock): lock order is ALWAYS advisory lock → user row ──────────────
+    const order = (fn: jest.Mock) => fn.mock.invocationCallOrder[0];
+
+    it('create AUDITOR → the tenant lock is taken BEFORE the user row is inserted', async () => {
+      mockPrisma.user.create.mockResolvedValue(row({}));
+      await service.create(clientAdmin, { email: 'a@kw.in', name: 'Aud', role: 'AUDITOR' } as any);
+      expect(mockAssignment.lockTenant).toHaveBeenCalledWith(mockPrisma, 'kwality');
+      expect(order(mockAssignment.lockTenant)).toBeLessThan(order(mockPrisma.user.create));
+    });
+
+    it('create ASM → no tenant lock', async () => {
+      mockPrisma.user.create.mockResolvedValue(row({ role: 'ASM' }));
+      await service.create(clientAdmin, { email: 'x@kw.in', name: 'X', role: 'ASM' } as any);
+      expect(mockAssignment.lockTenant).not.toHaveBeenCalled();
+    });
+
+    it('update of an AUDITOR, and role changed INTO AUDITOR → lock BEFORE user.update', async () => {
+      for (const [existingRole, dto] of [
+        ['AUDITOR', { isActive: false }],
+        ['ASM', { role: 'AUDITOR' }],
+      ] as const) {
+        jest.clearAllMocks();
+        mockPrisma.user.count.mockResolvedValue(5);
+        mockPrisma.user.findFirst.mockResolvedValue(row({ role: existingRole }));
+        mockPrisma.user.update.mockResolvedValue(row({}));
+        await service.update(clientAdmin, 'u1', dto as any);
+        expect(mockAssignment.lockTenant).toHaveBeenCalledWith(mockPrisma, 'kwality');
+        expect(order(mockAssignment.lockTenant)).toBeLessThan(order(mockPrisma.user.update));
+      }
+    });
+
+    it('deactivate() of an AUDITOR → lock BEFORE user.update', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(row({}));
+      mockPrisma.user.update.mockResolvedValue(row({ isActive: false }));
+      await service.deactivate(clientAdmin, 'u1');
+      expect(order(mockAssignment.lockTenant)).toBeLessThan(order(mockPrisma.user.update));
+    });
+
+    it('name-only edit of an ASM → no tenant lock', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(row({ role: 'ASM' }));
+      mockPrisma.user.update.mockResolvedValue(row({ role: 'ASM', name: 'N' }));
+      await service.update(clientAdmin, 'u1', { name: 'N' });
+      expect(mockAssignment.lockTenant).not.toHaveBeenCalled();
+    });
+
+    // ── Finding 5: `before` is re-read INSIDE the tx, after the lock ─────────────────────
+    it('stale pre-read says inactive, fresh in-tx read says ACTIVE auditor → deactivation still re-shares', async () => {
+      mockPrisma.user.findFirst
+        .mockResolvedValueOnce(row({ isActive: false })) // findScopedOrThrow (outside the tx, stale)
+        .mockResolvedValueOnce(row({ isActive: true })); // fresh, inside the tx after the lock
+      mockPrisma.user.update.mockResolvedValue(row({ isActive: false }));
+      await service.update(clientAdmin, 'u1', { isActive: false });
+      expect(mockAssignment.auditorLeft).toHaveBeenCalledWith(mockPrisma, 'kwality', 'u1', 'ca1');
+      const freshCall = mockPrisma.user.findFirst.mock.calls[1];
+      expect(freshCall[0].where).toEqual({ id: 'u1', clientId: 'kwality' });
+      expect(order(mockAssignment.lockTenant)).toBeLessThan(mockPrisma.user.findFirst.mock.invocationCallOrder[1]);
+    });
+
+    it('stale pre-read says ACTIVE auditor, fresh read says already inactive → no double re-share', async () => {
+      mockPrisma.user.findFirst
+        .mockResolvedValueOnce(row({ isActive: true }))
+        .mockResolvedValueOnce(row({ isActive: false }));
+      mockPrisma.user.update.mockResolvedValue(row({ isActive: false }));
+      await service.deactivate(clientAdmin, 'u1');
+      expect(mockAssignment.auditorLeft).not.toHaveBeenCalled();
+    });
+
+    it('stale pre-read says ASM but the row became an AUDITOR concurrently → lock is still taken before the write', async () => {
+      mockPrisma.user.findFirst
+        .mockResolvedValueOnce(row({ role: 'ASM' }))
+        .mockResolvedValueOnce(row({ role: 'AUDITOR' }))
+        .mockResolvedValueOnce(row({ role: 'AUDITOR' }));
+      mockPrisma.user.update.mockResolvedValue(row({ isActive: false }));
+      await service.update(clientAdmin, 'u1', { isActive: false });
+      expect(mockAssignment.lockTenant).toHaveBeenCalledTimes(1);
+      expect(order(mockAssignment.lockTenant)).toBeLessThan(order(mockPrisma.user.update));
+      expect(mockAssignment.auditorLeft).toHaveBeenCalledWith(mockPrisma, 'kwality', 'u1', 'ca1');
     });
   });
 

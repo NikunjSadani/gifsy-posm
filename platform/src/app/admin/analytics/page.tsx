@@ -15,6 +15,7 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { KpiCards } from '@/components/analytics/KpiCards';
+import { NoAuditorBanner } from '@/components/audit/no-auditor-banner';
 import { WaterfallFunnel } from '@/components/analytics/WaterfallFunnel';
 import { GeoMap } from '@/components/analytics/GeoMap';
 import { VendorScorecards } from '@/components/analytics/VendorScorecards';
@@ -146,7 +147,11 @@ function AdminAnalyticsInner() {
     onRetry: loadSummary,
   });
 
+  // Bumped by Refresh so the no-auditor banner re-checks along with everything else.
+  const [bannerKey, setBannerKey] = useState(0);
+
   const refreshAll = () => {
+    setBannerKey((k) => k + 1);
     loadSummary();
     loadScorecards();
     loadGeo(stage);
@@ -187,6 +192,9 @@ function AdminAnalyticsInner() {
           <ExportButton />
         </div>
       </div>
+
+      {/* Multi-auditor plan §4.6: installations waiting with NO auditor are called out loudly. */}
+      <NoAuditorBanner refreshKey={bannerKey} />
 
       <KpiCards
         kpis={summary.data?.kpis ?? null}

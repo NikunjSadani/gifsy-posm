@@ -302,6 +302,14 @@ describe('RatesScreen — auditor', () => {
     expect(screen.queryByRole('button', { name: /Upload Excel/ })).toBeNull();
     expect(within(rowOf('Maharashtra')).queryByRole('button', { name: /^Edit/ })).toBeNull();
   });
+
+  it('the Auditor Admin enters rates like an auditor (multi-auditor decision 10)', async () => {
+    m.role = 'AUDITOR_ADMIN';
+    render(<RatesScreen mode="auditor" />);
+    await screen.findByText('Maharashtra');
+    expect(screen.queryByText(/View only — rates are entered/)).toBeNull();
+    expect(screen.getByRole('button', { name: /Add rate/ })).toBeInTheDocument();
+  });
 });
 
 describe('RatesScreen — HO', () => {
@@ -416,12 +424,26 @@ describe('RatesScreen — HO', () => {
     await screen.findByText('Goa');
     fireEvent.click(within(rowOf('Goa')).getByRole('button', { name: /Send back/ }));
     const dialog = await screen.findByRole('dialog');
+    // Multi-auditor: several auditors + the Auditor Admin enter rates — never "the auditor".
+    expect(dialog).toHaveTextContent('Send back to the auditor team?');
+    expect(dialog).toHaveTextContent('The rate returns to Draft so the auditors or the Auditor Admin can correct it and submit again.');
     const confirm = within(dialog).getByRole('button', { name: 'Send back' });
     expect(confirm).toBeDisabled();
     fireEvent.change(within(dialog).getByLabelText(/Reason/), { target: { value: '  Too high  ' } });
     expect(confirm).toBeEnabled();
     fireEvent.click(confirm);
     await waitFor(() => expect(m.sendBack).toHaveBeenCalledWith('r2', 'Too high'));
+  });
+
+  it('HO copy never speaks of a single "the auditor"', async () => {
+    render(<RatesScreen mode="ho" />);
+    await screen.findByText('Goa');
+    expect(document.body.textContent).not.toMatch(/the auditor(?!s| team| admin)/i);
+    cleanup();
+    m.list.mockResolvedValue({ success: true, data: [] });
+    render(<RatesScreen mode="ho" />);
+    await screen.findByText(/Nothing waiting for approval|No rates yet/);
+    expect(document.body.textContent).not.toMatch(/the auditor(?!s| team| admin)/i);
   });
 
   it('unlock explains the approved amount stays in force, and requires a reason', async () => {
@@ -432,7 +454,7 @@ describe('RatesScreen — HO', () => {
     fireEvent.click(within(rowOf('Kerala')).getByRole('button', { name: /Unlock/ }));
     const dialog = await screen.findByRole('dialog');
     expect(dialog).toHaveTextContent(
-      'The auditor will be able to edit it again. The approved amount ₹60.00 stays in force for costs and payment reports until a new amount is approved.',
+      'The auditors and the Auditor Admin will be able to edit it again. The approved amount ₹60.00 stays in force for costs and payment reports until a new amount is approved.',
     );
     const confirm = within(dialog).getByRole('button', { name: 'Unlock rate' });
     expect(confirm).toBeDisabled();

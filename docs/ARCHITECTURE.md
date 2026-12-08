@@ -39,7 +39,8 @@ mismatch).
 | `GIFSY_ADMIN` | platform operator | everything; **bypasses every `@Roles` check** (`guards/roles.guard.ts`); platform-wide reads when un-assumed |
 | `CLIENT_ADMIN` | tenant admin | full admin of their own tenant |
 | `ASM` | area sales manager | approve/reject recces **in their territory** (`site.asmUserId = user.sub`) |
-| `AUDITOR` | auditor | approve/reject installations (their tenant); enter/submit/upload element rates and generate payment reports (§15) |
+| `AUDITOR` | auditor | approve/reject/reclassify **only the installations assigned to them** (multi-auditor split — `docs/plans/MULTI-AUDITOR-PLAN.md`); enter/submit/upload element rates (§15). No payments, no reports. |
+| `AUDITOR_ADMIN` | auditing-agency lead (1+ per tenant) | **view-only** on every auditor's queue (never audits or moves items); team performance snapshot; enter/submit/upload element rates; **the only role that previews + generates payment reports**; payment history/xlsx; the outlet-execution report **with cost columns**. No email digest, no HO analytics dashboards. |
 | `VENDOR_HO` | vendor head office | read-only, **confined to their vendor fleet** |
 | `VENDOR_FIELD` | field rep | capture recces + installations for their vendor fleet |
 
@@ -265,7 +266,7 @@ columns stay camelCase.
 ### Enums
 `ElementRateUnit` (SQFT, PIECE) · `ElementRateStatus` (DRAFT, SUBMITTED, APPROVED) · `ElementRateAction`
 (CREATED, EDITED, SUBMITTED, APPROVED, SENT_BACK, UNLOCKED, UPLOADED) ·
-`UserRole` (GIFSY_ADMIN, CLIENT_ADMIN, ASM, AUDITOR, VENDOR_HO, VENDOR_FIELD) · `AuditAction` (CREATE,
+`UserRole` (GIFSY_ADMIN, CLIENT_ADMIN, ASM, AUDITOR, AUDITOR_ADMIN, VENDOR_HO, VENDOR_FIELD) · `AuditAction` (CREATE,
 UPDATE, DELETE, LOGIN, LOGOUT, APPROVE, REJECT, EXPORT, IMPORT) · `SiteStatus` (ACTIVE, INACTIVE) ·
 `ElementMeasurement` (DIMENSION, UNIT) · `RecceStatus` (SUBMITTED, APPROVED, REJECTED) · `RecceMode`
 (APP, MANUAL) · `InstallationStatus` (SUBMITTED, AUDIT_APPROVED, AUDIT_REJECTED) · `HoReviewStatus`
@@ -429,8 +430,8 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
   `users/user-activity.ts` from USER CREATE / UPDATE / DELETE / IMPORT rows + SESSION
   `logout_all_sessions`. Actions: USER_CREATED, ROLE_CHANGED, VENDOR_CHANGED, PASSWORD_RESET,
   USER_ACTIVATED, USER_DEACTIVATED, DETAILS_CHANGED, BULK_UPLOAD, BULK_DEACTIVATE, SESSIONS_LOGGED_OUT.
-  `sensitive` = role change into/out of AUDITOR or CLIENT_ADMIN (or created in one), or a password reset
-  of an AUDITOR / CLIENT_ADMIN / GIFSY_ADMIN account (owner D-B). Legacy rows read honestly: a create
+  `sensitive` = role change into/out of AUDITOR, AUDITOR_ADMIN or CLIENT_ADMIN (or created in one), or a
+  password reset of an AUDITOR / AUDITOR_ADMIN / CLIENT_ADMIN / GIFSY_ADMIN account (owner D-B). Legacy rows read honestly: a create
   without the flag → "password status not recorded"; an unflagged no-change update → "no recorded change
   (older entry)". The bulk upload writes its per-user rows INSIDE its transaction, and an UPDATE row only
   when a field (or the password) actually changed. `from`/`to` =
@@ -451,7 +452,22 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
 - **`installation`** (floor VENDOR_FIELD): `POST /installation` (install gate),
   `GET /installation/installable?siteId=`, `GET /installation/:id`.
 - **`audit-review`** — auditor console (floor AUDITOR + admins; tenant-scoped; per-image, no bulk):
-  `GET /audit/installations`, `GET …/:id`, `POST …/:id/{approve,reject}`.
+  `GET /audit/installations?assignedAuditorId=<id>|unassigned`, `GET …/:id`, `POST …/:id/{approve,reject,reclassify}`.
+  An AUDITOR lists only items assigned to them and can act only on those (otherwise 409 "This
+  installation was moved to another auditor — refresh your queue."); CLIENT_ADMIN / GIFSY_ADMIN see and
+  can act on all; AUDITOR_ADMIN reads list + detail only (403 on writes). Items carry
+  `assignedAuditor {id,name}|null` + `assignedAt`.
+- **`audit-assignment`** — the multi-auditor split engine (no routes; `docs/plans/MULTI-AUDITOR-PLAN.md`
+  §4). Every SUBMITTED installation is assigned to one active AUDITOR: new work in turns
+  (`AuditorRotation`), an auditor joining → all pending work rebalanced to equal counts (fewest moves),
+  an auditor leaving → their pending items dealt among the rest, a re-check (HO approves a reclassify) →
+  back to the proposing auditor. Per-tenant `pg_advisory_xact_lock`; every change is an AuditLog row
+  (`metadata.event` INSTALLATION_ASSIGNED / INSTALLATION_REASSIGNED, `{from,to,reason}`). With 0 active
+  auditors items stay unassigned and a red banner shows (never silent).
+- **`team-stats`** — `GET /audit/team-stats?from&to` (AUDITOR_ADMIN, CLIENT_ADMIN, GIFSY_ADMIN-assumed;
+  IST days, ≤ 366): per auditor assigned / approved / rejected / element changes proposed / pending now /
+  waiting on HO / avg hours to decide / oldest pending / overruled by HO (= rejections HO overturned only)
+  / daily trend; plus `unassignedPending`.
 - **`ho-review`** — HO escalation of audit-rejected installs (floor CLIENT_ADMIN + GIFSY_ADMIN):
   `GET /ho-review/installations`, `GET …/:id`, `POST …/:id/{approve,reject}`.
 
@@ -583,20 +599,21 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
 ### Element costs + payments (§15) — tenant-pinned; un-assumed GIFSY_ADMIN → 400 "Assume a tenant"
 | Route | Roles | Notes |
 |---|---|---|
-| `GET /element-rates?vendorId&state&posmTypeId&status` | AUDITOR, CLIENT_ADMIN, GIFSY_ADMIN | `{ rates }` |
-| `PUT /element-rates` `{vendorId, state, posmTypeId, amount}` | **AUDITOR only** | create/edit DRAFT → `{ rate, warning }`; 409 if SUBMITTED/APPROVED |
-| `POST /element-rates/:id/submit`, `POST /element-rates/submit {ids}` | **AUDITOR only** | DRAFT → SUBMITTED |
+| `GET /element-rates?vendorId&state&posmTypeId&status` | AUDITOR, AUDITOR_ADMIN, CLIENT_ADMIN, GIFSY_ADMIN | `{ rates }` |
+| `PUT /element-rates` `{vendorId, state, posmTypeId, amount}` | **AUDITOR + AUDITOR_ADMIN only** | create/edit DRAFT → `{ rate, warning }`; 409 if SUBMITTED/APPROVED |
+| `POST /element-rates/:id/submit`, `POST /element-rates/submit {ids}` | **AUDITOR + AUDITOR_ADMIN only** | DRAFT → SUBMITTED |
 | `POST /element-rates/:id/approve {expectedDraftPaise}`, `POST /element-rates/approve {items:[{id, expectedDraftPaise}]}` | CLIENT_ADMIN, GIFSY_ADMIN | SUBMITTED → APPROVED (approvedPaise + approvedUnit := draft, version+1); draft ≠ expected → 409 / failed item |
 | `POST /element-rates/:id/send-back {reason}` | CLIENT_ADMIN, GIFSY_ADMIN | SUBMITTED → DRAFT |
 | `POST /element-rates/:id/unlock {reason}` | CLIENT_ADMIN, GIFSY_ADMIN | APPROVED → DRAFT, approved amount stays in force |
-| `GET /element-rates/:id/history` | AUDITOR, CLIENT_ADMIN, GIFSY_ADMIN | `{ rate, events }` |
-| `GET /element-rates/vendors` | AUDITOR, CLIENT_ADMIN, GIFSY_ADMIN | `{ vendors: [{id, code, name, isActive}] }` by name: ACTIVE + inactive-with-a-rate (the auditor can't call admin-only `GET /vendors`; element types come from `GET /posm-types`, already AUDITOR-readable, active only) |
-| `GET /element-rates/template.xlsx`, `POST /element-rates/upload` | **AUDITOR only** | sync; ≤ 5 MB / 5,000 rows; error + success base64 files |
-| `GET /payments/summary?vendorId` | AUDITOR, CLIENT_ADMIN, GIFSY_ADMIN | vendor × element: unpaid / paid / held / not payable |
-| `POST /payments/preview {vendorIds}` | **AUDITOR only** | no writes |
-| `POST /payments/reports {vendorIds, confirmTotalPaise, confirmLineCount, fingerprint}` | **AUDITOR only** | FINAL; 409 on total / count / fingerprint mismatch or a concurrent run |
-| `GET /payments/reports`, `GET /payments/reports/:id.xlsx` | AUDITOR, CLIENT_ADMIN, GIFSY_ADMIN | history; xlsx from the stored snapshot |
-VENDOR_HO / VENDOR_FIELD / ASM → 403 on every route. "**only**" routes are re-checked in the service
+| `GET /element-rates/:id/history` | AUDITOR, AUDITOR_ADMIN, CLIENT_ADMIN, GIFSY_ADMIN | `{ rate, events }` |
+| `GET /element-rates/vendors` | AUDITOR, AUDITOR_ADMIN, CLIENT_ADMIN, GIFSY_ADMIN | `{ vendors: [{id, code, name, isActive}] }` by name: ACTIVE + inactive-with-a-rate (the auditor can't call admin-only `GET /vendors`; element types come from `GET /posm-types`, already AUDITOR-readable, active only) |
+| `GET /element-rates/template.xlsx`, `POST /element-rates/upload` | **AUDITOR + AUDITOR_ADMIN only** | sync; ≤ 5 MB / 5,000 rows; error + success base64 files |
+| `GET /payments/summary?vendorId` | AUDITOR_ADMIN, CLIENT_ADMIN, GIFSY_ADMIN | vendor × element: unpaid / paid / held / not payable |
+| `POST /payments/preview {vendorIds}` | **AUDITOR_ADMIN only** | no writes |
+| `POST /payments/reports {vendorIds, confirmTotalPaise, confirmLineCount, fingerprint}` | **AUDITOR_ADMIN only** | FINAL; 409 on total / count / fingerprint mismatch or a concurrent run |
+| `GET /payments/reports`, `GET /payments/reports/:id.xlsx` | AUDITOR_ADMIN, CLIENT_ADMIN, GIFSY_ADMIN | history; xlsx from the stored snapshot |
+AUDITOR (since the multi-auditor change, 2026-12-08) / VENDOR_HO / VENDOR_FIELD / ASM → 403 on every
+payments route; AUDITOR_ADMIN → 403 on rate approve / send-back / unlock. "**only**" routes are re-checked in the service
 (GIFSY_ADMIN passes every `@Roles`, so without it an operator could both enter and approve a rate, or
 generate a payment report).
 
@@ -811,8 +828,14 @@ bulk-deactivate. Rules that matter:
   (ad-hoc tasks), `/field/filter` (legacy → sites).
 - **ASM review** (`/review/*`, ASM + admins): `/review` (dashboard + funnel drill-down),
   `/review/recces` (approval queue, bulk-approve), `/review/recces/[id]` (detail, approve/reject).
-- **Auditor** (`/audit/*`, AUDITOR + admins): `/audit` (dashboard), `/audit/installations` (queue),
-  `/audit/installations/[id]` (before/after, approve/reject).
+- **Auditor** (`/audit/*`, AUDITOR + admins): `/audit` (dashboard), `/audit/installations` (own
+  queue), `/audit/installations/[id]` (before/after, approve/reject), `/audit/rates`. No payments
+  (`/audit/payments` only redirects to `/audit`).
+- **Auditor Admin** (`/auditor-admin/*`, AUDITOR_ADMIN): **Team** (performance snapshot + no-auditor
+  banner), **Queues** (every auditor's queue, read-only, "Assigned to" filter), **Rates**, **Payments**
+  (preview + generate), **Reports** (outlet-execution report with costs).
+- **HO additions:** `/admin/team` ("Auditor team" — same snapshot), "Assigned to" column + filter on the
+  audit queue, the no-auditor banner on `/admin/analytics`.
 - **Vendor HO** (`/vendor/*`, VENDOR_HO): `/vendor` (fleet dashboard), `/vendor/execution-report`
   (fleet-scoped report).
 - **Admin** (`/admin/*`, CLIENT_ADMIN + GIFSY_ADMIN): `/admin` (→ analytics), `/admin/analytics`,

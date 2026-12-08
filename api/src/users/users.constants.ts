@@ -5,7 +5,8 @@
  * start at spreadsheet row 2, so a row at zero-based index `i` reports as row `i + 2`.
  *
  * REQUIRED: `email`, `name`, `role`. `email` is the login id (unique per tenant). `role` is one of
- * CLIENT_ADMIN / ASM / AUDITOR / VENDOR_HO / VENDOR_FIELD. `vendor_code` is REQUIRED for VENDOR_*
+ * CLIENT_ADMIN / ASM / AUDITOR / AUDITOR_ADMIN / VENDOR_HO / VENDOR_FIELD (validated against
+ * MANAGED_ROLES in dto/create-user.dto.ts — the single list). `vendor_code` is REQUIRED for VENDOR_*
  * roles and must be EMPTY otherwise. `password` is OPTIONAL (a row without it creates a login that
  * can't sign in until an admin sets one). `phone` + `promoter_code` are optional.
  *

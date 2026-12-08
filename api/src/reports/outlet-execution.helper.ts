@@ -45,7 +45,7 @@ export type ColumnGroup =
   | 'install'
   | 'overall'
   | 'audit'
-  /** Element cost / payment columns — ONLY for CLIENT_ADMIN / GIFSY_ADMIN callers. */
+  /** Element cost / payment columns — ONLY for CLIENT_ADMIN / GIFSY_ADMIN / AUDITOR_ADMIN callers. */
   | 'cost';
 
 /** The report variant (the screen's All | Recce | Installed toggle). Every value resolves to the SAME
@@ -235,8 +235,9 @@ export const COST_COLUMNS: ReportColumn[] = [
   { key: 'paymentStatus', label: 'Payment Status', group: 'cost' },
 ];
 
-/** The roles that may see the report's cost columns (owner 2026-12-05: HO admins only). */
-export const COST_VIEWER_ROLES: readonly string[] = ['CLIENT_ADMIN', 'GIFSY_ADMIN'];
+/** The roles that may see the report's cost columns (owner 2026-12-05: HO admins only; owner O2,
+ *  2026-12-08: the Auditor Admin too — "the same reports as Kwality HO, including the cost columns"). */
+export const COST_VIEWER_ROLES: readonly string[] = ['CLIENT_ADMIN', 'GIFSY_ADMIN', 'AUDITOR_ADMIN'];
 
 /** True when this role may see the cost columns. AUDITOR / VENDOR_HO / VENDOR_FIELD / ASM → false. */
 export function canSeeElementCosts(role: string | null | undefined): boolean {

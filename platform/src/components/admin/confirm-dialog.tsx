@@ -20,7 +20,10 @@ export function ConfirmDialog({
   loading = false,
   error,
   onConfirm,
+  children,
 }: {
+  /** Extra content under the description (e.g. what happens to an auditor's waiting work). */
+  children?: React.ReactNode;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
@@ -34,6 +37,7 @@ export function ConfirmDialog({
 }) {
   return (
     <Modal open={open} onOpenChange={onOpenChange} title={title} description={description}>
+      {children}
       {error && (
         <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-sm text-red-700">
           {error}

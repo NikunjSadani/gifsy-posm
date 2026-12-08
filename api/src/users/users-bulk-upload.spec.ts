@@ -31,6 +31,13 @@ const admin: JwtPayload = {
   sub: 'admin1', role: 'CLIENT_ADMIN', clientId: 'c1', name: 'Admin',
 };
 
+/** Multi-auditor split engine mock — the bulk hook must call rebalance ONCE per batch. */
+const assignment = { rebalance: jest.fn(), auditorLeft: jest.fn() };
+beforeEach(() => {
+  assignment.rebalance.mockReset();
+  assignment.auditorLeft.mockReset();
+});
+
 function makePrisma(opts: {
   vendors?: { id: string; code: string; isActive: boolean }[];
   existing?: { email: string | null; phone: string | null; promoterCode: string | null }[];
@@ -38,7 +45,9 @@ function makePrisma(opts: {
 } = {}) {
   const upsert = jest.fn().mockImplementation((args) => ({ __upsert: args }));
   const auditCreate = jest.fn().mockResolvedValue({});
-  const $transaction = jest.fn().mockResolvedValue([]);
+  // Array form (the upsert batch) → []; interactive form (the post-batch rebalance) → run the callback.
+  const $transaction = jest.fn((arg: unknown) =>
+    typeof arg === 'function' ? (arg as (tx: unknown) => unknown)('TX') : Promise.resolve([]));
   const vendorFindMany = jest.fn().mockResolvedValue(
     opts.vendors ?? [{ id: 'v1', code: 'VC1', isActive: true }],
   );
@@ -60,7 +69,7 @@ function makePrisma(opts: {
 describe('UsersService.bulkUpload (email + password)', () => {
   it('creates a new vendor-field login, rejects bad rows, returns a sanitised error file', async () => {
     const { prisma, auth, upsert, $transaction } = makePrisma();
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
 
     const buffer = buildXlsxBuffer([
       ['field1@kw.in', 'Field One', 'VENDOR_FIELD', '9811111111', 'VC1', 'P100', 'secretpass'], // good
@@ -111,7 +120,7 @@ describe('UsersService.bulkUpload (email + password)', () => {
     const { prisma, auth, upsert } = makePrisma({
       existing: [{ email: 'field1@kw.in', phone: null, promoterCode: null }],
     });
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     // The row says VENDOR_FIELD + VC1, but the existing user's role/vendor must NOT change.
     const buffer = buildXlsxBuffer([['field1@kw.in', 'Renamed', 'VENDOR_FIELD', '', 'VC1', 'P999', 'newsecret1']]);
     await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
@@ -129,7 +138,7 @@ describe('UsersService.bulkUpload (email + password)', () => {
     const { prisma, auth, upsert } = makePrisma({
       existing: [{ email: 'a@kw.in', phone: null, promoterCode: 'KEEP' }],
     });
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const buffer = buildXlsxBuffer([['a@kw.in', 'Renamed', 'ASM', '', '', '', '']]);
     await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
     expect(upsert.mock.calls[0][0].update).toEqual({ name: 'Renamed' }); // no password/promoter/phone keys
@@ -137,7 +146,7 @@ describe('UsersService.bulkUpload (email + password)', () => {
 
   it('rejects a within-file duplicate email', async () => {
     const { prisma, auth } = makePrisma();
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const buffer = buildXlsxBuffer([
       ['dup@kw.in', 'A', 'ASM', '', '', '', ''],
       ['DUP@kw.in', 'B', 'ASM', '', '', '', ''], // same email, different case
@@ -152,7 +161,7 @@ describe('UsersService.bulkUpload (email + password)', () => {
     const { prisma, auth } = makePrisma({
       existing: [{ email: 'other@kw.in', phone: null, promoterCode: 'P100' }],
     });
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const buffer = buildXlsxBuffer([['new@kw.in', 'New', 'ASM', '', '', 'P100', '']]);
     const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
     expect(res.successCount).toBe(0);
@@ -162,7 +171,7 @@ describe('UsersService.bulkUpload (email + password)', () => {
 
   it('rejects an unknown / inactive vendor code', async () => {
     const { prisma, auth } = makePrisma({ vendors: [{ id: 'v1', code: 'VC1', isActive: false }] });
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const buffer = buildXlsxBuffer([
       ['a@kw.in', 'A', 'VENDOR_FIELD', '', 'NOPE', '', ''], // unknown
       ['b@kw.in', 'B', 'VENDOR_FIELD', '', 'VC1', '', ''],  // inactive
@@ -176,7 +185,7 @@ describe('UsersService.bulkUpload (email + password)', () => {
 
   it('rejects a row whose email is a platform-operator (GIFSY_ADMIN) account — no overwrite', async () => {
     const { prisma, auth, upsert } = makePrisma({ gifsyAdmins: [{ email: 'op@kw.in' }] });
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const buffer = buildXlsxBuffer([['op@kw.in', 'Takeover', 'CLIENT_ADMIN', '', '', '', 'hacked12345']]);
     const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
     expect(res.successCount).toBe(0);
@@ -187,7 +196,7 @@ describe('UsersService.bulkUpload (email + password)', () => {
 
   it('a bulk password reset on an EXISTING email evicts that user’s sessions', async () => {
     const { prisma, auth } = makePrisma({ existing: [{ email: 'field1@kw.in', phone: null, promoterCode: null }] });
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const buffer = buildXlsxBuffer([['field1@kw.in', 'Field One', 'ASM', '', '', '', 'resetpass123']]);
     await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
     expect(auth.invalidateAllSessions as unknown as jest.Mock).toHaveBeenCalledWith('u0'); // eviction lookup returns id u0
@@ -195,7 +204,7 @@ describe('UsersService.bulkUpload (email + password)', () => {
 
   it('throws when a required column (email) is missing', async () => {
     const { prisma, auth } = makePrisma();
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const ws = XLSX.utils.aoa_to_sheet([['name', 'role'], ['A', 'ASM']]); // no email
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Users');
@@ -207,7 +216,7 @@ describe('UsersService.bulkUpload (email + password)', () => {
 
   it('buildUploadTemplate returns a valid .xlsx whose only row is the header contract', () => {
     const { prisma, auth } = makePrisma();
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const buf = svc.buildUploadTemplate();
     expect(buf[0]).toBe(0x50);
     expect(buf[1]).toBe(0x4b);
@@ -219,7 +228,7 @@ describe('UsersService.bulkUpload (email + password)', () => {
 
   it('F8: an un-assumed GIFSY_ADMIN is refused (400), no parsing/DB work', async () => {
     const { prisma, auth, upsert } = makePrisma();
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const gifsy = { sub: 'op1', role: 'GIFSY_ADMIN', clientId: 'gifsy', name: 'Op' } as unknown as JwtPayload;
     const buffer = buildXlsxBuffer([['a@kw.in', 'A', 'ASM', '', '', '', '']]);
     await expect(
@@ -240,7 +249,7 @@ describe('UsersService.bulkUpload (email + password)', () => {
 
   it('parses asm_id and writes it on CREATE (new email)', async () => {
     const { prisma, auth, upsert } = makePrisma();
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const buffer = buildAsmSheet([['new@kw.in', 'New', 'ASM', '', '', '', 'ASM-42', '']]);
     const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
     expect(res.successCount).toBe(1);
@@ -251,7 +260,7 @@ describe('UsersService.bulkUpload (email + password)', () => {
     const { prisma, auth, upsert } = makePrisma({
       existing: [{ email: 'a@kw.in', phone: null, promoterCode: null }],
     });
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const buffer = buildAsmSheet([['a@kw.in', 'Renamed', 'ASM', '', '', '', 'ASM-9', '']]);
     await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
     const update = upsert.mock.calls[0][0].update;
@@ -265,7 +274,7 @@ describe('UsersService.bulkUpload (email + password)', () => {
     const { prisma, auth, upsert } = makePrisma({
       existing: [{ email: 'a@kw.in', phone: null, promoterCode: null }],
     });
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const buffer = buildAsmSheet([['a@kw.in', 'Renamed', 'ASM', '', '', '', '', '']]);
     await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
     expect(upsert.mock.calls[0][0].update).toEqual({ name: 'Renamed' }); // no asmIdCode key
@@ -273,12 +282,101 @@ describe('UsersService.bulkUpload (email + password)', () => {
 
   it('the error file echoes asm_id for a rejected row', async () => {
     const { prisma, auth } = makePrisma();
-    const svc = new UsersService(prisma, auth);
+    const svc = new UsersService(prisma, auth, assignment as never);
     const buffer = buildAsmSheet([['', 'No Email', 'ASM', '', '', '', 'ASM-7', '']]); // missing email → rejected
     const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
     const rows = readErrorFile(res.errorFileBase64 as string);
     const asmIdx = rows[0].indexOf('asm_id');
     expect(asmIdx).toBeGreaterThan(-1);
     expect(rows[1][asmIdx]).toBe('ASM-7');
+  });
+});
+
+describe('UsersService.bulkUpload — multi-auditor rebalance (MULTI-AUDITOR-PLAN §4.2)', () => {
+  it('several NEW auditors in one file → ONE rebalance after the batch (not per row)', async () => {
+    const { prisma, auth, $transaction } = makePrisma();
+    const svc = new UsersService(prisma, auth, assignment as never);
+    const buffer = buildXlsxBuffer([
+      ['aud1@kw.in', 'Aud One', 'AUDITOR', '', '', '', ''],
+      ['aud2@kw.in', 'Aud Two', 'AUDITOR', '', '', '', ''],
+      ['aud3@kw.in', 'Aud Three', 'auditor', '', '', '', ''],
+      ['asm@kw.in', 'Asm', 'ASM', '', '', '', ''],
+    ]);
+    await svc.bulkUpload(admin, { originalname: 'u.xlsx', buffer } as Express.Multer.File);
+    expect(assignment.rebalance).toHaveBeenCalledTimes(1);
+    expect(assignment.rebalance).toHaveBeenCalledWith('TX', 'c1', 'admin1');
+    // The batch first (array), then the rebalance in its own interactive transaction.
+    expect(Array.isArray($transaction.mock.calls[0][0])).toBe(true);
+    expect(typeof $transaction.mock.calls[1][0]).toBe('function');
+  });
+
+  it('an EXISTING auditor email in the file (update branch) → no rebalance (role/active never change)', async () => {
+    const { prisma, auth } = makePrisma({ existing: [{ email: 'aud1@kw.in', phone: null, promoterCode: null, role: 'AUDITOR' } as never] });
+    const svc = new UsersService(prisma, auth, assignment as never);
+    const buffer = buildXlsxBuffer([['aud1@kw.in', 'Renamed', 'AUDITOR', '', '', '', '']]);
+    await svc.bulkUpload(admin, { originalname: 'u.xlsx', buffer } as Express.Multer.File);
+    expect(assignment.rebalance).not.toHaveBeenCalled();
+  });
+
+  it('no auditor rows → no rebalance', async () => {
+    const { prisma, auth } = makePrisma();
+    const svc = new UsersService(prisma, auth, assignment as never);
+    const buffer = buildXlsxBuffer([['asm@kw.in', 'Asm', 'ASM', '', '', '', '']]);
+    await svc.bulkUpload(admin, { originalname: 'u.xlsx', buffer } as Express.Multer.File);
+    expect(assignment.rebalance).not.toHaveBeenCalled();
+  });
+
+  it('a rebalance failure after the batch committed is LOUD but keeps the normal result (counts + error file)', async () => {
+    const { prisma, auth } = makePrisma();
+    assignment.rebalance.mockRejectedValueOnce(new Error('lock timeout'));
+    const svc = new UsersService(prisma, auth, assignment as never);
+    const errSpy = jest.spyOn((svc as any).logger, 'error').mockImplementation(() => undefined);
+    const buffer = buildXlsxBuffer([
+      ['aud1@kw.in', 'Aud One', 'AUDITOR', '', '', '', ''],
+      ['', 'No Email', 'ASM', '', '', '', ''], // bad row → the error file must survive the rebalance failure
+    ]);
+    const res = await svc.bulkUpload(admin, { originalname: 'u.xlsx', buffer } as Express.Multer.File);
+    expect(res).toMatchObject({ rowCount: 2, successCount: 1, errorCount: 1, rebalanceFailed: true });
+    expect(res.errorFileBase64).toEqual(expect.any(String));
+    expect(res.rebalanceMessage).toMatch(/users were saved, but pending installations could not be shared out/i);
+    expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('lock timeout'));
+  });
+
+  it('a successful rebalance reports rebalanceFailed: false and no message', async () => {
+    const { prisma, auth } = makePrisma();
+    assignment.rebalance.mockResolvedValueOnce({ moved: 0, unassigned: 0 });
+    const svc = new UsersService(prisma, auth, assignment as never);
+    const buffer = buildXlsxBuffer([['aud1@kw.in', 'Aud One', 'AUDITOR', '', '', '', '']]);
+    const res = await svc.bulkUpload(admin, { originalname: 'u.xlsx', buffer } as Express.Multer.File);
+    expect(res).toMatchObject({ rebalanceFailed: false, rebalanceMessage: null });
+  });
+});
+
+describe('UsersService.bulkUpload — a role change on an EXISTING login is never silent', () => {
+  it('existing ASM uploaded as AUDITOR → other fields still saved, role untouched, error row "Role not changed by upload — use Edit user"', async () => {
+    const { prisma, auth, upsert } = makePrisma({
+      existing: [{ id: 'u9', email: 'asm@kw.in', name: 'Old', phone: null, promoterCode: null, role: 'ASM' } as never],
+    });
+    const svc = new UsersService(prisma, auth, assignment as never);
+    const buffer = buildXlsxBuffer([['asm@kw.in', 'New Name', 'AUDITOR', '', '', '', '']]);
+    const res = await svc.bulkUpload(admin, { originalname: 'u.xlsx', buffer } as Express.Multer.File);
+    expect(upsert).toHaveBeenCalledTimes(1);
+    expect(upsert.mock.calls[0][0].update).toMatchObject({ name: 'New Name' });
+    expect(upsert.mock.calls[0][0].update).not.toHaveProperty('role');
+    expect(res.errorCount).toBe(1);
+    const rows = readErrorFile(res.errorFileBase64 as string);
+    expect(rows[1][rows[1].length - 1]).toBe('Role not changed by upload — use Edit user');
+    expect(assignment.rebalance).not.toHaveBeenCalled();
+  });
+
+  it('existing login uploaded with the SAME role (any case) → no error row', async () => {
+    const { prisma, auth } = makePrisma({
+      existing: [{ id: 'u9', email: 'asm@kw.in', name: 'Old', phone: null, promoterCode: null, role: 'ASM' } as never],
+    });
+    const svc = new UsersService(prisma, auth, assignment as never);
+    const buffer = buildXlsxBuffer([['asm@kw.in', 'New Name', 'asm', '', '', '', '']]);
+    const res = await svc.bulkUpload(admin, { originalname: 'u.xlsx', buffer } as Express.Multer.File);
+    expect(res.errorCount).toBe(0);
+    expect(res.errorFileBase64).toBeNull();
   });
 });

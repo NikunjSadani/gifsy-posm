@@ -54,6 +54,8 @@ model Client {
   // Element costs + payment reports (docs/plans/ELEMENT-COST-PAYMENTS-PLAN.md) — back-references.
   elementRates   ElementRate[]
   paymentReports PaymentReport[]
+  // Multi-auditor split (docs/plans/MULTI-AUDITOR-PLAN.md) — whose turn is next.
+  auditorRotation AuditorRotation?
 
   @@map("clients")
 }
@@ -62,7 +64,8 @@ enum UserRole {
   GIFSY_ADMIN // platform operator (cross-tenant)
   CLIENT_ADMIN // the brand's admin (Kwality HO)
   ASM // approves recces
-  AUDITOR // audits installations
+  AUDITOR // audits installations (only the ones assigned to them — docs/plans/MULTI-AUDITOR-PLAN.md)
+  AUDITOR_ADMIN // auditing-agency lead: view-only on audit queues, runs payments, enters rates, sees HO reports
   VENDOR_HO // vendor head-office (read-only over its fleet)
   VENDOR_FIELD // the 7–10 on-ground login IDs
 }
@@ -115,6 +118,8 @@ model User {
   updatedRates         ElementRate[]      @relation("ElementRateUpdater")
   rateEvents           ElementRateEvent[]
   generatedPayments    PaymentReport[]
+  // Multi-auditor split — installations currently assigned to this auditor.
+  assignedInstalls     Installation[]     @relation("InstallAssignee")
 
   // Email is the login id — unique per tenant when set (Postgres NULLs are distinct, so pre-email
   // rows don't collide; a user can't log in until an admin assigns an email + password).
@@ -486,6 +491,12 @@ model Installation {
   reclassifyStatus       HoReviewStatus @default(NONE)
   reclassifyProposedById String? // the AUDITOR who proposed the change
 
+  // Multi-auditor split (docs/plans/MULTI-AUDITOR-PLAN.md §3–4). The AUDITOR who owns this item in
+  // the audit queue; null = waiting with no active auditor (shown loudly, never silent). `assignedAt`
+  // is reset on every (re)assignment — it starts the auditor's "time to decide" clock.
+  assignedAuditorId String?
+  assignedAt        DateTime?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -497,8 +508,10 @@ model Installation {
   hoReviewedBy         User?         @relation("InstallHoReviewer", fields: [hoReviewedById], references: [id])
   reclassifyProposedBy User?         @relation("InstallReclassifier", fields: [reclassifyProposedById], references: [id])
   vendor               Vendor?       @relation("InstallVendor", fields: [vendorId], references: [id], onDelete: Restrict)
+  assignedAuditor      User?         @relation("InstallAssignee", fields: [assignedAuditorId], references: [id], onDelete: SetNull)
   posms                InstallPosm[]
 
+  @@index([clientId, status, assignedAuditorId])
   @@index([clientId, status])
   @@index([clientId, hoReviewStatus])
   @@index([clientId, reclassifyStatus])
@@ -507,6 +520,20 @@ model Installation {
   @@index([siteId])
   @@index([vendorId])
   @@map("installations")
+}
+
+/// Multi-auditor split (docs/plans/MULTI-AUDITOR-PLAN.md §3): one row per tenant recording which
+/// auditor received the most recent item, so the next item goes to the NEXT active auditor in
+/// rotation order (createdAt, id) — "take turns". Read + written only under the per-tenant
+/// advisory lock in AuditAssignmentService.
+model AuditorRotation {
+  clientId      String   @id
+  lastAuditorId String?
+  updatedAt     DateTime @updatedAt
+
+  client Client @relation(fields: [clientId], references: [id])
+
+  @@map("auditor_rotations")
 }
 
 /// The actual installed-POSM photo, linked 1:1 to the recce POSM it fulfils.

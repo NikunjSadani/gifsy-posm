@@ -134,7 +134,7 @@ const unitWords = (u: RateUnit) => (u === 'SQFT' ? 'sqft' : 'piece');
  * The last APPROVED amount stays in force through unlock / edit / re-submit until the next approval.
  *
  * Roles (strict, on top of the controller @Roles): entering / editing / submitting / uploading is
- * AUDITOR-ONLY; approving / sending back / unlocking is HO-only (CLIENT_ADMIN / GIFSY_ADMIN). The
+ * AUDITOR + AUDITOR_ADMIN only (owner rule 10, multi-auditor plan); approving / sending back / unlocking is HO-only (CLIENT_ADMIN / GIFSY_ADMIN). The
  * service re-checks the role itself because GIFSY_ADMIN passes every @Roles check — without this a
  * platform operator could both enter AND approve the same rate (maker = checker on a money path).
  *
@@ -154,9 +154,10 @@ export class ElementRatesService {
     return user.clientId;
   }
 
+  /** Rate MAKERS: an AUDITOR or the AUDITOR_ADMIN (multi-auditor plan, owner rule 10). Never HO / GIFSY. */
   private assertAuditor(user: JwtPayload): void {
-    if (user.role !== 'AUDITOR') {
-      throw new ForbiddenException('Only an auditor can enter, edit, submit or upload element rates.');
+    if (user.role !== 'AUDITOR' && user.role !== 'AUDITOR_ADMIN') {
+      throw new ForbiddenException('Only an auditor or Auditor Admin can enter, edit, submit or upload element rates.');
     }
   }
 

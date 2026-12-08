@@ -24,7 +24,7 @@ import { UserActivityQueryDto } from './dto/user-activity-query.dto';
 
 /**
  * Human-login admin API — served under /v1/users.
- * Manages CLIENT_ADMIN / ASM / AUDITOR / VENDOR_HO / VENDOR_FIELD logins (not GIFSY_ADMIN).
+ * Manages CLIENT_ADMIN / ASM / AUDITOR / AUDITOR_ADMIN / VENDOR_HO / VENDOR_FIELD logins (not GIFSY_ADMIN).
  */
 @Roles('GIFSY_ADMIN', 'CLIENT_ADMIN')
 @Controller('users')

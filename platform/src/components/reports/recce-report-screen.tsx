@@ -45,6 +45,7 @@ import { Lightbox } from '@/components/audit/media-image';
 import { ReportCell } from '@/components/reports/report-cell';
 import { pageCount } from '@/components/audit/pagination';
 import { vendorsApi } from '@/lib/admin/api';
+import { fetchVendorOptions } from '@/lib/element-rates/api';
 import type { Vendor } from '@/lib/admin/types';
 import { cn } from '@/lib/utils';
 import {
@@ -142,7 +143,17 @@ const MODE_EMPTY: Record<ReportMode, { filtered: string; none: string }> = {
  * is nothing to pick, and the vendors-master endpoint is admin-only — but this is purely cosmetic:
  * the server confines a vendor to their own fleet regardless of any filter.
  */
-export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilter?: boolean }) {
+export function RecceReportScreen({
+  showVendorFilter = true,
+  vendorSource = 'master',
+}: {
+  showVendorFilter?: boolean;
+  /**
+   * Where the vendor filter's list comes from: `master` (HO — the vendors master) or `rates` (the
+   * Auditor Admin — `/element-rates/vendors`, since the vendors master is HO-only).
+   */
+  vendorSource?: 'master' | 'rates';
+}) {
   const [siteCode, setSiteCode] = useState('');
   const [town, setTown] = useState('');
   const [region, setRegion] = useState('');
@@ -170,7 +181,8 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
   const isSmall = useIsSmallViewport();
   const pinWidths = isSmall ? PIN_WIDTHS_MOBILE : PIN_WIDTHS_DESKTOP;
 
-  const [vendors, setVendors] = useState<Vendor[]>([]);
+  const [vendors, setVendors] = useState<Pick<Vendor, 'id' | 'name'>[]>([]);
+  const [vendorsFailed, setVendorsFailed] = useState(false);
   const [data, setData] = useState<OutletReportResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -202,8 +214,22 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
     // The vendors-master list backs the admin vendor filter only; a VENDOR_HO never fetches it
     // (the endpoint is admin-only and a single fleet has nothing to pick).
     if (!showVendorFilter) return;
-    vendorsApi.list().then((res) => { if (res.success) setVendors(res.data); });
-  }, [showVendorFilter]);
+    let cancelled = false;
+    const load = vendorSource === 'rates' ? fetchVendorOptions() : vendorsApi.list();
+    load.then((res) => {
+      if (cancelled) return;
+      if (res.success) {
+        setVendors(res.data);
+        setVendorsFailed(false);
+      } else {
+        // Never a silent "All vendors"-only list: say the vendor list didn't load.
+        setVendorsFailed(true);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [showVendorFilter, vendorSource]);
 
   // A filter/mode change jumps back to page 1, and any filter/mode/page change or reload shows the
   // loading state again — both adjusted during render (not synchronously inside the fetch effect).
@@ -382,18 +408,29 @@ export function RecceReportScreen({ showVendorFilter = true }: { showVendorFilte
       <div className={cn('grid grid-cols-2 gap-2 mb-4', showVendorFilter ? 'sm:grid-cols-5' : 'sm:grid-cols-4')}>
         <div className="flex items-center gap-2 bg-white rounded-xl border border-gray-200 px-3 py-2 focus-within:border-[var(--brand-primary)] col-span-2 sm:col-span-1">
           <Search className="h-4 w-4 text-gray-400 shrink-0" />
-          <input value={siteCode} onChange={(e) => setSiteCode(e.target.value)} placeholder="Outlet code" className="w-full text-sm text-gray-900 focus:outline-none bg-transparent" />
+          <input value={siteCode} onChange={(e) => setSiteCode(e.target.value)} placeholder="Outlet code" aria-label="Outlet code" className="w-full text-sm text-gray-900 focus:outline-none bg-transparent" />
         </div>
-        <input value={town} onChange={(e) => setTown(e.target.value)} placeholder="Town" className="text-sm text-gray-900 bg-white rounded-xl border border-gray-200 px-3 py-2 focus:outline-none focus:border-[var(--brand-primary)]" />
-        <input value={region} onChange={(e) => setRegion(e.target.value)} placeholder="Region" className="text-sm text-gray-900 bg-white rounded-xl border border-gray-200 px-3 py-2 focus:outline-none focus:border-[var(--brand-primary)]" />
-        <input value={stateF} onChange={(e) => setStateF(e.target.value)} placeholder="State" className="text-sm text-gray-900 bg-white rounded-xl border border-gray-200 px-3 py-2 focus:outline-none focus:border-[var(--brand-primary)]" />
+        <input value={town} onChange={(e) => setTown(e.target.value)} placeholder="Town" aria-label="Town" className="text-sm text-gray-900 bg-white rounded-xl border border-gray-200 px-3 py-2 focus:outline-none focus:border-[var(--brand-primary)]" />
+        <input value={region} onChange={(e) => setRegion(e.target.value)} placeholder="Region" aria-label="Region" className="text-sm text-gray-900 bg-white rounded-xl border border-gray-200 px-3 py-2 focus:outline-none focus:border-[var(--brand-primary)]" />
+        <input value={stateF} onChange={(e) => setStateF(e.target.value)} placeholder="State" aria-label="State" className="text-sm text-gray-900 bg-white rounded-xl border border-gray-200 px-3 py-2 focus:outline-none focus:border-[var(--brand-primary)]" />
         {showVendorFilter && (
-          <select value={vendorId} onChange={(e) => setVendorId(e.target.value)} className="text-sm text-gray-900 bg-white rounded-xl border border-gray-200 px-3 py-2 focus:outline-none focus:border-[var(--brand-primary)]">
+          <select
+            value={vendorId}
+            onChange={(e) => setVendorId(e.target.value)}
+            aria-label="Vendor"
+            aria-describedby={vendorsFailed ? 'vendor-filter-error' : undefined}
+            className="text-sm text-gray-900 bg-white rounded-xl border border-gray-200 px-3 py-2 focus:outline-none focus:border-[var(--brand-primary)]"
+          >
             <option value="">All vendors</option>
             {vendors.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
           </select>
         )}
       </div>
+      {showVendorFilter && vendorsFailed && (
+        <p id="vendor-filter-error" className="-mt-2 mb-3 text-xs font-medium text-amber-700">
+          Couldn&apos;t load vendors — the vendor filter only offers “All vendors” for now. Refresh the page to try again.
+        </p>
+      )}
 
       {loading && !data ? (
         <div className="flex justify-center py-20"><Spinner size="lg" /></div>

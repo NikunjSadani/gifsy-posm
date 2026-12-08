@@ -12,16 +12,19 @@ import { canSeeElementCosts } from './outlet-execution.helper';
  * Reports console — per-tenant automated email digest configuration + preview + manual test send.
  *
  * The global guard chain (Throttler → JwtAuth → Roles → Tenant → Permission) is app-wide; every
- * route is pinned to CLIENT_ADMIN / GIFSY_ADMIN. All operations are TENANT-SCOPED by the caller's
- * clientId inside the service (config read/write + counts) — a digest only ever reflects ONE
- * tenant's rows.
+ * route is pinned to CLIENT_ADMIN / GIFSY_ADMIN by default. AUDITOR_ADMIN (auditing-agency lead,
+ * owner O2: "the same reports as Kwality HO, including the cost columns") is added on the outlet-
+ * execution report routes (JSON / xlsx / pptx). The whole email digest (config read + write, preview,
+ * send-now) stays HO-only — owner 2026-12-08: "auditor admin cannot see the email; the recipients
+ * will be decided by Kwality HO". All operations are TENANT-SCOPED by the caller's clientId inside the
+ * service (config read/write + counts) — a digest only ever reflects ONE tenant's rows.
  */
 @Controller('reports')
 @Roles('CLIENT_ADMIN', 'GIFSY_ADMIN')
 export class ReportsController {
   constructor(private readonly reports: ReportsService) {}
 
-  /** GET /v1/reports/config — the tenant's emailReports config (defaults when unset). */
+  /** GET /v1/reports/config — the tenant's emailReports config (defaults when unset). HO-only. */
   @Get('config')
   getConfig(@CurrentUser() user: JwtPayload) {
     return this.reports.getConfig(user);
@@ -33,7 +36,7 @@ export class ReportsController {
     return this.reports.putConfig(user, dto);
   }
 
-  /** GET /v1/reports/preview — { html, counts } for THIS tenant, WITHOUT sending. */
+  /** GET /v1/reports/preview — { html, counts } for THIS tenant, WITHOUT sending. HO-only. */
   @Get('preview')
   preview(@CurrentUser() user: JwtPayload) {
     return this.reports.preview(user);
@@ -60,12 +63,12 @@ export class ReportsController {
    * ({ columns, rows, total, page, limit }) for the on-screen table. Tenant-scoped in the service;
    * a VENDOR_HO is additionally fleet-confined (fail-closed) to their own outlets.
    *
-   * Element costs (docs/plans/ELEMENT-COST-PAYMENTS-PLAN.md §5): for a CLIENT_ADMIN / GIFSY_ADMIN
-   * caller `columns` additionally holds the 4 cost columns (group `cost`: el1Cost, el2Cost,
+   * Element costs (docs/plans/ELEMENT-COST-PAYMENTS-PLAN.md §5): for a CLIENT_ADMIN / GIFSY_ADMIN /
+   * AUDITOR_ADMIN caller `columns` additionally holds the 4 cost columns (group `cost`: el1Cost, el2Cost,
    * installCost, paymentStatus — inserted after `remarks`) and every row carries those cells. A
    * VENDOR_HO never receives the columns or the cells (commercial data).
    */
-  @Roles('CLIENT_ADMIN', 'GIFSY_ADMIN', 'VENDOR_HO')
+  @Roles('CLIENT_ADMIN', 'GIFSY_ADMIN', 'AUDITOR_ADMIN', 'VENDOR_HO')
   @Get('outlet-execution')
   outletExecution(@CurrentUser() user: JwtPayload, @Query() query: ListOutletReportDto) {
     return this.reports.outletExecution(user, query, { includeCosts: canSeeElementCosts(user.role) });
@@ -78,7 +81,7 @@ export class ReportsController {
    * (passed through the global interceptor unwrapped) with an attachment disposition. Fleet-scoped
    * for a VENDOR_HO (fail-closed) on EVERY streamed batch — the same `where` as the JSON view.
    */
-  @Roles('CLIENT_ADMIN', 'GIFSY_ADMIN', 'VENDOR_HO')
+  @Roles('CLIENT_ADMIN', 'GIFSY_ADMIN', 'AUDITOR_ADMIN', 'VENDOR_HO')
   @Get('outlet-execution.xlsx')
   outletExecutionXlsx(
     @CurrentUser() user: JwtPayload,
@@ -107,7 +110,7 @@ export class ReportsController {
    * media driver and embedded; the whole (bounded) deck is built in memory and returned as a
    * StreamableFile attachment.
    */
-  @Roles('CLIENT_ADMIN', 'GIFSY_ADMIN', 'VENDOR_HO')
+  @Roles('CLIENT_ADMIN', 'GIFSY_ADMIN', 'AUDITOR_ADMIN', 'VENDOR_HO')
   @Get('outlet-execution.pptx')
   async outletExecutionPptx(
     @CurrentUser() user: JwtPayload,

@@ -23,6 +23,32 @@ describe('RBAC engine (POSM)', () => {
     expect(can('AUDITOR', 'recce:approve')).toBe(false);
   });
 
+  it('lets AUDITOR_ADMIN read the pipeline + reports but never audit or write', () => {
+    for (const p of [
+      'sites:read',
+      'recce:read',
+      'install:read',
+      'posm_types:read',
+      'reports:read',
+      'reports:export',
+    ] as const) {
+      expect(can('AUDITOR_ADMIN', p)).toBe(true);
+    }
+    for (const p of [
+      'install:audit',
+      'install:submit',
+      'recce:approve',
+      'recce:submit',
+      'sites:write',
+      'users:write',
+      'users:manage_roles',
+      'tenancy:write',
+      'manual:approve',
+    ] as const) {
+      expect(can('AUDITOR_ADMIN', p)).toBe(false);
+    }
+  });
+
   it('denies everything to an unknown role', () => {
     expect(permissionsForRole('NOT_A_ROLE')).toEqual([]);
     expect(can('NOT_A_ROLE', 'sites:read')).toBe(false);

@@ -31,6 +31,8 @@ async function main() {
   const asm = await prisma.user.create({ data: { clientId: cid, phone: P('01'), email: E('asm'), passwordHash: PWHASH, name: 'ASM One', role: 'ASM' } });
   await prisma.user.create({ data: { clientId: cid, phone: P('02'), email: E('auditor'), passwordHash: PWHASH, name: 'Auditor One', role: 'AUDITOR' } });
   await prisma.user.create({ data: { clientId: cid, phone: P('03'), email: E('admin'), passwordHash: PWHASH, name: 'Admin One', role: 'CLIENT_ADMIN' } });
+  // Multi-auditor plan §5 — the auditing-agency lead (e2e/support/roles.ts `auditoradmin`).
+  await prisma.user.create({ data: { clientId: cid, phone: P('04'), email: E('auditoradmin'), passwordHash: PWHASH, name: 'Auditor Admin One', role: 'AUDITOR_ADMIN' } });
 
   const fieldA = await prisma.user.create({ data: { clientId: cid, phone: P('10'), email: E('fielda'), passwordHash: PWHASH, name: 'Field A', role: 'VENDOR_FIELD', vendorId: vendorA.id } });
   const fieldB = await prisma.user.create({ data: { clientId: cid, phone: P('20'), email: E('fieldb'), passwordHash: PWHASH, name: 'Field B', role: 'VENDOR_FIELD', vendorId: vendorB.id } });

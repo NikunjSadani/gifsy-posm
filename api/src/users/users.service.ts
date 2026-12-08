@@ -20,6 +20,7 @@ import { UserActivityQueryDto } from './dto/user-activity-query.dto';
 import { aoaToSheetSafe } from '../common/xlsx';
 import { BulkUploadResult } from '../common/bulk-result';
 import { CreateUserDto, ManagedRole, MANAGED_ROLES } from './dto/create-user.dto';
+import { AuditAssignmentService } from '../audit-assignment/audit-assignment.service';
 import { UpdateUserDto } from './dto/update-user.dto';
 import {
   USER_UPLOAD_HEADERS,
@@ -58,6 +59,12 @@ interface UserErrorRow {
   error_remarks: string;
 }
 
+/**
+ * Interactive-transaction limits for a user write that may also re-share pending audit work (a
+ * rebalance can move a few hundred installations, one guarded UPDATE + log row each).
+ */
+const USER_WRITE_TX = { maxWait: 10_000, timeout: 60_000 } as const;
+
 /** F2: hard cap on data rows per bulk upload — bounds per-request work on an untrusted file. */
 const MAX_USER_UPLOAD_ROWS = 5000;
 
@@ -86,7 +93,8 @@ const PUBLIC_SELECT = {
 } satisfies Prisma.UserSelect;
 
 /**
- * Admin management of all human logins (CLIENT_ADMIN / ASM / AUDITOR / VENDOR_HO / VENDOR_FIELD).
+ * Admin management of all human logins (CLIENT_ADMIN / ASM / AUDITOR / AUDITOR_ADMIN / VENDOR_HO /
+ * VENDOR_FIELD).
  *
  * Invariants enforced HERE (so create AND update share them — not just DTO shape):
  *  - a VENDOR_FIELD / VENDOR_HO user MUST be tied to a vendorId that exists in the same tenant;
@@ -118,7 +126,59 @@ export class UsersService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly authService: AuthService,
+    private readonly assignment: AuditAssignmentService,
   ) {}
+
+  /**
+   * Multi-auditor split (MULTI-AUDITOR-PLAN §4.2 / §4.3), run INSIDE the user write's transaction:
+   * a user who BECOMES an active AUDITOR (created, re-activated, role changed in) triggers a rebalance;
+   * an active AUDITOR who STOPS being one (deactivated, role changed away) has their pending work dealt
+   * to the remaining auditors. Anything else (incl. AUDITOR_ADMIN, which never holds audit work) is a no-op.
+   */
+  private async syncAuditorWork(
+    tx: Prisma.TransactionClient,
+    actor: JwtPayload,
+    clientId: string,
+    userId: string,
+    before: { role: string; isActive: boolean } | null,
+    after: { role: string; isActive: boolean },
+  ): Promise<void> {
+    const was = !!before && before.role === 'AUDITOR' && before.isActive;
+    const is = after.role === 'AUDITOR' && after.isActive;
+    if (!was && is) await this.assignment.rebalance(tx, clientId, actor.sub);
+    else if (was && !is) await this.assignment.auditorLeft(tx, clientId, userId, actor.sub);
+  }
+
+  /**
+   * Lock-then-read for an EXISTING user write (multi-auditor findings 2 + 5), first thing in the tx:
+   *  - when the user is (per the pre-read) or will become an AUDITOR, take the tenant assignment lock
+   *    BEFORE touching the user row — the engine always locks first and then reads/updates rows, so
+   *    the same order here rules out an advisory-lock ↔ row-lock deadlock;
+   *  - then re-read role / isActive INSIDE the tx (the pre-read is outside it and may be stale); if the
+   *    fresh row turns out to be an AUDITOR and we had not locked yet, lock now (still before any row
+   *    write) and read again. The fresh state is the `before` for {@link syncAuditorWork}.
+   */
+  private async lockAndReadAuditorState(
+    tx: Prisma.TransactionClient,
+    clientId: string,
+    userId: string,
+    mayBeAuditor: boolean,
+  ): Promise<{ role: string; isActive: boolean }> {
+    const read = () =>
+      tx.user.findFirst({ where: { id: userId, clientId }, select: { role: true, isActive: true } });
+    let locked = false;
+    if (mayBeAuditor) {
+      await this.assignment.lockTenant(tx, clientId);
+      locked = true;
+    }
+    let fresh = await read();
+    if (!locked && fresh?.role === 'AUDITOR') {
+      await this.assignment.lockTenant(tx, clientId);
+      fresh = await read();
+    }
+    if (!fresh) throw new NotFoundException('User not found');
+    return fresh;
+  }
 
   // ── Reads ──────────────────────────────────────────────────────────────────────
 
@@ -249,23 +309,30 @@ export class UsersService {
     const passwordHash = dto.password ? await hashPassword(dto.password) : null;
 
     try {
-      const created = await this.prisma.user.create({
-        data: {
-          clientId,
-          email,
-          phone,
-          name: dto.name,
-          role: dto.role,
-          vendorId: dto.vendorId ?? null,
-          promoterCode,
-          asmIdCode: dto.asmIdCode ?? null,
-          ...(passwordHash ? { passwordHash } : {}),
-        },
-        select: PUBLIC_SELECT,
-      });
-      // `passwordSet` only says WHETHER a password was set — never a value or hash (activity log).
-      await this.audit(user, 'CREATE', created.id, undefined, created, { passwordSet: !!passwordHash });
-      return created;
+      // One transaction: the user row, its activity row, and (a new active AUDITOR) the rebalance of
+      // pending audit work — all commit together or not at all.
+      return await this.prisma.$transaction(async (tx) => {
+        // Deadlock rule (multi-auditor finding 2): a new AUDITOR's tenant lock is taken BEFORE the row.
+        if (dto.role === 'AUDITOR') await this.assignment.lockTenant(tx, clientId);
+        const created = await tx.user.create({
+          data: {
+            clientId,
+            email,
+            phone,
+            name: dto.name,
+            role: dto.role,
+            vendorId: dto.vendorId ?? null,
+            promoterCode,
+            asmIdCode: dto.asmIdCode ?? null,
+            ...(passwordHash ? { passwordHash } : {}),
+          },
+          select: PUBLIC_SELECT,
+        });
+        // `passwordSet` only says WHETHER a password was set — never a value or hash (activity log).
+        await this.audit(user, 'CREATE', created.id, undefined, created, { passwordSet: !!passwordHash }, tx);
+        await this.syncAuditorWork(tx, user, clientId, created.id, null, created);
+        return created;
+      }, USER_WRITE_TX);
     } catch (e) {
       this.rethrowDuplicate(e, { phone, email, promoterCode });
     }
@@ -300,26 +367,54 @@ export class UsersService {
     }
 
     try {
-      const updated = await this.prisma.user.update({
-        where: { id: existing.id },
-        data: {
-          ...(nextPhone !== undefined ? { phone: nextPhone } : {}),
-          ...(nextEmail !== undefined ? { email: nextEmail } : {}),
-          // An admin password reset also clears any brute-force lockout state.
-          ...(nextPasswordHash !== undefined
-            ? { passwordHash: nextPasswordHash, failedLoginAttempts: 0, lockedUntil: null }
-            : {}),
-          ...(dto.name !== undefined ? { name: dto.name } : {}),
-          ...(dto.role !== undefined ? { role: dto.role } : {}),
-          ...(dto.vendorId !== undefined ? { vendorId: dto.vendorId } : {}),
-          ...(dto.promoterCode !== undefined
-            ? { promoterCode: this.cleanPromoterCode(dto.promoterCode) }
-            : {}),
-          ...(dto.asmIdCode !== undefined ? { asmIdCode: dto.asmIdCode } : {}),
-          ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
-        },
-        select: PUBLIC_SELECT,
-      });
+      const roleOrVendorChanged =
+        nextRole !== existing.role || nextVendorId !== existing.vendorId;
+      const passwordChanged = nextPasswordHash !== undefined;
+      const evict = deactivating || roleOrVendorChanged || passwordChanged;
+      // One transaction: the user write, its activity row, and the multi-auditor re-share (an auditor
+      // joining via role change / re-activation → rebalance; leaving via role change / deactivation →
+      // their pending work is dealt to the others).
+      const updated = await this.prisma.$transaction(async (tx) => {
+        const before = await this.lockAndReadAuditorState(
+          tx,
+          existing.clientId,
+          existing.id,
+          existing.role === 'AUDITOR' || nextRole === 'AUDITOR',
+        );
+        const row = await tx.user.update({
+          where: { id: existing.id },
+          data: {
+            ...(nextPhone !== undefined ? { phone: nextPhone } : {}),
+            ...(nextEmail !== undefined ? { email: nextEmail } : {}),
+            // An admin password reset also clears any brute-force lockout state.
+            ...(nextPasswordHash !== undefined
+              ? { passwordHash: nextPasswordHash, failedLoginAttempts: 0, lockedUntil: null }
+              : {}),
+            ...(dto.name !== undefined ? { name: dto.name } : {}),
+            ...(dto.role !== undefined ? { role: dto.role } : {}),
+            ...(dto.vendorId !== undefined ? { vendorId: dto.vendorId } : {}),
+            ...(dto.promoterCode !== undefined
+              ? { promoterCode: this.cleanPromoterCode(dto.promoterCode) }
+              : {}),
+            ...(dto.asmIdCode !== undefined ? { asmIdCode: dto.asmIdCode } : {}),
+            ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
+          },
+          select: PUBLIC_SELECT,
+        });
+        // The activity log (GET /users/activity) needs to SEE a password reset — PUBLIC_SELECT never
+        // carries the hash, so the before/after alone can't show it. Recorded as a flag only (no value).
+        await this.audit(
+          user,
+          'UPDATE',
+          row.id,
+          existing,
+          row,
+          { passwordReset: passwordChanged, sessionsRevoked: evict },
+          tx,
+        );
+        await this.syncAuditorWork(tx, user, existing.clientId, row.id, before, row);
+        return row;
+      }, USER_WRITE_TX);
       // Session-eviction triggers (immediate enforcement, not merely within the access-token
       // TTL). A reactivation (false→true) needs no eviction; otherwise evict when:
       //  - the update DEACTIVATES (isActive true→false), OR
@@ -327,16 +422,6 @@ export class UsersService {
       //    re-scope must bite now, so a stale token can't keep acting under the old grant.
       //  - a PASSWORD RESET — the primary response to a compromised/offboarded account, so every
       //    existing session (incl. a stolen refresh token) MUST die, not merely the credential.
-      const roleOrVendorChanged =
-        nextRole !== existing.role || nextVendorId !== existing.vendorId;
-      const passwordChanged = nextPasswordHash !== undefined;
-      const evict = deactivating || roleOrVendorChanged || passwordChanged;
-      // The activity log (GET /users/activity) needs to SEE a password reset — PUBLIC_SELECT never
-      // carries the hash, so the before/after alone can't show it. Recorded as a flag only (no value).
-      await this.audit(user, 'UPDATE', updated.id, existing, updated, {
-        passwordReset: passwordChanged,
-        sessionsRevoked: evict,
-      });
       if (evict) {
         await this.authService.invalidateAllSessions(updated.id);
       }
@@ -378,12 +463,20 @@ export class UsersService {
     user: JwtPayload,
     existing: { id: string; clientId: string; role: string; isActive: boolean },
   ) {
-    const updated = await this.prisma.user.update({
-      where: { id: existing.id },
-      data: { isActive: false },
-      select: PUBLIC_SELECT,
-    });
-    await this.audit(user, 'DELETE', updated.id, existing, updated, { sessionsRevoked: true });
+    // One transaction: the flip, its activity row, and (an active AUDITOR leaving) dealing their
+    // pending audit work to the remaining auditors (MULTI-AUDITOR-PLAN §4.3).
+    const updated = await this.prisma.$transaction(async (tx) => {
+      // Lock (an AUDITOR) BEFORE the row write, then re-read the state inside the tx (findings 2 + 5).
+      const before = await this.lockAndReadAuditorState(tx, existing.clientId, existing.id, existing.role === 'AUDITOR');
+      const row = await tx.user.update({
+        where: { id: existing.id },
+        data: { isActive: false },
+        select: PUBLIC_SELECT,
+      });
+      await this.audit(user, 'DELETE', row.id, existing, row, { sessionsRevoked: true }, tx);
+      await this.syncAuditorWork(tx, user, existing.clientId, row.id, before, row);
+      return row;
+    }, USER_WRITE_TX);
     // Eviction wiring — stamp sessionsInvalidBefore + revoke live sessions.
     const revoked = await this.authService.invalidateAllSessions(updated.id);
     this.logger.log(`Deactivated user ${updated.id} — ${revoked} live session(s) revoked`);
@@ -585,6 +678,13 @@ export class UsersService {
         promoter = promoterCode;
       }
 
+      // An EXISTING login's role is never changed by upload (auth-safety rule above). If the sheet asks
+      // for a different role, say so loudly — the row's other fields are still saved as usual.
+      const existingRow = existingByEmail.get(email);
+      if (existingRow?.role && existingRow.role !== role) {
+        addError('Role not changed by upload — use Edit user');
+      }
+
       seenEmails.add(email);
       if (phone) seenPhones.add(phone);
       if (promoter) seenPromoters.add(promoter.toLowerCase());
@@ -603,6 +703,8 @@ export class UsersService {
     );
 
     const batchId = randomUUID();
+    /** Set when the post-batch multi-auditor re-share fails (the users are saved regardless). */
+    let rebalanceMessage: string | null = null;
     const auditData: Prisma.AuditLogCreateInput = {
       action: 'IMPORT', entityType: 'USER', entityId: batchId, actorId: user.sub,
       metadata: {
@@ -715,6 +817,28 @@ export class UsersService {
         });
         for (const u of affected) await this.authService.invalidateAllSessions(u.id);
       }
+
+      // Multi-auditor rule 2: NEW logins are created active, and an existing login's role / isActive
+      // is never changed by upload — so the only way an upload adds an active AUDITOR is a new row.
+      // Re-share pending audit work ONCE for the whole batch (not per row). Runs in its own
+      // transaction right after the batch commits (the batch is a sequential array transaction, which
+      // cannot host the engine's interactive logic). A failure here is surfaced loudly (never silent) —
+      // but NOT as a 500: the logins are already saved, so the normal result (counts + rejection file)
+      // is returned with rebalanceFailed + a human message saying how to trigger the re-share again.
+      const newAuditors = successRows.filter((r, i) => newIds[i] && r.role === 'AUDITOR').length;
+      if (newAuditors > 0) {
+        try {
+          await this.prisma.$transaction(
+            (tx) => this.assignment.rebalance(tx, clientId, user.sub),
+            USER_WRITE_TX,
+          );
+        } catch (e) {
+          this.logger.error(`bulk upload ${batchId}: rebalance after ${newAuditors} new auditor(s) FAILED: ${String(e)}`);
+          rebalanceMessage =
+            `The users were saved, but pending installations could not be shared out to the ${newAuditors} new ` +
+            'auditor(s). Deactivate and re-activate one of the new auditors to retry, or contact support.';
+        }
+      }
     } else {
       await this.prisma.auditLog.create({ data: auditData });
     }
@@ -725,6 +849,8 @@ export class UsersService {
       successCount: successRows.length,
       errorCount: errorRows.length,
       errorFileBase64: errorRows.length > 0 ? this.buildUserErrorFile(errorRows) : null,
+      rebalanceFailed: rebalanceMessage !== null,
+      rebalanceMessage,
     };
   }
 
@@ -1084,8 +1210,9 @@ export class UsersService {
     oldValues?: unknown,
     newValues?: unknown,
     extra: Record<string, unknown> = {},
+    client: Prisma.TransactionClient = this.prisma,
   ) {
-    await this.prisma.auditLog.create({
+    await client.auditLog.create({
       data: {
         actorId: user.sub,
         action,

@@ -28,7 +28,7 @@ export class PosmTypesController {
    * is READ-ONLY reference data — the write handlers below keep the admin-only class floor. The
    * method-level @Roles overrides the class-level one for this handler.
    */
-  @Roles('VENDOR_FIELD', 'VENDOR_HO', 'ASM', 'AUDITOR', 'CLIENT_ADMIN', 'GIFSY_ADMIN')
+  @Roles('VENDOR_FIELD', 'VENDOR_HO', 'ASM', 'AUDITOR', 'AUDITOR_ADMIN', 'CLIENT_ADMIN', 'GIFSY_ADMIN')
   @Get()
   list(@CurrentUser() user: JwtPayload) {
     return this.posmTypes.list(user);
@@ -36,7 +36,7 @@ export class PosmTypesController {
 
   // Same roles as the list: "can see it in the list ⇒ can fetch it by id" (read-only reference data).
   // The service keeps non-admins to ACTIVE types only, mirroring list(); writes stay admin-only below.
-  @Roles('VENDOR_FIELD', 'VENDOR_HO', 'ASM', 'AUDITOR', 'CLIENT_ADMIN', 'GIFSY_ADMIN')
+  @Roles('VENDOR_FIELD', 'VENDOR_HO', 'ASM', 'AUDITOR', 'AUDITOR_ADMIN', 'CLIENT_ADMIN', 'GIFSY_ADMIN')
   @Get(':id')
   get(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
     return this.posmTypes.get(user, id);

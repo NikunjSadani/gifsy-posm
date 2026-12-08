@@ -12,6 +12,9 @@ import { CaptureIntegrityService } from '../capture-integrity/capture-integrity.
 import { readPosmCaptureConfig, readGpsAccuracyCapMeters } from '../capture-integrity/posm-config.helper';
 import { aggregatePhotoFence } from '../capture-integrity/photo-geo.helper';
 import { beforeAfterDiffOkFromHamming } from '../capture-integrity/image-integrity.helper';
+import {
+  AuditAssignmentService, REQUEST_TX_OPTIONS, busyOr,
+} from '../audit-assignment/audit-assignment.service';
 import { CreateInstallationDto, InstallPosmLineDto } from './dto/create-installation.dto';
 
 /** JSON-safe conversion (Dates → ISO, strips undefined) for the AuditLog / Json columns. */
@@ -70,6 +73,7 @@ export class InstallationService {
     private readonly prisma: PrismaService,
     private readonly media: PosmMediaService,
     private readonly integrity: CaptureIntegrityService,
+    private readonly assignment: AuditAssignmentService,
   ) {}
 
   // ── Submit (∅ → SUBMITTED) ─────────────────────────────────────────────────────
@@ -174,9 +178,18 @@ export class InstallationService {
             metadata: { clientId, event: 'INSTALLATION_SUBMIT' } as Prisma.InputJsonValue,
           },
         });
+        // Multi-auditor split (MULTI-AUDITOR-PLAN §4.1): hand the new item to the next active auditor
+        // in the rotation, in THIS transaction (per-tenant advisory lock inside). 0 auditors → left
+        // unassigned (shown as a banner). If the tenant lock is busy (a big re-share) for longer than
+        // the short lock_timeout, assignNext throws a 503: the WHOLE submit rolls back and the vendor
+        // is told to retry — never a half-saved or silently-lost submission.
+        await this.assignment.assignNext(tx, clientId, created.id, user.sub);
         return created;
-      });
+      }, REQUEST_TX_OPTIONS);
     } catch (e) {
+      // Lock timeout / interactive-tx timeout (P2028) → a clean retry 503 instead of a 500.
+      const busy = busyOr(e);
+      if (busy !== e) throw busy;
       // Two P2002 sources inside the transaction, distinguished by the violated constraint's
       // columns (meta.target):
       //   - the ImageHash (clientId, hash) unique  → a duplicate/reused photo (the cross-

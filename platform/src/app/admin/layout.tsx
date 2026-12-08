@@ -13,13 +13,15 @@
  *   There is no "Overview" item — the admin portal lands on Analytics (`/admin` redirects there).
  */
 
-import { useState } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import Image from 'next/image';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
+import { getStoredUser } from '@/lib/auth-client';
+import { isPlatformViewSession } from '@/lib/audit/team-stats';
 import {
   LogOut, Building2, Users, Tags, MapPin, ClipboardList, BarChart3,
-  Mail, Settings, HelpCircle, ShieldCheck, ClipboardCheck, FileSpreadsheet, Menu, X, IndianRupee, Wallet, type LucideIcon,
+  Mail, Settings, HelpCircle, ShieldCheck, ClipboardCheck, FileSpreadsheet, Menu, X, IndianRupee, Wallet, UsersRound, type LucideIcon,
 } from 'lucide-react';
 import { RequireAuth } from '@/components/auth/require-auth';
 import { logout } from '@/lib/auth-client';
@@ -32,7 +34,13 @@ interface NavItem {
   label: string;
   icon: LucideIcon;
   exact?: boolean;
+  /** Tenant-only figures: hidden for an un-assumed Gifsy operator (platform view), where the API 400s. */
+  tenantOnly?: boolean;
 }
+
+const noopSubscribe = () => () => {};
+const readPlatformView = () => isPlatformViewSession(getStoredUser());
+const serverPlatformView = () => false;
 interface NavSection {
   title?: string;
   items: NavItem[];
@@ -56,6 +64,7 @@ const SECTIONS: NavSection[] = [
       { href: '/admin/manual', label: 'Manual tasks', icon: ClipboardList },
       { href: '/admin/recce-ho-review', label: 'HO recce review', icon: ClipboardCheck },
       { href: '/admin/ho-review', label: 'HO review', icon: ShieldCheck },
+      { href: '/admin/team', label: 'Auditor team', icon: UsersRound, tenantOnly: true },
     ],
   },
   {
@@ -80,6 +89,7 @@ const SETTINGS_ITEM: NavItem = { href: '/admin/settings', label: 'Settings', ico
 export default function AdminLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const platformView = useSyncExternalStore(noopSubscribe, readPlatformView, serverPlatformView);
 
   // Close the mobile drawer whenever the route changes (a nav tap should not leave it open).
   // Adjusted during render (not in an effect) so the drawer never paints open on the new route.
@@ -140,7 +150,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         <div className="flex-1 w-full max-w-screen-2xl mx-auto flex">
           {/* Desktop rail — sticky under the header, full remaining height. */}
           <aside className="hidden lg:flex flex-col w-60 shrink-0 bg-white border-r border-gray-200 sticky top-[57px] h-[calc(100vh-57px)]">
-            <NavBody pathname={pathname} />
+            <NavBody pathname={pathname} platformView={platformView} />
           </aside>
 
           {/* Mobile drawer + backdrop */}
@@ -152,7 +162,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
                 aria-hidden="true"
               />
               <aside className="absolute left-0 top-0 bottom-0 w-64 bg-white border-r border-gray-200 shadow-xl flex flex-col slide-in-left">
-                <NavBody pathname={pathname} />
+                <NavBody pathname={pathname} platformView={platformView} />
               </aside>
             </div>
           )}
@@ -192,7 +202,7 @@ function NavLink({ item, pathname }: { item: NavItem; pathname: string }) {
 }
 
 // The nav body — reused by the desktop rail and the mobile drawer so they never drift.
-function NavBody({ pathname }: { pathname: string }) {
+function NavBody({ pathname, platformView }: { pathname: string; platformView: boolean }) {
   return (
     <>
       <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
@@ -203,7 +213,7 @@ function NavBody({ pathname }: { pathname: string }) {
                 {section.title}
               </p>
             )}
-            {section.items.map((item) => (
+            {section.items.filter((item) => !(platformView && item.tenantOnly)).map((item) => (
               <NavLink key={item.href} item={item} pathname={pathname} />
             ))}
           </div>

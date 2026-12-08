@@ -2,21 +2,21 @@
 
 /**
  * Kwality-themed header for the desktop/tablet Auditor console. Red sticky bar with the
- * white logo pill, a wordmark, top nav (Dashboard · Queue), and a logout control. Content
+ * white logo pill, a wordmark, top nav (Dashboard · Queue · Rates), and a logout control. No Payments:
+ * payment reports moved to the Auditor Admin (multi-auditor decision 11). Content
  * columns are `max-w-5xl` — this is a review desk, not the mobile field app.
  */
 
 import Image from 'next/image';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { LayoutDashboard, ListChecks, HelpCircle, LogOut, IndianRupee, Wallet } from 'lucide-react';
+import { LayoutDashboard, ListChecks, HelpCircle, LogOut, IndianRupee } from 'lucide-react';
 import { logout } from '@/lib/auth-client';
 
 const NAV = [
   { href: '/audit', label: 'Dashboard', icon: LayoutDashboard, exact: true },
   { href: '/audit/installations', label: 'Review queue', icon: ListChecks, exact: false },
   { href: '/audit/rates', label: 'Rates', icon: IndianRupee, exact: false },
-  { href: '/audit/payments', label: 'Payments', icon: Wallet, exact: false },
 ];
 
 export function AuditHeader() {

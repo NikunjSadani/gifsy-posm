@@ -1,10 +1,12 @@
-import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { ASSIGNMENT_BUSY_MESSAGE, REQUEST_TX_OPTIONS } from '../audit-assignment/audit-assignment.service';
 import { Prisma } from '@prisma/client';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { HoReviewService } from './ho-review.service';
 import { AuditReviewService } from '../audit-review/audit-review.service';
 import { HoReclassifyRejectDto } from './dto/ho-reclassify-reject.dto';
+import type { AuditAssignmentService } from '../audit-assignment/audit-assignment.service';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import type { PrismaService } from '../prisma/prisma.service';
 
@@ -41,6 +43,10 @@ function makePrisma() {
   return { prisma: fns as unknown as PrismaService, fns };
 }
 
+/** Multi-auditor split engine stub (the engine itself is proven in audit-assignment.service.spec). */
+const assignStub = () =>
+  ({ assignRecheck: jest.fn().mockResolvedValue('aud1') }) as unknown as AuditAssignmentService;
+
 const user = (over: Partial<JwtPayload>): JwtPayload => ({
   sub: 'ho1', role: 'CLIENT_ADMIN', clientId: 'c1', phone: '9800000000', name: 'HO', ...over,
 });
@@ -48,7 +54,7 @@ const user = (over: Partial<JwtPayload>): JwtPayload => ({
 describe('HoReviewService.listQueue — the escalation queue', () => {
   it('CLIENT_ADMIN: pins the tenant + ORs the audit-reject escalation with the reclassify-pending kind', async () => {
     const { prisma, fns } = makePrisma();
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await svc.listQueue(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), {});
     const where = fns.installation.findMany.mock.calls[0][0].where;
     expect(where.clientId).toBe('c1');
@@ -60,7 +66,7 @@ describe('HoReviewService.listQueue — the escalation queue', () => {
 
   it('un-assumed GIFSY_ADMIN: platform-wide (no clientId filter)', async () => {
     const { prisma, fns } = makePrisma();
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await svc.listQueue(user({ role: 'GIFSY_ADMIN', clientId: 'gifsy', assumed: false }), {});
     expect(fns.installation.findMany.mock.calls[0][0].where.clientId).toBeUndefined();
   });
@@ -85,7 +91,7 @@ describe('HoReviewService.listQueue — the escalation queue', () => {
         ],
       },
     ]);
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     const res = await svc.listQueue(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), {});
     expect(res.items[0].auditRejection).toEqual({ reasonCode: 'POSM_NOT_VISIBLE', reason: 'blocked' });
     expect(res.items[0].auditedBy).toEqual({ id: 'a1', name: 'Auditor' });
@@ -99,7 +105,7 @@ describe('HoReviewService.approve/reject — transitions', () => {
     const { prisma, fns } = makePrisma();
     fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'AUDIT_REJECTED', hoReviewStatus: 'PENDING' });
     fns.installation.update.mockResolvedValue({ id: 'i1', hoReviewStatus: 'APPROVED' });
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await svc.approve(user({ role: 'CLIENT_ADMIN', sub: 'ho-1', clientId: 'c1' }), 'i1');
     const call = fns.installation.update.mock.calls[0][0];
     expect(call.where).toEqual({ id: 'i1', hoReviewStatus: 'PENDING' });
@@ -117,7 +123,7 @@ describe('HoReviewService.approve/reject — transitions', () => {
     const { prisma, fns } = makePrisma();
     fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'AUDIT_REJECTED', hoReviewStatus: 'PENDING' });
     fns.installation.update.mockResolvedValue({ id: 'i1', hoReviewStatus: 'REJECTED' });
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await svc.reject(user({ role: 'CLIENT_ADMIN', sub: 'ho-1', clientId: 'c1' }), 'i1', { reason: 'upheld' });
     const call = fns.installation.update.mock.calls[0][0];
     expect(call.data.hoReviewStatus).toBe('REJECTED');
@@ -132,7 +138,7 @@ describe('HoReviewService.approve/reject — transitions', () => {
     const order: string[] = [];
     fns.installation.update.mockImplementation(async () => { order.push('update'); return { id: 'i1' }; });
     fns.auditLog.create.mockImplementation(async () => { order.push('audit'); return {}; });
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await svc.approve(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'i1');
     expect(fns.$transaction).toHaveBeenCalledTimes(1);
     expect(order).toEqual(['update', 'audit']);
@@ -141,7 +147,7 @@ describe('HoReviewService.approve/reject — transitions', () => {
   it('a non-PENDING row (already decided) → 409, never updates', async () => {
     const { prisma, fns } = makePrisma();
     fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'AUDIT_REJECTED', hoReviewStatus: 'APPROVED' });
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await expect(svc.approve(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'i1')).rejects.toBeInstanceOf(ConflictException);
     expect(fns.installation.update).not.toHaveBeenCalled();
   });
@@ -149,7 +155,7 @@ describe('HoReviewService.approve/reject — transitions', () => {
   it('cross-tenant id (findFirst → null) → 404, carried the clientId filter', async () => {
     const { prisma, fns } = makePrisma();
     fns.installation.findFirst.mockResolvedValue(null);
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await expect(svc.approve(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'other')).rejects.toBeInstanceOf(NotFoundException);
     expect(fns.installation.findFirst.mock.calls[0][0].where).toMatchObject({ id: 'other', clientId: 'c1' });
   });
@@ -158,7 +164,7 @@ describe('HoReviewService.approve/reject — transitions', () => {
     const { prisma, fns } = makePrisma();
     fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'AUDIT_REJECTED', hoReviewStatus: 'PENDING' });
     fns.installation.update.mockRejectedValue(notFoundError());
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await expect(svc.approve(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'i1')).rejects.toBeInstanceOf(ConflictException);
     expect(fns.installation.update.mock.calls[0][0].where).toEqual({ id: 'i1', hoReviewStatus: 'PENDING' });
     expect(fns.auditLog.create).not.toHaveBeenCalled();
@@ -168,7 +174,7 @@ describe('HoReviewService.approve/reject — transitions', () => {
 describe('HoReviewService — reclassify queue + decisions (Workstream C)', () => {
   it('listQueue surfaces BOTH kinds via OR (audit-reject escalation + reclassify-pending)', async () => {
     const { prisma, fns } = makePrisma();
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await svc.listQueue(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), {});
     const where = fns.installation.findMany.mock.calls[0][0].where;
     expect(where.clientId).toBe('c1');
@@ -200,7 +206,7 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
         ],
       },
     ]);
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     const res = await svc.listQueue(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), {});
     expect(res.items[0].kind).toBe('RECLASSIFY');
     expect(res.items[0].reclassifyProposedBy).toEqual({ id: 'a1', name: 'Auditor' });
@@ -230,7 +236,7 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
         ],
       },
     ]);
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     const res = await svc.listQueue(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), {});
     expect(res.items[0].kind).toBe('AUDIT_REJECT');
     expect(res.items[0].compare[0].proposedPosmType).toBeNull();
@@ -269,7 +275,7 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
     const { prisma, fns } = makePrisma();
     fns.installation.findFirst.mockResolvedValue(reclassifyLoad());
     fns.installation.update.mockResolvedValue({ id: 'i1', reclassifyStatus: 'APPROVED' });
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await svc.approveReclassify(user({ role: 'CLIENT_ADMIN', sub: 'ho-1', clientId: 'c1' }), 'i1');
 
     // The guarded flip keys on reclassifyStatus (NOT hoReviewStatus — never collides with the escalation),
@@ -297,6 +303,62 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
     });
   });
 
+  it('approveReclassify: the re-check is routed back to an auditor (rule 7) INSIDE the same transaction', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue(reclassifyLoad());
+    fns.installation.update.mockResolvedValue({ id: 'i1', reclassifyStatus: 'APPROVED' });
+    const assign = assignStub();
+    await new HoReviewService(prisma, assign).approveReclassify(user({ sub: 'ho-1', clientId: 'c1' }), 'i1');
+    expect(assign.assignRecheck).toHaveBeenCalledTimes(1);
+    // tx client = the same object the $transaction callback received (fns), tenant from the loaded row.
+    expect(assign.assignRecheck).toHaveBeenCalledWith(fns, 'c1', 'i1', 'ho-1');
+    expect(fns.$transaction).toHaveBeenCalledTimes(1);
+  });
+
+  it('approveReclassify runs with an explicit transaction timeout (finding 1)', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue(reclassifyLoad());
+    fns.installation.update.mockResolvedValue({ id: 'i1', reclassifyStatus: 'APPROVED' });
+    await new HoReviewService(prisma, assignStub()).approveReclassify(user({ clientId: 'c1' }), 'i1');
+    expect(fns.$transaction.mock.calls[0][1]).toEqual(REQUEST_TX_OPTIONS);
+  });
+
+  it('approveReclassify: assignment lock busy (503) or tx timeout (P2028) → clean 503, never a 500', async () => {
+    for (const err of [
+      new ServiceUnavailableException(ASSIGNMENT_BUSY_MESSAGE),
+      new Prisma.PrismaClientKnownRequestError('Transaction already closed', { code: 'P2028', clientVersion: 'x' } as never),
+    ]) {
+      const { prisma, fns } = makePrisma();
+      fns.installation.findFirst.mockResolvedValue(reclassifyLoad());
+      fns.installation.update.mockResolvedValue({ id: 'i1', reclassifyStatus: 'APPROVED' });
+      const assign = assignStub();
+      (assign.assignRecheck as jest.Mock).mockRejectedValueOnce(err);
+      const got = await new HoReviewService(prisma, assign).approveReclassify(user({ clientId: 'c1' }), 'i1').catch((e) => e);
+      expect(got).toBeInstanceOf(ServiceUnavailableException);
+      expect(got.message).toBe(ASSIGNMENT_BUSY_MESSAGE);
+    }
+  });
+
+  it('approveReclassify lost race (P2025 → 409) never re-assigns', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue(reclassifyLoad());
+    fns.installation.update.mockRejectedValue(notFoundError());
+    const assign = assignStub();
+    await expect(
+      new HoReviewService(prisma, assign).approveReclassify(user({ clientId: 'c1' }), 'i1'),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(assign.assignRecheck).not.toHaveBeenCalled();
+  });
+
+  it('rejectReclassify (final) and HO approve/reject of an audit rejection never re-assign', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue(reclassifyLoad());
+    fns.installation.update.mockResolvedValue({ id: 'i1' });
+    const assign = assignStub();
+    await new HoReviewService(prisma, assign).rejectReclassify(user({ clientId: 'c1' }), 'i1', { reason: 'Wrong element' });
+    expect(assign.assignRecheck).not.toHaveBeenCalled();
+  });
+
   // ── Owner decision 2026-11-07: HO REJECTING an element change is FINAL ─────────────────────────
   // Remarks are required, and the whole installation becomes rejected + terminal — the SAME end
   // state as HO upholding an audit rejection (status AUDIT_REJECTED + hoReviewStatus REJECTED).
@@ -305,7 +367,7 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
     for (const body of [{}, { reason: '' }, { reason: '   ' }] as { reason?: string }[]) {
       const { prisma, fns } = makePrisma();
       fns.installation.findFirst.mockResolvedValue(reclassifyLoad());
-      const svc = new HoReviewService(prisma);
+      const svc = new HoReviewService(prisma, assignStub());
       await expect(
         svc.rejectReclassify(user({ clientId: 'c1' }), 'i1', body as never),
       ).rejects.toBeInstanceOf(BadRequestException);
@@ -320,7 +382,7 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
     const { prisma, fns } = makePrisma();
     fns.installation.findFirst.mockResolvedValue(reclassifyLoad());
     fns.installation.update.mockResolvedValue({ id: 'i1' });
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await svc.rejectReclassify(user({ role: 'CLIENT_ADMIN', sub: 'ho-1', clientId: 'c1' }), 'i1', {
       reason: '  Wrong element installed — not acceptable  ',
     });
@@ -369,7 +431,7 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
     const { prisma, fns } = makePrisma();
     fns.installation.findFirst.mockResolvedValue(reclassifyLoad());
     fns.installation.update.mockRejectedValue(notFoundError());
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await expect(
       svc.rejectReclassify(user({ clientId: 'c1' }), 'i1', { reason: 'no' }),
     ).rejects.toBeInstanceOf(ConflictException);
@@ -380,7 +442,7 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
   it('rejectReclassify on a non-PENDING reclassify → 409, never writes', async () => {
     const { prisma, fns } = makePrisma();
     fns.installation.findFirst.mockResolvedValue(reclassifyLoad({ reclassifyStatus: 'APPROVED' }));
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await expect(
       svc.rejectReclassify(user({ clientId: 'c1' }), 'i1', { reason: 'no' }),
     ).rejects.toBeInstanceOf(ConflictException);
@@ -390,7 +452,7 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
   it('reclassify decision on a non-PENDING row → 409, never writes', async () => {
     const { prisma, fns } = makePrisma();
     fns.installation.findFirst.mockResolvedValue(reclassifyLoad({ reclassifyStatus: 'NONE' }));
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await expect(svc.approveReclassify(user({ clientId: 'c1' }), 'i1')).rejects.toBeInstanceOf(ConflictException);
     expect(fns.installation.update).not.toHaveBeenCalled();
     expect(fns.reccePosm.update).not.toHaveBeenCalled();
@@ -400,7 +462,7 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
     const { prisma, fns } = makePrisma();
     fns.installation.findFirst.mockResolvedValue(reclassifyLoad());
     fns.installation.update.mockRejectedValue(notFoundError());
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await expect(svc.approveReclassify(user({ clientId: 'c1' }), 'i1')).rejects.toBeInstanceOf(ConflictException);
     expect(fns.auditLog.create).not.toHaveBeenCalled();
   });
@@ -419,7 +481,7 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
         ],
       }),
     );
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await svc.approveReclassify(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'i1');
     const recceCall = fns.reccePosm.update.mock.calls[0][0];
     expect(recceCall.data.posmTypeId).toBe('new1');
@@ -440,7 +502,7 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
         ],
       }),
     );
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await svc.approveReclassify(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'i1');
     const recceCall = fns.reccePosm.update.mock.calls[0][0];
     expect('originalElementName' in recceCall.data).toBe(false); // not overwritten
@@ -459,7 +521,7 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
         ],
       }),
     );
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await expect(svc.approveReclassify(user({ clientId: 'c1' }), 'i1')).rejects.toBeInstanceOf(ConflictException);
     expect(fns.installation.update).not.toHaveBeenCalled();
     expect(fns.reccePosm.update).not.toHaveBeenCalled();
@@ -479,7 +541,7 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
         ],
       }),
     );
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await expect(svc.approveReclassify(user({ clientId: 'c1' }), 'i1')).rejects.toBeInstanceOf(ConflictException);
     expect(fns.installation.update).not.toHaveBeenCalled();
     expect(fns.reccePosm.update).not.toHaveBeenCalled();
@@ -491,7 +553,7 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
     // installation was audited during the pending window → P2025 → 409, nothing committed.
     fns.installation.findFirst.mockResolvedValue(reclassifyLoad());
     fns.installation.update.mockRejectedValue(notFoundError());
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await expect(svc.approveReclassify(user({ clientId: 'c1' }), 'i1')).rejects.toBeInstanceOf(ConflictException);
     expect(fns.installation.update.mock.calls[0][0].where).toEqual({ id: 'i1', reclassifyStatus: 'PENDING', status: 'SUBMITTED' });
     expect(fns.auditLog.create).not.toHaveBeenCalled();
@@ -500,7 +562,7 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
   it('cross-tenant id on a reclassify decision → 404 (carried the clientId filter)', async () => {
     const { prisma, fns } = makePrisma();
     fns.installation.findFirst.mockResolvedValue(null);
-    const svc = new HoReviewService(prisma);
+    const svc = new HoReviewService(prisma, assignStub());
     await expect(svc.approveReclassify(user({ clientId: 'c1' }), 'other')).rejects.toBeInstanceOf(NotFoundException);
     expect(fns.installation.findFirst.mock.calls[0][0].where).toMatchObject({ id: 'other', clientId: 'c1' });
   });
@@ -509,7 +571,7 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
     // The audit-reject `approve` keys on hoReviewStatus and must NOT fire a reclassify commit...
     const a = makePrisma();
     a.fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'AUDIT_REJECTED', hoReviewStatus: 'PENDING' });
-    const svcA = new HoReviewService(a.prisma);
+    const svcA = new HoReviewService(a.prisma, assignStub());
     await svcA.approve(user({ clientId: 'c1' }), 'i1');
     expect(a.fns.installation.update.mock.calls[0][0].where).toEqual({ id: 'i1', hoReviewStatus: 'PENDING' });
     expect(a.fns.reccePosm.update).not.toHaveBeenCalled(); // no element committed by the escalation path
@@ -517,7 +579,7 @@ describe('HoReviewService — reclassify queue + decisions (Workstream C)', () =
     // ...and the reclassify `approve` keys on reclassifyStatus and must NOT touch hoReviewStatus.
     const b = makePrisma();
     b.fns.installation.findFirst.mockResolvedValue(reclassifyLoad());
-    const svcB = new HoReviewService(b.prisma);
+    const svcB = new HoReviewService(b.prisma, assignStub());
     await svcB.approveReclassify(user({ clientId: 'c1' }), 'i1');
     expect(b.fns.installation.update.mock.calls[0][0].where).toEqual({ id: 'i1', reclassifyStatus: 'PENDING', status: 'SUBMITTED' });
     expect(b.fns.installation.update.mock.calls[0][0].data.hoReviewStatus).toBeUndefined();
@@ -553,7 +615,7 @@ describe('HO-rejected element change — terminal afterwards', () => {
 
   it('is NOT in the install-HO queue (neither the escalation nor the reclassify kind)', async () => {
     const { prisma, fns } = makePrisma();
-    await new HoReviewService(prisma).listQueue(user({ clientId: 'c1' }), {});
+    await new HoReviewService(prisma, assignStub()).listQueue(user({ clientId: 'c1' }), {});
     expect(matches(fns.installation.findMany.mock.calls[0][0].where, TERMINAL)).toBe(false);
   });
 
@@ -591,7 +653,7 @@ describe('HO-rejected element change — terminal afterwards', () => {
     for (const act of ['approve', 'reject'] as const) {
       const { prisma, fns } = makePrisma();
       fns.installation.findFirst.mockResolvedValue(TERMINAL);
-      const svc = new HoReviewService(prisma);
+      const svc = new HoReviewService(prisma, assignStub());
       const p =
         act === 'approve'
           ? svc.approve(user({ clientId: 'c1' }), 'i1')
@@ -613,7 +675,7 @@ describe('HO-rejected element change — terminal afterwards', () => {
       recce: { id: 'r1', captureLat: null, captureLng: null, captureAccuracy: null, geoFenceOk: null },
       posms: [],
     });
-    const item = await new HoReviewService(prisma).getInstallation(user({ clientId: 'c1' }), 'i1');
+    const item = await new HoReviewService(prisma, assignStub()).getInstallation(user({ clientId: 'c1' }), 'i1');
     expect(item.reclassifyRejectedFinal).toBe(true);
     expect(item.hoRejectionReason).toBe('Wrong element installed');
     expect(item.reclassifyStatus).toBe('REJECTED');
@@ -632,7 +694,7 @@ describe('HO-rejected element change — terminal afterwards', () => {
       posms: [],
       client: { settings: { posmCapture: { geoFence: { enabled: true, radiusMeters: 40 } } } },
     });
-    const item = await new HoReviewService(prisma).getInstallation(user({ clientId: 'c1' }), 'i1');
+    const item = await new HoReviewService(prisma, assignStub()).getInstallation(user({ clientId: 'c1' }), 'i1');
     expect(fns.installation.findFirst.mock.calls[0][0].include.client).toEqual({ select: { settings: true } });
     expect(item.fenceRadiusMeters).toBe(40);
   });
@@ -651,7 +713,7 @@ describe('HO-rejected element change — terminal afterwards', () => {
       recce: { id: 'r1', captureLat: null, captureLng: null, captureAccuracy: null, geoFenceOk: null },
       posms: [],
     });
-    const item = await new HoReviewService(prisma).getInstallation(user({ clientId: 'c1' }), 'i1');
+    const item = await new HoReviewService(prisma, assignStub()).getInstallation(user({ clientId: 'c1' }), 'i1');
     expect(item.reclassifyRejectedFinal).toBe(false);
   });
 });

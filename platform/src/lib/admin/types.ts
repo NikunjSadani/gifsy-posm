@@ -9,6 +9,7 @@ export const MANAGED_ROLES = [
   'CLIENT_ADMIN',
   'ASM',
   'AUDITOR',
+  'AUDITOR_ADMIN',
   'VENDOR_HO',
   'VENDOR_FIELD',
 ] as const;
@@ -26,6 +27,7 @@ export const ROLE_LABELS: Record<ManagedRole, string> = {
   CLIENT_ADMIN: 'Client Admin',
   ASM: 'ASM (Area Sales Manager)',
   AUDITOR: 'Auditor',
+  AUDITOR_ADMIN: 'Auditor Admin',
   VENDOR_HO: 'Vendor — Head Office',
   VENDOR_FIELD: 'Vendor — Field',
 };
@@ -154,6 +156,12 @@ export interface BulkUploadResult {
   errorFileBase64: string | null;
   /** base64 .xlsx success report (processed rows + action); null when successCount is 0. */
   successFileBase64: string | null;
+  /**
+   * Users bulk upload (multi-auditor): the users WERE saved, but re-sharing auditor work afterwards
+   * failed. The panel shows `rebalanceMessage` as a persistent warning.
+   */
+  rebalanceFailed?: boolean;
+  rebalanceMessage?: string;
 }
 
 /** The bulk-upload template columns (first row of the .xlsx). Mirrors api SITE_UPLOAD_HEADERS. */

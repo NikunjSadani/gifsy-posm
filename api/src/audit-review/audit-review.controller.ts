@@ -28,14 +28,20 @@ import { ReclassifyInstallationDto } from './dto/reclassify-installation.dto';
 export class AuditReviewController {
   constructor(private readonly audit: AuditReviewService) {}
 
-  /** GET /v1/audit/installations — the SUBMITTED-installation queue with the compare payload. */
+  /**
+   * GET /v1/audit/installations — the SUBMITTED-installation queue with the compare payload.
+   * AUDITOR: own items only. CLIENT_ADMIN / GIFSY_ADMIN / AUDITOR_ADMIN: all, optional
+   * `?assignedAuditorId=<userId>|unassigned`. AUDITOR_ADMIN is READ-ONLY (not on the write routes).
+   */
   @Get('installations')
+  @Roles('AUDITOR', 'AUDITOR_ADMIN', 'CLIENT_ADMIN', 'GIFSY_ADMIN')
   listQueue(@CurrentUser() user: JwtPayload, @Query() query: ListInstallQueueDto) {
     return this.audit.listQueue(user, query);
   }
 
   /** GET /v1/audit/installations/:id — one scoped installation for the detail view (any status). */
   @Get('installations/:id')
+  @Roles('AUDITOR', 'AUDITOR_ADMIN', 'CLIENT_ADMIN', 'GIFSY_ADMIN')
   getInstallation(@CurrentUser() user: JwtPayload, @Param('id') id: string) {
     return this.audit.getInstallation(user, id);
   }

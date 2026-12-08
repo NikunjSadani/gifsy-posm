@@ -53,6 +53,11 @@ import { SettingsModule }     from './settings/settings.module';
 import { ElementRatesModule } from './element-rates/element-rates.module';
 import { PaymentsModule }     from './payments/payments.module';
 
+// Multi-auditor — the Auditor team snapshot (docs/plans/MULTI-AUDITOR-PLAN.md §6)
+import { TeamStatsModule }    from './team-stats/team-stats.module';
+// Multi-auditor — the split engine (§4; @Global, injected by installation / users / HO review)
+import { AuditAssignmentModule } from './audit-assignment/audit-assignment.module';
+
 /**
  * Chassis (Wave 0) + domain masters (Wave 1) + the field pipeline (Wave 2: recce → ASM
  * approval → installation → auditor review, capture integrity, media view). The global APP_GUARD chain
@@ -110,6 +115,11 @@ import { PaymentsModule }     from './payments/payments.module';
     // Element costs — rates + payment reports
     ElementRatesModule,
     PaymentsModule,
+
+    // Multi-auditor — team snapshot
+    TeamStatsModule,
+    // Multi-auditor — split engine (@Global)
+    AuditAssignmentModule,
   ],
   controllers: [AppController],
   providers: [

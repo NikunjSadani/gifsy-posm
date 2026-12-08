@@ -39,7 +39,7 @@ export type ColumnGroup =
   | 'install'
   | 'overall'
   | 'audit'
-  /** Element cost / payment columns — sent by the API ONLY to CLIENT_ADMIN / GIFSY_ADMIN (never AUDITOR / VENDOR_HO / ASM). */
+  /** Element cost / payment columns — sent by the API ONLY to CLIENT_ADMIN / GIFSY_ADMIN / AUDITOR_ADMIN (never AUDITOR / VENDOR_HO / ASM). */
   | 'cost';
 
 /** A server-described column. The server owns the full column set, order, grouping, which are

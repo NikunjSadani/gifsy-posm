@@ -1,8 +1,12 @@
-import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
 import { validate } from 'class-validator';
 import { plainToInstance } from 'class-transformer';
 import { Prisma } from '@prisma/client';
 import { AuditReviewService } from './audit-review.service';
+import { AuditReviewController } from './audit-review.controller';
+import { ListInstallQueueDto } from './dto/list-install-queue.dto';
+import { ROLES_KEY } from '../common/decorators/roles.decorator';
 import { RejectInstallationDto } from './dto/reject-installation.dto';
 import { ReclassifyInstallationDto } from './dto/reclassify-installation.dto';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
@@ -208,7 +212,7 @@ describe('AuditReviewService.getInstallation — scoped detail read (any status)
 describe('AuditReviewService.approve/reject — transitions', () => {
   it('approves a SUBMITTED installation → AUDIT_APPROVED + stamps auditedById/auditedAt', async () => {
     const { prisma, fns } = makePrisma();
-    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED' });
+    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED', assignedAuditorId: 'aud-1' });
     fns.installation.update.mockResolvedValue({ id: 'i1', status: 'AUDIT_APPROVED' });
     const svc = new AuditReviewService(prisma);
     await svc.approve(user({ role: 'AUDITOR', sub: 'aud-1', clientId: 'c1' }), 'i1');
@@ -221,7 +225,7 @@ describe('AuditReviewService.approve/reject — transitions', () => {
 
   it('Fix 3: the transition + its audit row run inside ONE $transaction (atomic)', async () => {
     const { prisma, fns } = makePrisma();
-    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED' });
+    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED', assignedAuditorId: 'aud-1' });
     fns.installation.update.mockResolvedValue({ id: 'i1', status: 'AUDIT_APPROVED' });
     const order: string[] = [];
     fns.installation.update.mockImplementation(async () => { order.push('update'); return { id: 'i1', status: 'AUDIT_APPROVED' }; });
@@ -235,7 +239,7 @@ describe('AuditReviewService.approve/reject — transitions', () => {
 
   it('rejects a SUBMITTED installation → AUDIT_REJECTED + reason code, audit REJECT', async () => {
     const { prisma, fns } = makePrisma();
-    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED' });
+    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED', assignedAuditorId: 'aud-1' });
     fns.installation.update.mockResolvedValue({ id: 'i1', status: 'AUDIT_REJECTED' });
     const svc = new AuditReviewService(prisma);
     await svc.reject(user({ role: 'AUDITOR', sub: 'aud-1', clientId: 'c1' }), 'i1', { reasonCode: 'POSM_NOT_VISIBLE' } as RejectInstallationDto);
@@ -266,20 +270,20 @@ describe('AuditReviewService.approve/reject — transitions', () => {
   it('A2: a concurrent approve whose guarded write matches 0 rows → 409, NO second audit row', async () => {
     const { prisma, fns } = makePrisma();
     // Pre-read still sees SUBMITTED (both racers pass assertSubmitted)...
-    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED' });
+    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED', assignedAuditorId: 'aud-1' });
     // ...but the status-guarded update matches 0 rows because the winner already flipped it.
     fns.installation.update.mockRejectedValue(notFoundError());
     const svc = new AuditReviewService(prisma);
     await expect(svc.approve(user({ role: 'AUDITOR', sub: 'aud-1', clientId: 'c1' }), 'i1')).rejects.toBeInstanceOf(
       ConflictException,
     );
-    expect(fns.installation.update.mock.calls[0][0].where).toEqual({ id: 'i1', status: 'SUBMITTED', reclassifyStatus: { not: 'PENDING' } });
+    expect(fns.installation.update.mock.calls[0][0].where).toEqual({ id: 'i1', status: 'SUBMITTED', reclassifyStatus: { not: 'PENDING' }, assignedAuditorId: 'aud-1' });
     expect(fns.auditLog.create).not.toHaveBeenCalled();
   });
 
   it('A2: a concurrent reject whose guarded write matches 0 rows → 409, NO second audit row', async () => {
     const { prisma, fns } = makePrisma();
-    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED' });
+    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED', assignedAuditorId: 'aud-1' });
     fns.installation.update.mockRejectedValue(notFoundError());
     const svc = new AuditReviewService(prisma);
     await expect(
@@ -287,14 +291,14 @@ describe('AuditReviewService.approve/reject — transitions', () => {
         reasonCode: 'POSM_NOT_VISIBLE',
       } as RejectInstallationDto),
     ).rejects.toBeInstanceOf(ConflictException);
-    expect(fns.installation.update.mock.calls[0][0].where).toEqual({ id: 'i1', status: 'SUBMITTED', reclassifyStatus: { not: 'PENDING' } });
+    expect(fns.installation.update.mock.calls[0][0].where).toEqual({ id: 'i1', status: 'SUBMITTED', reclassifyStatus: { not: 'PENDING' }, assignedAuditorId: 'aud-1' });
     expect(fns.auditLog.create).not.toHaveBeenCalled();
   });
 
   // FIX 1: an audit may not settle while an element reclassification is awaiting install-HO review.
   it('Fix 1: approve → 409 when a reclassification is PENDING (never updates)', async () => {
     const { prisma, fns } = makePrisma();
-    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED', reclassifyStatus: 'PENDING' });
+    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED', reclassifyStatus: 'PENDING', assignedAuditorId: 'u1' });
     const svc = new AuditReviewService(prisma);
     await expect(svc.approve(user({ role: 'AUDITOR', clientId: 'c1' }), 'i1')).rejects.toBeInstanceOf(ConflictException);
     expect(fns.installation.update).not.toHaveBeenCalled();
@@ -302,7 +306,7 @@ describe('AuditReviewService.approve/reject — transitions', () => {
 
   it('Fix 1: reject → 409 when a reclassification is PENDING (never updates)', async () => {
     const { prisma, fns } = makePrisma();
-    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED', reclassifyStatus: 'PENDING' });
+    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED', reclassifyStatus: 'PENDING', assignedAuditorId: 'u1' });
     const svc = new AuditReviewService(prisma);
     await expect(
       svc.reject(user({ role: 'AUDITOR', clientId: 'c1' }), 'i1', { reasonCode: 'WRONG_POSM' } as RejectInstallationDto),
@@ -318,6 +322,7 @@ describe('AuditReviewService.proposeReclassify — Workstream C (auditor element
     clientId: 'c1',
     status: 'SUBMITTED',
     reclassifyStatus: 'NONE',
+    assignedAuditorId: 'u1', // the default test AUDITOR's own item
     site: { gsbAllowed: false },
     posms: [
       { id: 'ip1', reccePosm: { slotNo: 1, posmTypeId: 'old1' } },
@@ -331,7 +336,7 @@ describe('AuditReviewService.proposeReclassify — Workstream C (auditor element
 
   it('stages the proposed type on the targeted InstallPosm + flips reclassifyStatus=PENDING + audits UPDATE', async () => {
     const { prisma, fns } = makePrisma();
-    fns.installation.findFirst.mockResolvedValue(load());
+    fns.installation.findFirst.mockResolvedValue(load({ assignedAuditorId: 'aud-1' }));
     fns.posmType.findMany.mockResolvedValue([{ id: 'new1', isActive: true, isGsb: false }]);
     fns.installation.update.mockResolvedValue({ id: 'i1', reclassifyStatus: 'PENDING' });
     const svc = new AuditReviewService(prisma);
@@ -340,7 +345,7 @@ describe('AuditReviewService.proposeReclassify — Workstream C (auditor element
 
     // The guarded Installation flip: still-SUBMITTED AND not already reclassify-PENDING.
     const instCall = fns.installation.update.mock.calls[0][0];
-    expect(instCall.where).toEqual({ id: 'i1', status: 'SUBMITTED', reclassifyStatus: { not: 'PENDING' } });
+    expect(instCall.where).toEqual({ id: 'i1', status: 'SUBMITTED', reclassifyStatus: { not: 'PENDING' }, assignedAuditorId: 'aud-1' });
     expect(instCall.data).toMatchObject({ reclassifyStatus: 'PENDING', reclassifyProposedById: 'aud-1' });
     // slot 1 → ip1 gets the staged proposal (the original type on ReccePosm is untouched here).
     expect(fns.installPosm.update).toHaveBeenCalledWith({ where: { id: 'ip1' }, data: { proposedPosmTypeId: 'new1' } });
@@ -468,6 +473,187 @@ describe('AuditReviewService.proposeReclassify — Workstream C (auditor element
       svc.proposeReclassify(user({ clientId: 'c1' }), 'i1', dto([{ slotNo: 1, posmTypeId: 'new1' }])),
     ).rejects.toBeInstanceOf(ConflictException);
     expect(fns.auditLog.create).not.toHaveBeenCalled();
+  });
+});
+
+// ── Multi-auditor (docs/plans/MULTI-AUDITOR-PLAN.md §4.5 / §5) ─────────────────────────────────
+const MOVED = 'This installation was moved to another auditor — refresh your queue.';
+
+describe('AuditReviewService — multi-auditor queue ownership', () => {
+  it('AUDITOR sees ONLY their own items (query assignedAuditorId is ignored for them)', async () => {
+    const { prisma, fns } = makePrisma();
+    await new AuditReviewService(prisma).listQueue(user({ role: 'AUDITOR', sub: 'aud-1' }), { assignedAuditorId: 'aud-2' });
+    const where = fns.installation.findMany.mock.calls[0][0].where;
+    expect(where.assignedAuditorId).toBe('aud-1');
+    expect(fns.installation.count.mock.calls[0][0].where.assignedAuditorId).toBe('aud-1');
+  });
+
+  it.each(['CLIENT_ADMIN', 'GIFSY_ADMIN', 'AUDITOR_ADMIN'])('%s sees all (no assignee filter by default)', async (role) => {
+    const { prisma, fns } = makePrisma();
+    await new AuditReviewService(prisma).listQueue(user({ role, assumed: true }), {});
+    expect(fns.installation.findMany.mock.calls[0][0].where).not.toHaveProperty('assignedAuditorId');
+  });
+
+  it('admins may filter by an auditor id, or by the literal "unassigned" (→ null)', async () => {
+    const { prisma, fns } = makePrisma();
+    const svc = new AuditReviewService(prisma);
+    await svc.listQueue(user({ role: 'CLIENT_ADMIN' }), { assignedAuditorId: 'aud-2' });
+    await svc.listQueue(user({ role: 'AUDITOR_ADMIN' }), { assignedAuditorId: 'unassigned' });
+    expect(fns.installation.findMany.mock.calls[0][0].where.assignedAuditorId).toBe('aud-2');
+    expect(fns.installation.findMany.mock.calls[1][0].where.assignedAuditorId).toBeNull();
+  });
+
+  it('each queue item and the detail carry assignedAuditor {id, name} | null', async () => {
+    const { prisma, fns } = makePrisma();
+    const base = {
+      id: 'i1', status: 'SUBMITTED', version: 1, capturedAt: null, receivedAt: new Date(),
+      site: { id: 's1', code: 'S1', name: 'Site', town: 'Pune', lat: null, lng: null },
+      submittedBy: { id: 'v1', name: 'Rep' },
+      recce: { id: 'r1', captureLat: null, captureLng: null, captureAccuracy: 12, geoFenceOk: true },
+      posms: [],
+    };
+    fns.installation.findMany.mockResolvedValue([
+      { ...base, assignedAuditor: { id: 'aud-1', name: 'Asha' }, assignedAt: new Date() },
+      { ...base, id: 'i2', assignedAuditor: null, assignedAt: null },
+    ]);
+    fns.installation.findFirst.mockResolvedValue({ ...base, assignedAuditor: { id: 'aud-1', name: 'Asha' } });
+    const svc = new AuditReviewService(prisma);
+    const res = await svc.listQueue(user({ role: 'CLIENT_ADMIN' }), {});
+    expect(fns.installation.findMany.mock.calls[0][0].include.assignedAuditor).toEqual({ select: { id: true, name: true } });
+    expect(res.items[0].assignedAuditor).toEqual({ id: 'aud-1', name: 'Asha' });
+    expect(res.items[1].assignedAuditor).toBeNull();
+    const detail = await svc.getInstallation(user({ role: 'AUDITOR_ADMIN' }), 'i1');
+    expect(detail.assignedAuditor).toEqual({ id: 'aud-1', name: 'Asha' });
+  });
+});
+
+describe('AuditReviewService — multi-auditor write guards', () => {
+  const settle = (svc: AuditReviewService, u: JwtPayload, kind: 'approve' | 'reject') =>
+    kind === 'approve'
+      ? svc.approve(u, 'i1')
+      : svc.reject(u, 'i1', { reasonCode: 'POSM_NOT_VISIBLE' } as RejectInstallationDto);
+
+  it.each(['approve', 'reject'] as const)('AUDITOR %s: guarded where pins assignedAuditorId = me', async (kind) => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED', assignedAuditorId: 'aud-1' });
+    await settle(new AuditReviewService(prisma), user({ sub: 'aud-1' }), kind);
+    expect(fns.installation.update.mock.calls[0][0].where).toMatchObject({ assignedAuditorId: 'aud-1' });
+  });
+
+  it.each(['approve', 'reject'] as const)('AUDITOR %s an item assigned to someone else → 409 "moved", no write', async (kind) => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED', assignedAuditorId: 'aud-2' });
+    const p = settle(new AuditReviewService(prisma), user({ sub: 'aud-1' }), kind);
+    await expect(p).rejects.toBeInstanceOf(ConflictException);
+    await expect(p).rejects.toThrow(MOVED);
+    expect(fns.installation.update).not.toHaveBeenCalled();
+    expect(fns.auditLog.create).not.toHaveBeenCalled();
+  });
+
+  it('AUDITOR on an UNASSIGNED item → 409 "moved" too (it is not theirs)', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED', assignedAuditorId: null });
+    await expect(new AuditReviewService(prisma).approve(user({ sub: 'aud-1' }), 'i1')).rejects.toThrow(MOVED);
+  });
+
+  it('race: moved between the load and the write (P2025, row now someone else\'s) → 409 "moved", no audit row', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst
+      .mockResolvedValueOnce({ id: 'i1', status: 'SUBMITTED', assignedAuditorId: 'aud-1' }) // pre-read
+      .mockResolvedValueOnce({ id: 'i1', status: 'SUBMITTED', assignedAuditorId: 'aud-2' }); // re-read after miss
+    fns.installation.update.mockRejectedValue(notFoundError());
+    await expect(new AuditReviewService(prisma).approve(user({ sub: 'aud-1' }), 'i1')).rejects.toThrow(MOVED);
+    expect(fns.auditLog.create).not.toHaveBeenCalled();
+  });
+
+  it('race: P2025 but still mine (someone audited it) → the original "already audited" 409', async () => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED', assignedAuditorId: 'aud-1' });
+    fns.installation.update.mockRejectedValue(notFoundError());
+    await expect(new AuditReviewService(prisma).approve(user({ sub: 'aud-1' }), 'i1')).rejects.toThrow(/already audited/);
+  });
+
+  it.each(['CLIENT_ADMIN', 'GIFSY_ADMIN'])('%s can still settle ANY item (no assignee in the guard)', async (role) => {
+    const { prisma, fns } = makePrisma();
+    fns.installation.findFirst.mockResolvedValue({ id: 'i1', status: 'SUBMITTED', assignedAuditorId: 'aud-2' });
+    await new AuditReviewService(prisma).approve(user({ role, sub: 'ho-1', assumed: true }), 'i1');
+    expect(fns.installation.update.mock.calls[0][0].where).toEqual({
+      id: 'i1', status: 'SUBMITTED', reclassifyStatus: { not: 'PENDING' },
+    });
+    expect(fns.installation.update.mock.calls[0][0].data.auditedById).toBe('ho-1');
+  });
+
+  it('AUDITOR reclassify on someone else\'s item → 409 "moved"; own item pins the assignee in the guard', async () => {
+    const { prisma, fns } = makePrisma();
+    const load = (assignedAuditorId: string) => ({
+      id: 'i1', clientId: 'c1', status: 'SUBMITTED', reclassifyStatus: 'NONE', assignedAuditorId,
+      site: { gsbAllowed: false }, posms: [{ id: 'ip1', reccePosm: { slotNo: 1, posmTypeId: 'old1' } }],
+    });
+    fns.posmType.findMany.mockResolvedValue([{ id: 'new1', isActive: true, isGsb: false }]);
+    const svc = new AuditReviewService(prisma);
+    const body = { changes: [{ slotNo: 1, posmTypeId: 'new1' }] } as ReclassifyInstallationDto;
+    fns.installation.findFirst.mockResolvedValueOnce(load('aud-2'));
+    await expect(svc.proposeReclassify(user({ sub: 'aud-1' }), 'i1', body)).rejects.toThrow(MOVED);
+    expect(fns.installation.update).not.toHaveBeenCalled();
+    fns.installation.findFirst.mockResolvedValueOnce(load('aud-1'));
+    await svc.proposeReclassify(user({ sub: 'aud-1' }), 'i1', body);
+    expect(fns.installation.update.mock.calls[0][0].where).toMatchObject({ assignedAuditorId: 'aud-1' });
+  });
+
+  it('reclassify race: P2025 and the row moved → 409 "moved", nothing staged', async () => {
+    const { prisma, fns } = makePrisma();
+    const load = (assignedAuditorId: string) => ({
+      id: 'i1', clientId: 'c1', status: 'SUBMITTED', reclassifyStatus: 'NONE', assignedAuditorId,
+      site: { gsbAllowed: false }, posms: [{ id: 'ip1', reccePosm: { slotNo: 1, posmTypeId: 'old1' } }],
+    });
+    fns.posmType.findMany.mockResolvedValue([{ id: 'new1', isActive: true, isGsb: false }]);
+    fns.installation.findFirst.mockResolvedValueOnce(load('aud-1')).mockResolvedValueOnce(load('aud-2'));
+    fns.installation.update.mockRejectedValue(notFoundError());
+    await expect(
+      new AuditReviewService(prisma).proposeReclassify(user({ sub: 'aud-1' }), 'i1', { changes: [{ slotNo: 1, posmTypeId: 'new1' }] } as ReclassifyInstallationDto),
+    ).rejects.toThrow(MOVED);
+    expect(fns.installPosm.update).not.toHaveBeenCalled();
+  });
+
+  it.each(['approve', 'reject', 'reclassify'] as const)('AUDITOR_ADMIN is read-only: %s → 403, nothing read or written', async (kind) => {
+    const { prisma, fns } = makePrisma();
+    const svc = new AuditReviewService(prisma);
+    const u = user({ role: 'AUDITOR_ADMIN', sub: 'aa-1' });
+    const p =
+      kind === 'reclassify'
+        ? svc.proposeReclassify(u, 'i1', { changes: [{ slotNo: 1, posmTypeId: 'new1' }] } as ReclassifyInstallationDto)
+        : settle(svc, u, kind);
+    await expect(p).rejects.toBeInstanceOf(ForbiddenException);
+    expect(fns.installation.findFirst).not.toHaveBeenCalled();
+    expect(fns.installation.update).not.toHaveBeenCalled();
+  });
+});
+
+describe('AuditReviewController — AUDITOR_ADMIN may read, never write (@Roles)', () => {
+  const rolesOf = (name: keyof AuditReviewController) =>
+    new Reflector().getAllAndOverride<string[]>(ROLES_KEY, [
+      AuditReviewController.prototype[name] as never,
+      AuditReviewController,
+    ]);
+
+  it('queue list + detail allow AUDITOR_ADMIN', () => {
+    expect(rolesOf('listQueue')).toContain('AUDITOR_ADMIN');
+    expect(rolesOf('getInstallation')).toContain('AUDITOR_ADMIN');
+  });
+
+  it('approve / reject / reclassify do NOT allow AUDITOR_ADMIN', () => {
+    for (const m of ['approve', 'reject', 'reclassify'] as const) {
+      expect(rolesOf(m)).not.toContain('AUDITOR_ADMIN');
+      expect(rolesOf(m)).toEqual(expect.arrayContaining(['AUDITOR', 'CLIENT_ADMIN', 'GIFSY_ADMIN']));
+    }
+  });
+});
+
+describe('ListInstallQueueDto — assignedAuditorId filter', () => {
+  it('accepts an id or "unassigned"', async () => {
+    for (const v of ['ckxyz123', 'unassigned']) {
+      expect(await validate(plainToInstance(ListInstallQueueDto, { assignedAuditorId: v }))).toHaveLength(0);
+    }
   });
 });
 

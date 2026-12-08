@@ -1,8 +1,12 @@
 // Recce Report cost columns (docs/plans/ELEMENT-COST-PAYMENTS-PLAN.md §5): present for CLIENT_ADMIN /
-// GIFSY_ADMIN callers (screen JSON + xlsx), ABSENT for VENDOR_HO (columns AND cells), absent for every
+// GIFSY_ADMIN / AUDITOR_ADMIN (owner O2) callers (screen JSON + xlsx), ABSENT for VENDOR_HO and AUDITOR
+// (columns AND cells), absent for every
 // consumer that doesn't opt in (analytics drill-down / ASM approval-records xlsx), not sortable.
 import * as XLSX from 'xlsx';
 import type { Readable } from 'node:stream';
+import { ForbiddenException } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { RolesGuard } from '../common/guards/roles.guard';
 import { ReportsService } from './reports.service';
 import { ReportsController } from './reports.controller';
 import {
@@ -46,6 +50,8 @@ function make() {
 
 const admin: JwtPayload = { sub: 'u1', role: 'CLIENT_ADMIN', clientId: 'c1', name: 'A' };
 const vendorHo: JwtPayload = { sub: 'v1', role: 'VENDOR_HO', clientId: 'c1', vendorId: 'vend1', name: 'V' };
+const auditorAdmin: JwtPayload = { sub: 'aa1', role: 'AUDITOR_ADMIN', clientId: 'c1', name: 'Lead' };
+const auditor: JwtPayload = { sub: 'au1', role: 'AUDITOR', clientId: 'c1', name: 'Aud' };
 
 async function streamToBuffer(s: Readable): Promise<Buffer> {
   const chunks: Buffer[] = [];
@@ -58,9 +64,32 @@ const xlsxHeader = async (s: Readable) => {
 };
 
 describe('Recce Report cost columns', () => {
-  it('role gate: CLIENT_ADMIN / GIFSY_ADMIN only (owner); AUDITOR / VENDOR_HO / VENDOR_FIELD / ASM no', () => {
-    expect(['CLIENT_ADMIN', 'GIFSY_ADMIN'].map(canSeeElementCosts)).toEqual([true, true]);
+  it('role gate: CLIENT_ADMIN / GIFSY_ADMIN / AUDITOR_ADMIN (owner O2); AUDITOR / VENDOR_HO / VENDOR_FIELD / ASM no', () => {
+    expect(['CLIENT_ADMIN', 'GIFSY_ADMIN', 'AUDITOR_ADMIN'].map(canSeeElementCosts)).toEqual([true, true, true]);
     expect(['AUDITOR', 'VENDOR_HO', 'VENDOR_FIELD', 'ASM', '', undefined].map(canSeeElementCosts)).toEqual([false, false, false, false, false, false]);
+  });
+
+  it('AUDITOR_ADMIN (owner O2): screen JSON + xlsx carry the cost columns and values, tenant-pinned like HO', async () => {
+    const { service, prisma, costCellsForRecces } = make();
+    const res = await service.outletExecution(auditorAdmin, {}, { includeCosts: true });
+    expect(res.columns.map((c) => c.key)).toEqual(expect.arrayContaining(['el1Cost', 'el2Cost', 'installCost', 'paymentStatus']));
+    expect(res.rows[0].cells.el1Cost).toEqual(COST_CELLS.el1Cost);
+    expect(costCellsForRecces).toHaveBeenCalledWith(['recA'], 'c1');
+    // Tenant-wide like CLIENT_ADMIN: pinned to its clientId, never vendor-confined.
+    const where = prisma.site.findMany.mock.calls[0][0].where;
+    expect(where.clientId).toBe('c1');
+    expect(where).not.toHaveProperty('vendorId');
+    const x = make();
+    x.prisma.site.findMany.mockResolvedValueOnce([site()]).mockResolvedValue([]);
+    const [h, r] = await xlsxHeader(x.service.outletExecutionXlsxStream(auditorAdmin, {}, { includeCosts: true }));
+    expect(r[h.indexOf('Installation Cost')]).toBe('₹75.00');
+  });
+
+  it('a plain AUDITOR never receives cost columns or cells, even if asked', async () => {
+    const { service, costCellsForRecces } = make();
+    const res = await service.outletExecution(auditor, {}, { includeCosts: true });
+    expect(res.columns).toBe(CURATED_COLUMNS);
+    expect(costCellsForRecces).not.toHaveBeenCalled();
   });
 
   it('layout: 4 cost columns right after Remarks; without costs the SAME 57-column array; never sortable', () => {
@@ -118,10 +147,30 @@ describe('Recce Report cost columns', () => {
     const ctl = new ReportsController({ outletExecution, outletExecutionXlsxStream } as never);
     await ctl.outletExecution(admin, {});
     await ctl.outletExecution(vendorHo, {});
-    expect(outletExecution.mock.calls.map((c) => c[2])).toEqual([{ includeCosts: true }, { includeCosts: false }]);
+    await ctl.outletExecution(auditorAdmin, {});
+    expect(outletExecution.mock.calls.map((c) => c[2])).toEqual([{ includeCosts: true }, { includeCosts: false }, { includeCosts: true }]);
     ctl.outletExecutionXlsx(admin, {});
     ctl.outletExecutionXlsx(vendorHo, {});
-    expect(outletExecutionXlsxStream.mock.calls.map((c) => c[2])).toEqual([{ includeCosts: true }, { includeCosts: false }]);
+    ctl.outletExecutionXlsx(auditorAdmin, {});
+    expect(outletExecutionXlsxStream.mock.calls.map((c) => c[2])).toEqual([{ includeCosts: true }, { includeCosts: false }, { includeCosts: true }]);
+  });
+
+  it('controller @Roles: AUDITOR_ADMIN opens the report (JSON / xlsx / pptx); AUDITOR / ASM / VENDOR_FIELD → 403; the whole email digest (config read/write, preview, send-now) stays HO-only', () => {
+    const guard = new RolesGuard(new Reflector());
+    const proto = ReportsController.prototype as unknown as Record<string, unknown>;
+    const ctx = (role: string, h: string) =>
+      ({ getHandler: () => proto[h], getClass: () => ReportsController, switchToHttp: () => ({ getRequest: () => ({ user: { role } }) }) }) as never;
+    const reads = ['outletExecution', 'outletExecutionXlsx', 'outletExecutionPptx'];
+    for (const h of reads) {
+      expect(guard.canActivate(ctx('AUDITOR_ADMIN', h))).toBe(true);
+      expect(guard.canActivate(ctx('CLIENT_ADMIN', h))).toBe(true);
+      for (const role of ['AUDITOR', 'ASM', 'VENDOR_FIELD']) expect(() => guard.canActivate(ctx(role, h))).toThrow(ForbiddenException);
+    }
+    // Owner 2026-12-08: "auditor admin cannot see the email; the recipients will be decided by Kwality HO".
+    for (const h of ['getConfig', 'preview', 'putConfig', 'sendNow']) {
+      expect(guard.canActivate(ctx('CLIENT_ADMIN', h))).toBe(true);
+      for (const role of ['AUDITOR_ADMIN', 'AUDITOR', 'VENDOR_HO']) expect(() => guard.canActivate(ctx(role, h))).toThrow(ForbiddenException);
+    }
   });
 
   it('ElementCostService builds cells from installed elements + approved rates (skips "site-" rows)', async () => {

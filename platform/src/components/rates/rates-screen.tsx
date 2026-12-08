@@ -10,7 +10,8 @@
  *
  * The API is the authority on every transition (it 409s an illegal one); the UI only offers the
  * actions legal for the row's status. Money is integer paise (`@/lib/money`) — no float maths.
- * An admin who opens `/audit/rates` sees the auditor table read-only (rates are entered by AUDITOR).
+ * An admin who opens `/audit/rates` sees the auditor table read-only (rates are entered by AUDITOR or
+ * AUDITOR_ADMIN — the latter at `/auditor-admin/rates`).
  */
 
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
@@ -76,8 +77,9 @@ interface InlineEdit {
 
 export function RatesScreen({ mode }: { mode: RatesMode }) {
   const role = useSyncExternalStore(noopSubscribe, readRole, serverRole);
-  // Auditor console: only the AUDITOR edits (an admin viewing /audit/rates is read-only).
-  const canEdit = mode === 'auditor' && role === 'AUDITOR';
+  // Auditor / Auditor Admin consoles: the AUDITOR and the AUDITOR_ADMIN enter rates (multi-auditor plan
+  // owner decision 10); an HO admin viewing /audit/rates is read-only.
+  const canEdit = mode === 'auditor' && (role === 'AUDITOR' || role === 'AUDITOR_ADMIN');
   const isHo = mode === 'ho';
 
   const [rates, setRates] = useState<ElementRate[]>([]);
@@ -422,7 +424,7 @@ export function RatesScreen({ mode }: { mode: RatesMode }) {
       setReasonError(res.error || `Could not ${kind === 'unlock' ? 'unlock' : 'send back'} the rate.`);
       return;
     }
-    toast.success(kind === 'unlock' ? 'Rate unlocked — the auditor can edit it' : 'Sent back to the auditor');
+    toast.success(kind === 'unlock' ? 'Rate unlocked — the auditor team can edit it' : 'Sent back to the auditor team');
     setReasonFor(null);
     patchRow(res.data);
   };
@@ -566,7 +568,7 @@ export function RatesScreen({ mode }: { mode: RatesMode }) {
                   Unlock
                 </Button>
               )}
-              {r.status === 'DRAFT' && <span className="text-xs text-gray-400 px-2">With auditor</span>}
+              {r.status === 'DRAFT' && <span className="text-xs text-gray-400 px-2">With the auditor team</span>}
               {historyBtn}
             </div>
           );
@@ -616,7 +618,7 @@ export function RatesScreen({ mode }: { mode: RatesMode }) {
           <h1 className="text-xl font-bold text-gray-900">{isHo ? 'Element rates — approval' : 'Element rates'}</h1>
           <p className="text-sm text-gray-500 mt-0.5">
             {isHo
-              ? 'Approve the rates the auditor submitted. Approved rates are locked and used for costs and payment reports.'
+              ? 'Approve the rates the auditors or the Auditor Admin submitted. Approved rates are locked and used for costs and payment reports.'
               : 'Rate per vendor, state and element. Submit drafts to Head Office — once approved a rate is locked.'}
           </p>
         </div>
@@ -648,7 +650,7 @@ export function RatesScreen({ mode }: { mode: RatesMode }) {
       {mode === 'auditor' && role !== null && !canEdit && (
         <div className="mb-4 flex items-start gap-2 rounded-xl border border-blue-200 bg-blue-50 px-3 py-2.5 text-sm text-blue-800">
           <Info className="h-4 w-4 mt-0.5 shrink-0" />
-          <span>View only — rates are entered by the auditor. Approve them in Admin → Rates.</span>
+          <span>View only — rates are entered by the auditors or the Auditor Admin. Approve them in Admin → Rates.</span>
         </div>
       )}
       {lookupError && (
@@ -773,7 +775,7 @@ export function RatesScreen({ mode }: { mode: RatesMode }) {
             ? 'Clear a filter to see more.'
             : canEdit
               ? 'Add a rate or upload the Excel template to get started.'
-              : 'The auditor has not entered any rates yet.'
+              : 'The auditor team has not entered any rates yet.'
         }
         rowClassName={(r) => (r.status === 'APPROVED' ? 'bg-gray-50/60' : undefined)}
       />
@@ -874,17 +876,17 @@ export function RatesScreen({ mode }: { mode: RatesMode }) {
         key={reasonFor ? `${reasonFor.kind}-${reasonFor.rate.id}` : 'none'}
         open={reasonFor !== null}
         onOpenChange={(o) => !o && setReasonFor(null)}
-        title={reasonFor?.kind === 'unlock' ? 'Unlock this rate?' : 'Send back to the auditor?'}
+        title={reasonFor?.kind === 'unlock' ? 'Unlock this rate?' : 'Send back to the auditor team?'}
         description={reasonFor ? rowTitle(reasonFor.rate) : undefined}
         notice={
           reasonFor?.kind === 'unlock' ? (
             <>
-              The auditor will be able to edit it again. The approved amount{' '}
+              The auditors and the Auditor Admin will be able to edit it again. The approved amount{' '}
               <strong>{formatPaise(reasonFor.rate.approvedPaise)}</strong> stays in force for costs and payment reports
               until a new amount is approved.
             </>
           ) : reasonFor ? (
-            <>The rate returns to Draft so the auditor can correct it and submit again.</>
+            <>The rate returns to Draft so the auditors or the Auditor Admin can correct it and submit again.</>
           ) : undefined
         }
         confirmLabel={reasonFor?.kind === 'unlock' ? 'Unlock rate' : 'Send back'}

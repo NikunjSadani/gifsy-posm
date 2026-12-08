@@ -35,6 +35,13 @@ describe('vendorScope', () => {
     expect(vendorScope(mk({ role: 'GIFSY_ADMIN' }))).toBeNull();
   });
 
+  it('AUDITOR_ADMIN is tenant-wide like CLIENT_ADMIN: pinned to its tenant, never platform-wide, never vendor-confined', () => {
+    const lead = mk({ role: 'AUDITOR_ADMIN', clientId: 'c7', vendorId: undefined });
+    expect(platformWide(lead)).toBe(false);
+    expect(tenantScope(lead)).toBe('c7');
+    expect(vendorScope(lead)).toBeNull();
+  });
+
   it('never leaks another vendor: a VENDOR_HO with vendorId v2 does not scope to v1', () => {
     expect(vendorScope(mk({ role: 'VENDOR_HO', vendorId: 'v2' }))).not.toBe('v1');
   });

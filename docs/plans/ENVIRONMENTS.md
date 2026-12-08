@@ -224,6 +224,19 @@ if the API is made IAM-only, the frontend SA has `roles/run.invoker` on it.
 
 ## Status log (serving SHAs — keep current on every deploy/cutover)
 
+- **2026-12-08 (cutover)** — **prod cut over to `e531c11`** (`main == develop == prod`). Batches since
+  `dd2915d`: report toggle/sort/Beat-Address-Pincode/install popup, nearby 25/50 km + stage pins, My Work
+  tints/collapse, sort every column + row paging, Recce/Installation Done By + photos-first order,
+  case-insensitive outlet codes, element costs + rate approval + payment reports + user-activity tab
+  (plan: `ELEMENT-COST-PAYMENTS-PLAN.md`), global `Cache-Control: private, no-store`. Pre-checks: read-only
+  prod query found 0 case-only duplicate outlet codes (prod had 0 sites). Backup `opshub-db` id
+  `1796705269281`. Terraform prod applied (5 add / 3 change / 0 destroy: proxy shared secret, api 1 GiB +
+  `BULK_WORKER_JOB`, bucket lifecycle re-order — client photos never deleted). All pending migrations
+  applied by `posm-migrate-prod-lpslh` (succeeded). `deploy-prod` run `47991163202` = success. Verified:
+  `posm-api-prod` `00015-scf` + `posm-frontend-prod` `00014-wps` serve `e531c11`@100%, bulk worker +
+  migrate job on `e531c11`, api `/health` ok, `kwalityvisibility.gifsy.in/version` = `e531c11`, new
+  payments route answers 401 with `private, no-store`.
+
 - **2026-11-09 (cutover)** — **prod cut over to `dd2915d`** (`main == develop == prod`). Funnel
   All/App/Manual toggle, ASM rejection final for the APP flow (manual unaffected), HO reject of an
   auditor element change = remarks + terminal, recce↔install distance pill, catalogue detail, PPT cap 20,

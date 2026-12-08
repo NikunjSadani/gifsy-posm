@@ -28,10 +28,11 @@ export const USER_ACTIVITY_ACTIONS = [
 ] as const;
 export type UserActivityAction = (typeof USER_ACTIVITY_ACTIONS)[number];
 
-/** Roles whose grant / removal is flagged `sensitive` (owner: auditor + tenant admin). */
-export const SENSITIVE_ROLES: readonly string[] = ['AUDITOR', 'CLIENT_ADMIN'];
+/** Roles whose grant / removal is flagged `sensitive` (owner: auditor + tenant admin; auditor admin
+ *  added by the multi-auditor plan §5 — it runs payments). */
+export const SENSITIVE_ROLES: readonly string[] = ['AUDITOR', 'AUDITOR_ADMIN', 'CLIENT_ADMIN'];
 /** A PASSWORD RESET of one of these accounts is flagged `sensitive` too (owner D-B, 2026-12-05). */
-export const SENSITIVE_RESET_ROLES: readonly string[] = ['AUDITOR', 'CLIENT_ADMIN', 'GIFSY_ADMIN'];
+export const SENSITIVE_RESET_ROLES: readonly string[] = ['AUDITOR', 'AUDITOR_ADMIN', 'CLIENT_ADMIN', 'GIFSY_ADMIN'];
 
 /** The raw AuditLog shape this module reads. */
 export interface ActivityLogRow {
@@ -75,8 +76,8 @@ export interface UserActivityItem {
   targetEmail: string | null;
   summary: string;
   changes: ActivityChange[];
-  /** A role change INTO or OUT OF AUDITOR / CLIENT_ADMIN (or a user created in one), or a password
-   *  reset of an AUDITOR / CLIENT_ADMIN / GIFSY_ADMIN account. */
+  /** A role change INTO or OUT OF AUDITOR / AUDITOR_ADMIN / CLIENT_ADMIN (or a user created in one),
+   *  or a password reset of an AUDITOR / AUDITOR_ADMIN / CLIENT_ADMIN / GIFSY_ADMIN account. */
   sensitive: boolean;
   /** 'BULK_UPLOAD' when the change came from the users Excel upload, else null. */
   source: string | null;

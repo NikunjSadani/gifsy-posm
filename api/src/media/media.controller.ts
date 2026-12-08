@@ -51,7 +51,9 @@ interface Caption {
  * tenant-viewable, and admin/ASM/auditor/GIFSY are not vendor-confined. Unchanged here.
  */
 @Controller('media')
-@Roles('GIFSY_ADMIN', 'CLIENT_ADMIN', 'ASM', 'AUDITOR', 'VENDOR_HO', 'VENDOR_FIELD')
+// Class floor = who may VIEW (the `view` route). AUDITOR_ADMIN views photos in its read-only queues
+// (multi-auditor plan §5); it is deliberately NOT on the capture `upload` route below.
+@Roles('GIFSY_ADMIN', 'CLIENT_ADMIN', 'ASM', 'AUDITOR', 'AUDITOR_ADMIN', 'VENDOR_HO', 'VENDOR_FIELD')
 export class MediaController {
   private readonly logger = new Logger(MediaController.name);
 

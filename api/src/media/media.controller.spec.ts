@@ -1,5 +1,7 @@
-import { BadRequestException, NotFoundException, ServiceUnavailableException, StreamableFile } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, NotFoundException, ServiceUnavailableException, StreamableFile } from '@nestjs/common';
 import { HEADERS_METADATA } from '@nestjs/common/constants';
+import { Reflector } from '@nestjs/core';
+import { RolesGuard } from '../common/guards/roles.guard';
 import { Jimp, defaultFormats } from 'jimp';
 import { MediaController, MEDIA_RETRY_AFTER_SECONDS, formatIst } from './media.controller';
 import { MediaRenderBusyError, MediaVariantService } from './media-variant.service';
@@ -460,6 +462,29 @@ describe('MediaController', () => {
       const t = setup();
       await expect(t.controller.view(USER, KEY, 'thumb')).rejects.toBeInstanceOf(NotFoundException);
     });
+  });
+});
+
+describe('MediaController @Roles — AUDITOR_ADMIN (multi-auditor plan §5)', () => {
+  const guard = new RolesGuard(new Reflector());
+  const proto = MediaController.prototype as unknown as Record<string, unknown>;
+  const ctx = (role: string, h: string) =>
+    ({ getHandler: () => proto[h], getClass: () => MediaController, switchToHttp: () => ({ getRequest: () => ({ user: { role } }) }) }) as never;
+
+  it('AUDITOR_ADMIN may VIEW photos (read-only queues) but never UPLOAD capture media', () => {
+    expect(guard.canActivate(ctx('AUDITOR_ADMIN', 'view'))).toBe(true);
+    expect(guard.canActivate(ctx('AUDITOR', 'view'))).toBe(true);
+    expect(() => guard.canActivate(ctx('AUDITOR_ADMIN', 'upload'))).toThrow(ForbiddenException);
+    expect(guard.canActivate(ctx('AUDITOR', 'upload'))).toBe(true); // unchanged
+  });
+
+  it('an AUDITOR_ADMIN view is tenant-pinned (cross-tenant → 404) and served in its own tenant', async () => {
+    const t = setup();
+    t.objects.set(KEY, { bytes: await makePng(), contentType: 'image/png' });
+    t.setRecce(RECCE_ROW());
+    const lead: JwtPayload = { sub: 'aa1', role: 'AUDITOR_ADMIN', clientId: 'c1', phone: '', name: 'Lead' };
+    expect(sniffImageMime(await streamToBuffer(await t.controller.view(lead, KEY)))).toBe('image/png');
+    await expect(t.controller.view({ ...lead, clientId: 'c2' }, KEY)).rejects.toBeInstanceOf(NotFoundException);
   });
 });
 

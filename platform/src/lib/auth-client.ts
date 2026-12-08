@@ -29,6 +29,8 @@ export interface StoredUser {
   name: string;
   role: string;
   phone: string;
+  /** A Gifsy operator working inside a tenant (assume-tenant). Absent = platform view for GIFSY_ADMIN. */
+  assumed?: boolean;
 }
 
 export function getStoredUser(): StoredUser | null {
@@ -55,12 +57,14 @@ export function isAuthenticated(): boolean {
  * Which backend roles each portal admits. Used by the role-aware route guard so a role can't
  * load another portal. Keep in sync with the backend UserRole enum + proxy ROLE_ROUTES.
  *
- * POSM roles: GIFSY_ADMIN, CLIENT_ADMIN, ASM, AUDITOR, VENDOR_HO, VENDOR_FIELD.
+ * POSM roles: GIFSY_ADMIN, CLIENT_ADMIN, ASM, AUDITOR, AUDITOR_ADMIN, VENDOR_HO, VENDOR_FIELD.
  */
-export const PORTAL_ROLES: Record<'admin' | 'review' | 'audit' | 'vendor' | 'field', string[]> = {
+export const PORTAL_ROLES: Record<'admin' | 'review' | 'audit' | 'auditorAdmin' | 'vendor' | 'field', string[]> = {
   admin: ['GIFSY_ADMIN', 'CLIENT_ADMIN'],
   review: ['ASM', 'CLIENT_ADMIN', 'GIFSY_ADMIN'],
   audit: ['AUDITOR', 'CLIENT_ADMIN', 'GIFSY_ADMIN'],
+  // The auditing-agency lead (multi-auditor plan §5): team snapshot, read-only queues, rates, payments.
+  auditorAdmin: ['AUDITOR_ADMIN'],
   vendor: ['VENDOR_HO'],
   field: ['VENDOR_FIELD'],
 };
@@ -71,6 +75,7 @@ export function getRoleHome(role?: string | null): string {
   if (PORTAL_ROLES.admin.includes(role)) return '/admin/analytics';
   if (PORTAL_ROLES.review.includes(role)) return '/review';
   if (PORTAL_ROLES.audit.includes(role)) return '/audit';
+  if (PORTAL_ROLES.auditorAdmin.includes(role)) return '/auditor-admin';
   if (PORTAL_ROLES.vendor.includes(role)) return '/vendor';
   if (PORTAL_ROLES.field.includes(role)) return '/field';
   return '/auth/login';

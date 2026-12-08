@@ -9,6 +9,9 @@ import { readPosmCaptureConfig } from '../capture-integrity/posm-config.helper';
 import { ListHoQueueDto } from './dto/list-ho-queue.dto';
 import { HoRejectDto } from './dto/ho-reject.dto';
 import { HoReclassifyRejectDto } from './dto/ho-reclassify-reject.dto';
+import {
+  AuditAssignmentService, REQUEST_TX_OPTIONS, busyOr,
+} from '../audit-assignment/audit-assignment.service';
 
 /** JSON-safe snapshot for AuditLog. */
 const toJson = (v: unknown): Prisma.InputJsonValue =>
@@ -65,7 +68,10 @@ export interface MediaRef {
  */
 @Injectable()
 export class HoReviewService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly assignment: AuditAssignmentService,
+  ) {}
 
   /** Tenant confinement for the caller (undefined only for an un-assumed GIFSY_ADMIN). */
   private installWhere(user: JwtPayload): Prisma.InstallationWhereInput {
@@ -284,6 +290,8 @@ export class HoReviewService {
       }
     }
 
+    // Short request path (multi-auditor finding 1): explicit tx timeout; a busy assignment lock or a
+    // tx timeout becomes a clean retry 503 (the whole approval rolls back), never a 500.
     return this.prisma.$transaction(async (tx) => {
       // FIX 1: status-guarded flip FIRST (lost race → 409), now also pinning status=SUBMITTED so a
       // reclassify can never commit onto an installation that was audited in the meantime.
@@ -333,7 +341,12 @@ export class HoReviewService {
         },
         'INSTALLATION_RECLASSIFY',
       );
+      // Multi-auditor rule 7 (MULTI-AUDITOR-PLAN §4.4): the re-check goes back to the auditor who
+      // proposed the change if still an active AUDITOR, else it is assigned like new work — in THIS tx.
+      await this.assignment.assignRecheck(tx, inst.clientId, id, user.sub);
       return updated;
+    }, REQUEST_TX_OPTIONS).catch((e: unknown) => {
+      throw busyOr(e);
     });
   }
 
@@ -446,6 +459,7 @@ export class HoReviewService {
       where: { id, status: 'SUBMITTED', ...(scope !== undefined ? { clientId: scope } : {}) },
       select: {
         id: true,
+        clientId: true, // the tenant the re-check is assigned within (multi-auditor rule 7)
         status: true,
         reclassifyStatus: true,
         hoReviewStatus: true, // audit-row oldValues on a (terminal) reclassify reject

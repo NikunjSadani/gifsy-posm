@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -14,6 +15,10 @@ import { isReclassifyRejectedFinal } from '../common/reclassify-rejected';
 import { ListInstallQueueDto } from './dto/list-install-queue.dto';
 import { RejectInstallationDto } from './dto/reject-installation.dto';
 import { ReclassifyInstallationDto } from './dto/reclassify-installation.dto';
+import { MOVED_TO_ANOTHER_AUDITOR } from '../audit-assignment/audit-assignment.service';
+
+/** Roles that may approve / reject / reclassify (AUDITOR_ADMIN is read-only on the queue). */
+const AUDIT_WRITE_ROLES: ReadonlySet<string> = new Set(['AUDITOR', 'CLIENT_ADMIN', 'GIFSY_ADMIN']);
 
 /** JSON-safe snapshot for AuditLog. */
 const toJson = (v: unknown): Prisma.InputJsonValue =>
@@ -26,6 +31,8 @@ const toJson = (v: unknown): Prisma.InputJsonValue =>
 const INSTALL_INCLUDE = {
   site: { select: { id: true, code: true, name: true, town: true, lat: true, lng: true } },
   submittedBy: { select: { id: true, name: true } },
+  // Multi-auditor: who owns this item in the queue (null = waiting with no auditor).
+  assignedAuditor: { select: { id: true, name: true } },
   recce: {
     select: {
       id: true,
@@ -94,6 +101,14 @@ export class AuditReviewService {
       ...this.installWhere(user),
       status: 'SUBMITTED',
     };
+    // Multi-auditor (§4.5): an AUDITOR sees ONLY the items assigned to them (any query filter is
+    // ignored). HO / operator / Auditor Admin see all, optionally narrowed to one auditor or to the
+    // items waiting with no auditor (`unassigned`).
+    if (user.role === 'AUDITOR') {
+      where.assignedAuditorId = user.sub;
+    } else if (q.assignedAuditorId) {
+      where.assignedAuditorId = q.assignedAuditorId === 'unassigned' ? null : q.assignedAuditorId;
+    }
     const siteFilter: Prisma.SiteWhereInput = {};
     if (q.siteCode) siteFilter.code = { contains: q.siteCode, mode: 'insensitive' };
     if (q.town) siteFilter.town = { contains: q.town, mode: 'insensitive' };
@@ -161,6 +176,10 @@ export class AuditReviewService {
         lng: this.dec(inst.site.lng),
       },
       submittedBy: inst.submittedBy,
+      // Multi-auditor: the auditor who owns this item now ({id, name}) or null (no auditor), and when
+      // it was (last) given to them.
+      assignedAuditor: inst.assignedAuditor ?? null,
+      assignedAt: inst.assignedAt ?? null,
       capturedAt: inst.capturedAt,
       receivedAt: inst.receivedAt,
       recceGeo: {
@@ -197,8 +216,10 @@ export class AuditReviewService {
 
   /** Installation SUBMITTED → AUDIT_APPROVED. Stamps auditedById + auditedAt. */
   async approve(user: JwtPayload, id: string) {
+    this.assertCanAudit(user);
     const inst = await this.loadForMutation(user, id);
     this.assertSubmitted(inst.status);
+    this.assertAssignedToCaller(user, inst.assignedAuditorId);
     this.assertNoPendingReclassify(inst.reclassifyStatus);
 
     // The state transition AND its append-only audit row must commit together — a settled
@@ -215,7 +236,8 @@ export class AuditReviewService {
           // FIX 1: also guard on reclassifyStatus — a pending reclassification must be resolved by
           // install-HO before the audit can settle, so a row with one awaiting review matches 0 rows
           // here (P2025 → 409) even if a reclassify was proposed between the load and this write.
-          where: { id, status: 'SUBMITTED', reclassifyStatus: { not: 'PENDING' } },
+          // Multi-auditor: an AUDITOR's write also pins assignedAuditorId = me (moved → 0 rows → 409).
+          where: this.auditGuard(user, id),
           data: {
             status: 'AUDIT_APPROVED',
             auditedById: user.sub,
@@ -224,7 +246,7 @@ export class AuditReviewService {
             rejectionReason: null,
           },
         })
-        .catch((e) => this.conflictOnLostRace(e));
+        .catch((e) => this.lostRace(tx, user, id, e, () => this.conflictOnLostRace(e)));
 
       await this.audit(tx, user, 'APPROVE', id, { status: inst.status }, { status: 'AUDIT_APPROVED' });
       return updated;
@@ -233,8 +255,10 @@ export class AuditReviewService {
 
   /** Installation SUBMITTED → AUDIT_REJECTED with a required reason code (+ optional note). */
   async reject(user: JwtPayload, id: string, dto: RejectInstallationDto) {
+    this.assertCanAudit(user);
     const inst = await this.loadForMutation(user, id);
     this.assertSubmitted(inst.status);
+    this.assertAssignedToCaller(user, inst.assignedAuditorId);
     this.assertNoPendingReclassify(inst.reclassifyStatus);
 
     // A2: same status-guarded write as approve, wrapped with its audit row in one $transaction so
@@ -246,8 +270,8 @@ export class AuditReviewService {
       const updated = await tx.installation
         .update({
           // FIX 1: guard on reclassifyStatus too (see approve) — a pending reclassification blocks the
-          // audit from settling (P2025 → 409) even under a load→write race.
-          where: { id, status: 'SUBMITTED', reclassifyStatus: { not: 'PENDING' } },
+          // audit from settling (P2025 → 409) even under a load→write race. AUDITOR: + own item only.
+          where: this.auditGuard(user, id),
           data: {
             status: 'AUDIT_REJECTED',
             auditedById: user.sub,
@@ -259,7 +283,7 @@ export class AuditReviewService {
             hoReviewStatus: 'PENDING',
           },
         })
-        .catch((e) => this.conflictOnLostRace(e));
+        .catch((e) => this.lostRace(tx, user, id, e, () => this.conflictOnLostRace(e)));
 
       await this.audit(
         tx,
@@ -302,6 +326,7 @@ export class AuditReviewService {
    * approve/reject.
    */
   async proposeReclassify(user: JwtPayload, id: string, dto: ReclassifyInstallationDto) {
+    this.assertCanAudit(user);
     const scope = tenantScope(user);
     const inst = await this.prisma.installation.findFirst({
       where: { id, ...(scope !== undefined ? { clientId: scope } : {}) },
@@ -310,6 +335,7 @@ export class AuditReviewService {
         clientId: true,
         status: true,
         reclassifyStatus: true,
+        assignedAuditorId: true,
         site: { select: { gsbAllowed: true } },
         posms: { select: { id: true, reccePosm: { select: { slotNo: true, posmTypeId: true } } } },
       },
@@ -318,6 +344,7 @@ export class AuditReviewService {
 
     // Only a live audit (SUBMITTED) may be reclassified, and only once at a time.
     this.assertSubmitted(inst.status);
+    this.assertAssignedToCaller(user, inst.assignedAuditorId);
     if (inst.reclassifyStatus === 'PENDING') {
       throw new ConflictException(
         'A reclassification is already awaiting HO review for this installation.',
@@ -369,10 +396,10 @@ export class AuditReviewService {
     return this.prisma.$transaction(async (tx) => {
       const updated = await tx.installation
         .update({
-          where: { id, status: 'SUBMITTED', reclassifyStatus: { not: 'PENDING' } },
+          where: this.auditGuard(user, id),
           data: { reclassifyStatus: 'PENDING', reclassifyProposedById: user.sub },
         })
-        .catch((e) => this.conflictOnReclassifyRace(e));
+        .catch((e) => this.lostRace(tx, user, id, e, () => this.conflictOnReclassifyRace(e)));
 
       for (const t of targets) {
         await tx.installPosm.update({
@@ -404,10 +431,72 @@ export class AuditReviewService {
     const scope = tenantScope(user);
     const inst = await this.prisma.installation.findFirst({
       where: { id, ...(scope !== undefined ? { clientId: scope } : {}) },
-      select: { id: true, status: true, reclassifyStatus: true },
+      select: { id: true, status: true, reclassifyStatus: true, assignedAuditorId: true },
     });
     if (!inst) throw new NotFoundException('Installation not found');
     return inst;
+  }
+
+  /**
+   * Who may settle / reclassify: AUDITOR (own items), CLIENT_ADMIN and GIFSY_ADMIN (any item). The
+   * AUDITOR_ADMIN is READ-ONLY on queues (owner decision 9) — re-checked here because the controller's
+   * @Roles is not the only gate (GIFSY_ADMIN passes every @Roles; a direct service call has none).
+   */
+  private assertCanAudit(user: JwtPayload): void {
+    if (user.role === 'AUDITOR_ADMIN') {
+      throw new ForbiddenException(
+        'The Auditor Admin can view audit queues but cannot approve, reject or change elements.',
+      );
+    }
+    if (!AUDIT_WRITE_ROLES.has(user.role)) {
+      throw new ForbiddenException('Your role cannot audit installations.');
+    }
+  }
+
+  /** An AUDITOR may only act on an item assigned to them (moved / unassigned → 409 "moved"). */
+  private assertAssignedToCaller(user: JwtPayload, assignedAuditorId: string | null | undefined): void {
+    if (user.role === 'AUDITOR' && assignedAuditorId !== user.sub) {
+      throw new ConflictException(MOVED_TO_ANOTHER_AUDITOR);
+    }
+  }
+
+  /**
+   * The guarded single-row write predicate shared by approve / reject / reclassify: still SUBMITTED,
+   * no reclassify awaiting HO, and — for an AUDITOR — still assigned to them. CLIENT_ADMIN and
+   * GIFSY_ADMIN may act on any item (unchanged).
+   */
+  private auditGuard(user: JwtPayload, id: string): Prisma.InstallationWhereUniqueInput {
+    return {
+      id,
+      status: 'SUBMITTED',
+      reclassifyStatus: { not: 'PENDING' },
+      ...(user.role === 'AUDITOR' ? { assignedAuditorId: user.sub } : {}),
+    };
+  }
+
+  /**
+   * A guarded write missed (P2025). For an AUDITOR, re-read the row: if it is now assigned to someone
+   * else the honest answer is "moved to another auditor"; otherwise fall back to the existing
+   * lost-race 409. Never silent; never writes.
+   */
+  private async lostRace(
+    tx: Prisma.TransactionClient,
+    user: JwtPayload,
+    id: string,
+    e: unknown,
+    fallback: () => never,
+  ): Promise<never> {
+    if (
+      user.role === 'AUDITOR' &&
+      e instanceof Prisma.PrismaClientKnownRequestError &&
+      e.code === 'P2025'
+    ) {
+      const now = await tx.installation.findFirst({ where: { id }, select: { assignedAuditorId: true } });
+      if (now && now.assignedAuditorId !== user.sub) {
+        throw new ConflictException(MOVED_TO_ANOTHER_AUDITOR);
+      }
+    }
+    return fallback();
   }
 
   /** Only a SUBMITTED installation may be audited. */

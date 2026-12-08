@@ -226,8 +226,9 @@ export function runFingerprint(lines: readonly PaymentRunLine[]): string {
  * either waits for the lock and then finds those elements already paid (→ 409 total mismatch), or hits
  * the unique index (→ clean 409); nothing partial is ever saved.
  *
- * Roles: generate / preview are AUDITOR-ONLY (D4) — re-checked here because GIFSY_ADMIN passes every
- * @Roles check. Summary / history / download: AUDITOR + HO. All tenant-pinned; un-assumed GIFSY → 400.
+ * Roles (multi-auditor plan, owner rule 11): generate / preview are AUDITOR_ADMIN-ONLY — re-checked here
+ * because GIFSY_ADMIN passes every @Roles check. Summary / history / download: AUDITOR_ADMIN + HO (the
+ * controller's @Roles). A plain AUDITOR has no payments access. All tenant-pinned; un-assumed GIFSY → 400.
  */
 @Injectable()
 export class PaymentsService {
@@ -238,9 +239,9 @@ export class PaymentsService {
     return user.clientId;
   }
 
-  private assertAuditor(user: JwtPayload): void {
-    if (user.role !== 'AUDITOR') {
-      throw new ForbiddenException('Only an auditor can preview or generate payment reports.');
+  private assertAuditorAdmin(user: JwtPayload): void {
+    if (user.role !== 'AUDITOR_ADMIN') {
+      throw new ForbiddenException('Only an Auditor Admin can preview or generate payment reports.');
     }
   }
 
@@ -418,11 +419,11 @@ export class PaymentsService {
     return { lines, totalPaise, problems };
   }
 
-  // ── Preview / generate (AUDITOR) ─────────────────────────────────────────────
+  // ── Preview / generate (AUDITOR_ADMIN) ───────────────────────────────────────
 
   /** POST /payments/preview — what a report would contain RIGHT NOW. No writes. */
   async preview(user: JwtPayload, vendorIds: string[] | undefined): Promise<PaymentPreviewDto> {
-    this.assertAuditor(user);
+    this.assertAuditorAdmin(user);
     const clientId = this.tenant(user);
     const scope = await this.resolveVendorScope(clientId, vendorIds);
     const run = await this.scan(this.prisma, clientId, scope);
@@ -502,7 +503,7 @@ export class PaymentsService {
       previewToken: string;
     },
   ): Promise<{ report: PaymentReportDto }> {
-    this.assertAuditor(user);
+    this.assertAuditorAdmin(user);
     const clientId = this.tenant(user);
     const scope = await this.resolveVendorScope(clientId, dto.vendorIds);
     if (!Number.isSafeInteger(dto.confirmTotalPaise) || dto.confirmTotalPaise < 0) {
@@ -632,7 +633,7 @@ export class PaymentsService {
     return { report };
   }
 
-  // ── History / download / summary (AUDITOR + HO) ───────────────────────────────
+  // ── History / download / summary (AUDITOR_ADMIN + HO) ────────────────────────────
 
   private async reportDtos(clientId: string, extra: Prisma.PaymentReportWhereInput = {}): Promise<PaymentReportDto[]> {
     const reports = await this.prisma.paymentReport.findMany({

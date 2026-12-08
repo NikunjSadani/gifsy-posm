@@ -31,7 +31,7 @@ function makeDb() {
     ] as Row[],
     sites: [{ clientId: 'c1', vendorId: 'v1', state: 'Maharashtra' }] as Row[],
     installs: [] as Row[],
-    users: { a1: { name: 'Audi', role: 'AUDITOR' }, h1: { name: 'Hoa', role: 'CLIENT_ADMIN' }, g1: { name: 'Op', role: 'GIFSY_ADMIN' } } as Record<string, Row>,
+    users: { a1: { name: 'Audi', role: 'AUDITOR' }, aa1: { name: 'Lead', role: 'AUDITOR_ADMIN' }, h1: { name: 'Hoa', role: 'CLIENT_ADMIN' }, g1: { name: 'Op', role: 'GIFSY_ADMIN' } } as Record<string, Row>,
     rates: [] as Row[],
     events: [] as Row[],
     audit: [] as Row[],
@@ -150,6 +150,8 @@ function makeDb() {
 
 const auditor: JwtPayload = { sub: 'a1', role: 'AUDITOR', clientId: 'c1', name: 'Audi' };
 const ho: JwtPayload = { sub: 'h1', role: 'CLIENT_ADMIN', clientId: 'c1', name: 'Hoa' };
+/** Auditing-agency lead (multi-auditor plan, owner rule 10): enters rates like an AUDITOR; never approves. */
+const lead: JwtPayload = { sub: 'aa1', role: 'AUDITOR_ADMIN', clientId: 'c1', name: 'Lead' };
 const gifsy: JwtPayload = { sub: 'g1', role: 'GIFSY_ADMIN', clientId: 'c1', name: 'Op', assumed: true };
 const gifsyUnassumed: JwtPayload = { sub: 'g1', role: 'GIFSY_ADMIN', clientId: 'gifsy', name: 'Op' };
 const otherTenantHo: JwtPayload = { sub: 'h2', role: 'CLIENT_ADMIN', clientId: 'c2', name: 'X' };
@@ -284,7 +286,28 @@ describe('ElementRatesService — validation + normalisation', () => {
 });
 
 describe('ElementRatesService — roles + tenancy', () => {
-  it('only an AUDITOR enters/submits/uploads (CLIENT_ADMIN and even GIFSY_ADMIN → 403)', async () => {
+  it('AUDITOR_ADMIN enters / edits / submits like an auditor (owner rule 10), but can never approve / send back / unlock', async () => {
+    const { svc } = makeDb();
+    const { rate } = await svc.upsertDraft(lead, put());
+    expect(rate.status).toBe('DRAFT');
+    const edited = await svc.upsertDraft(lead, put({ amount: 13 }));
+    expect(edited.rate.draftPaise).toBe(1300);
+    const sub = await svc.submit(lead, rate.id);
+    expect(sub.rate.status).toBe('SUBMITTED');
+    await expect(svc.approve(lead, rate.id, 1300)).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(svc.bulkApprove(lead, [{ id: rate.id, expectedDraftPaise: 1300 }])).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(svc.sendBack(lead, rate.id, 'x')).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(svc.unlock(lead, rate.id, 'x')).rejects.toBeInstanceOf(ForbiddenException);
+    // HO then approves the Auditor Admin's rate as usual; bulk submit is open to the lead too.
+    expect((await svc.approve(ho, rate.id, 1300)).rate.status).toBe('APPROVED');
+    expect((await svc.list(lead, {})).rates).toHaveLength(1);
+    const r = await svc.bulkSubmit(lead, ['missing']);
+    expect(r.failed).toHaveLength(1); // passes the role check; the unknown id is reported, not skipped
+    // Upload passes the role check too (a missing file is a 400, not a 403).
+    await expect(svc.upload(lead, undefined)).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('only an AUDITOR / AUDITOR_ADMIN enters/submits/uploads (CLIENT_ADMIN and even GIFSY_ADMIN → 403)', async () => {
     const { svc } = makeDb();
     for (const u of [ho, gifsy]) {
       await expect(svc.upsertDraft(u, put())).rejects.toBeInstanceOf(ForbiddenException);
@@ -315,7 +338,7 @@ describe('ElementRatesService — roles + tenancy', () => {
     await expect(svc.list(gifsyUnassumed, {})).rejects.toBeInstanceOf(BadRequestException);
   });
 
-  it('controller @Roles: VENDOR_HO / VENDOR_FIELD / ASM are 403 on every route', () => {
+  it('controller @Roles: VENDOR_HO / VENDOR_FIELD / ASM are 403 on every route; AUDITOR_ADMIN = auditor routes + reads, never HO routes', () => {
     const reflector = new Reflector();
     const guard = new RolesGuard(reflector);
     const proto = ElementRatesController.prototype as unknown as Record<string, unknown>;
@@ -332,10 +355,19 @@ describe('ElementRatesService — roles + tenancy', () => {
     }
     const auditorOnly = ['template', 'upsert', 'upload', 'bulkSubmit', 'submit'];
     const hoOnly = ['bulkApprove', 'approve', 'sendBack', 'unlock'];
-    for (const h of auditorOnly) expect(() => guard.canActivate(ctx('CLIENT_ADMIN', h))).toThrow(ForbiddenException);
-    for (const h of hoOnly) expect(() => guard.canActivate(ctx('AUDITOR', h))).toThrow(ForbiddenException);
+    for (const h of auditorOnly) {
+      expect(() => guard.canActivate(ctx('CLIENT_ADMIN', h))).toThrow(ForbiddenException);
+      expect(guard.canActivate(ctx('AUDITOR', h))).toBe(true);
+      expect(guard.canActivate(ctx('AUDITOR_ADMIN', h))).toBe(true);
+    }
+    for (const h of hoOnly) {
+      expect(() => guard.canActivate(ctx('AUDITOR', h))).toThrow(ForbiddenException);
+      expect(() => guard.canActivate(ctx('AUDITOR_ADMIN', h))).toThrow(ForbiddenException);
+      expect(guard.canActivate(ctx('CLIENT_ADMIN', h))).toBe(true);
+    }
     for (const h of ['list', 'history', 'vendors']) {
       expect(guard.canActivate(ctx('AUDITOR', h))).toBe(true);
+      expect(guard.canActivate(ctx('AUDITOR_ADMIN', h))).toBe(true);
       expect(guard.canActivate(ctx('CLIENT_ADMIN', h))).toBe(true);
     }
   });

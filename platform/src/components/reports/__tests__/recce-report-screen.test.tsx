@@ -22,6 +22,12 @@ vi.mock('@/lib/admin/api', () => ({
   vendorsApi: { list: (...a: unknown[]) => vendorsList(...a) },
 }));
 
+// The Auditor Admin's vendor filter reads the rates vendor list instead (the master is HO-only).
+const fetchVendorOptions = vi.fn();
+vi.mock('@/lib/element-rates/api', () => ({
+  fetchVendorOptions: (...a: unknown[]) => fetchVendorOptions(...a),
+}));
+
 vi.mock('react-hot-toast', () => ({ default: { success: vi.fn(), error: vi.fn() } }));
 
 import { RecceReportScreen } from '../recce-report-screen';
@@ -63,6 +69,32 @@ describe('RecceReportScreen (shared, role-agnostic)', () => {
     // The admin-only vendors-master endpoint is never called.
     await waitFor(() => expect(fetchOutletReport).toHaveBeenCalled());
     expect(vendorsList).not.toHaveBeenCalled();
+  });
+
+  it('Auditor Admin mount (vendorSource="rates") fills the vendor filter from /element-rates/vendors', async () => {
+    fetchVendorOptions.mockResolvedValue({ success: true, data: [{ id: 'v1', code: 'VEN1', name: 'Acme' }] });
+    render(<RecceReportScreen vendorSource="rates" />);
+    expect(await screen.findByRole('option', { name: 'Acme' })).toBeInTheDocument();
+    expect(vendorsList).not.toHaveBeenCalled();
+  });
+
+  it('every filter has an accessible label', async () => {
+    render(<RecceReportScreen />);
+    for (const name of ['Outlet code', 'Town', 'Region', 'State']) {
+      expect(screen.getByLabelText(name)).toHaveProperty('tagName', 'INPUT');
+    }
+    expect(screen.getByLabelText('Vendor')).toHaveProperty('tagName', 'SELECT');
+    await waitFor(() => expect(fetchOutletReport).toHaveBeenCalled());
+  });
+
+  it.each([
+    ['HO (vendors master)', undefined],
+    ['Auditor Admin (rates vendors)', 'rates' as const],
+  ])('%s: a failed vendor list says "Couldn\'t load vendors" (not a silent "All vendors" only)', async (_label, source) => {
+    vendorsList.mockResolvedValue({ success: false, error: 'boom', status: 500 });
+    fetchVendorOptions.mockResolvedValue({ success: false, error: 'boom', status: 500 });
+    render(<RecceReportScreen vendorSource={source} />);
+    expect(await screen.findByText(/Couldn't load vendors/)).toBeInTheDocument();
   });
 });
 

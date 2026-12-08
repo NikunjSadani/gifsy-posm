@@ -66,6 +66,12 @@ describe('POSM role homes', () => {
   it('has the POSM role set', () => {
     expect(PORTAL_ROLES.vendor).toContain('VENDOR_HO');
   });
+  it('lands the Auditor Admin on /auditor-admin, and keeps them out of the auditor + HO portals', () => {
+    expect(getRoleHome('AUDITOR_ADMIN')).toBe('/auditor-admin');
+    expect(PORTAL_ROLES.auditorAdmin).toEqual(['AUDITOR_ADMIN']);
+    expect(PORTAL_ROLES.audit).not.toContain('AUDITOR_ADMIN');
+    expect(PORTAL_ROLES.admin).not.toContain('AUDITOR_ADMIN');
+  });
 });
 
 describe('cn class merge', () => {

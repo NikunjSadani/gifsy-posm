@@ -110,14 +110,26 @@ export function BulkActionPanel({
   };
 
   const summary = result ? summarizeUpload(result) : null;
+  // A row can be saved AND listed in the error file (users upload: a role change is ignored — "use Edit
+  // user" — while the row's other fields save), so processed + flagged may exceed the total. Then the
+  // copy must not read as "N of M processed — K rejected" (which implies they add up).
+  const overlap = !!summary && summary.successCount + summary.errorCount > summary.rowCount;
+  const rowsWord = (n: number) => `${n} ${n === 1 ? 'row' : 'rows'}`;
   // A neutral processed/rejected headline that reads correctly for both import and deactivate.
   const headline = summary
-    ? summary.tone === 'success'
-      ? `All ${summary.rowCount} ${summary.rowCount === 1 ? 'row' : 'rows'} processed.`
-      : summary.tone === 'error'
-        ? `No rows processed — all ${summary.rowCount} rejected.`
-        : `${summary.successCount} of ${summary.rowCount} processed — ${summary.errorCount} rejected.`
+    ? overlap
+      ? `${summary.successCount} of ${rowsWord(summary.rowCount)} saved — ${summary.errorCount} listed in the error file.`
+      : summary.tone === 'success'
+        ? `All ${rowsWord(summary.rowCount)} processed.`
+        : summary.tone === 'error'
+          ? `No rows processed — all ${summary.rowCount} rejected.`
+          : `${summary.successCount} of ${summary.rowCount} processed — ${summary.errorCount} rejected.`
     : '';
+  // Users saved but sharing out auditor work failed — never silent, never a vanishing toast.
+  const rebalanceWarning = result?.rebalanceFailed
+    ? result.rebalanceMessage?.trim() ||
+      'The users were saved, but auditor work could not be re-shared. Check the Auditor team page.'
+    : null;
 
   return (
     <div className="flex flex-col gap-3">
@@ -158,6 +170,16 @@ export function BulkActionPanel({
         </div>
       )}
 
+      {rebalanceWarning && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-sm font-medium text-amber-900"
+        >
+          <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" aria-hidden="true" />
+          <span>{rebalanceWarning}</span>
+        </div>
+      )}
+
       {summary && (
         <div
           className={cn(
@@ -179,9 +201,16 @@ export function BulkActionPanel({
               <p className="text-sm font-medium text-gray-900">{headline}</p>
               <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-gray-600">
                 <span>Total rows: <strong>{summary.rowCount}</strong></span>
-                <span>Processed: <strong className="text-emerald-700">{summary.successCount}</strong></span>
-                <span>Rejected: <strong className="text-red-700">{summary.errorCount}</strong></span>
+                <span>{overlap ? 'Saved' : 'Processed'}: <strong className="text-emerald-700">{summary.successCount}</strong></span>
+                <span>{overlap ? 'In the error file' : 'Rejected'}: <strong className="text-red-700">{summary.errorCount}</strong></span>
               </div>
+              {overlap && (
+                <p className="mt-1 text-xs text-gray-600">
+                  Some rows were saved and still listed in the error file (for example a role change, which the upload
+                  doesn&apos;t apply — use Edit user), so these numbers don&apos;t add up to the total. Download the error
+                  file to see why each row is listed.
+                </p>
+              )}
               {(summary.hasErrorFile || summary.hasSuccessFile) && (
                 <div className="mt-3 flex flex-wrap gap-2">
                   {summary.hasErrorFile && result?.errorFileBase64 && (

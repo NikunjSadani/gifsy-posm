@@ -7,11 +7,12 @@
    the matching topic here rather than inventing capabilities the app does not have.
 ──────────────────────────────────────────────────────────────────────────── */
 
-/** The six backend roles this platform ships. Mirrors the UserRole enum used by the guards. */
+/** The seven backend roles this platform ships. Mirrors the UserRole enum used by the guards. */
 export type HelpRole =
   | 'VENDOR_FIELD'
   | 'ASM'
   | 'AUDITOR'
+  | 'AUDITOR_ADMIN'
   | 'CLIENT_ADMIN'
   | 'GIFSY_ADMIN'
   | 'VENDOR_HO';
@@ -50,6 +51,7 @@ export const ROLE_LABELS: Record<HelpRole, string> = {
   CLIENT_ADMIN: 'Client Admin',
   ASM: 'ASM (Area Sales Manager)',
   AUDITOR: 'Auditor',
+  AUDITOR_ADMIN: 'Auditor Admin',
   VENDOR_HO: 'Vendor — Head Office',
   VENDOR_FIELD: 'Vendor — Field',
   GIFSY_ADMIN: 'Platform Admin',
@@ -171,13 +173,15 @@ export const HELP_CONTENT: Record<HelpRole, RoleGuide> = {
     home: '/audit',
     showFieldNotes: true,
     intro:
-      'You give installations their final check. For each Element you compare the installed photo against the approved recce photo, then approve or reject. Your view spans the whole tenant.',
+      'You give installations their final check. For each Element you compare the installed photo against the approved recce photo, then approve or reject. Installations waiting for audit are shared out equally between the active auditors, and you see only the ones assigned to you.',
     topics: [
       {
         title: 'Work the installation review queue',
         steps: [
-          'Open “Review queue” to see the installations waiting for audit across all territories.',
+          'Open “Review queue” to see the installations assigned to you, oldest first.',
+          'New installations are shared out equally between the active auditors, taking turns. When an auditor joins or leaves, waiting work is re-shared, so your list can change.',
           'Tap one to open its per-Element comparison view.',
+          'If you see “This installation was moved to another auditor — refresh your queue.”, it was re-shared while you had it open. You are taken back to your queue, which reloads without it.',
         ],
       },
       {
@@ -194,7 +198,70 @@ export const HELP_CONTENT: Record<HelpRole, RoleGuide> = {
         steps: [
           'If every Element checks out, tap “Approve” to close the installation.',
           'If something is wrong, tap “Reject” and give a reason.',
-          'A rejection sends the work back so it can be corrected and re-submitted.',
+          'A rejection goes to Head Office, who either upholds it (final) or approves the installation anyway. There is no re-submit by the vendor.',
+        ],
+      },
+      {
+        title: 'Enter element rates',
+        steps: [
+          'Open “Rates”. A rate is per vendor, state and element — ₹ per sq ft for sized elements, ₹ per piece for unit elements.',
+          'Use “Add rate” for one rate, or download the Excel template and upload many at once. Uploaded rows are saved as drafts.',
+          'Submit drafts to Head Office. Once approved a rate is locked — ask Head Office to unlock it if it needs to change.',
+        ],
+      },
+      {
+        title: 'Going on leave',
+        steps: [
+          'Installations assigned to you wait for you while you are away — they are not moved automatically.',
+          'If they should not wait, ask your Auditor Admin, who will ask Head Office to deactivate your login (only Head Office can). Your waiting installations are then shared out between the other auditors; the ones you already audited stay credited to you.',
+        ],
+      },
+    ],
+  },
+
+  AUDITOR_ADMIN: {
+    role: 'AUDITOR_ADMIN',
+    label: ROLE_LABELS.AUDITOR_ADMIN,
+    home: '/auditor-admin',
+    showFieldNotes: false,
+    intro:
+      'You lead the auditing team. You watch every auditor’s workload and figures, enter element rates and run payment reports. You can look at every auditor’s queue but it is view only — you cannot approve, reject, change elements or move installations.',
+    topics: [
+      {
+        title: 'How work is split between auditors',
+        steps: [
+          'Each installation waiting for audit is given to one auditor. Work is shared out equally by count between the active auditors, taking turns — a faster auditor does not get more.',
+          'When an auditor is created, re-activated or changed to the Auditor role, all waiting work is re-shared so everyone holds the same amount.',
+          'When an auditor is deactivated or changed away from the Auditor role, their waiting installations are shared out between the remaining auditors. Installations they already audited stay credited to them.',
+          'If Head Office sends an installation back for a re-check after an element change, it goes back to the same auditor (or to the next one in turn if that auditor is no longer active).',
+          'If there are no active auditors, installations wait with no auditor assigned and a red banner says how many. Ask Head Office to add or re-activate an auditor — the next auditor to join picks them up.',
+        ],
+      },
+      {
+        title: 'When an auditor is on leave',
+        steps: [
+          'Nothing changes automatically — their installations wait for them. There is no “away” setting.',
+          'The only way to free their queue is to deactivate their login (Head Office does this in Admin → Users). Their waiting installations are then shared out between the other auditors.',
+          'Re-activate the login when they are back; waiting work is then re-shared to include them.',
+        ],
+      },
+      {
+        title: 'Read the Team page',
+        steps: [
+          'Open “Team”. Pick a date range (the last 7, 30 or 90 days, or your own dates up to 366 days).',
+          'Each row is one auditor: installations assigned, approved, rejected, element changes proposed, pending now, waiting on HO, average time to decide, oldest pending, and rejections Head Office overruled.',
+          '“Assigned” counts installations given to them in the dates that they still hold — items moved to another auditor drop out, so approved + rejected can be more than Assigned.',
+          '“Pending now”, “Waiting on HO” and “Oldest pending” are live and ignore the dates. “Waiting on HO” = an element change is with Head Office, so the auditor can’t act on it yet; it is not counted in “Pending now” or “Oldest pending”. Oldest pending runs from when the item was (last) given to the auditor.',
+          'Deactivated auditors with work in the range are shown as “Inactive”.',
+          'The bar chart shows how many installations each auditor decided per day (per week for ranges over 60 days). Each auditor’s bars are scaled to their own busiest day — open “Show the numbers” under the chart for the exact counts.',
+        ],
+      },
+      {
+        title: 'Look at the queues (view only)',
+        steps: [
+          'Open “Queues” to see every installation waiting for audit and who it is assigned to.',
+          'Use “Assigned to” to see one auditor’s queue, or “Unassigned” for installations with no auditor.',
+          'Open an installation to see its photos and checks. There are no approve or reject buttons for you — the assigned auditor (or Head Office) decides.',
         ],
       },
       {
@@ -208,10 +275,18 @@ export const HELP_CONTENT: Record<HelpRole, RoleGuide> = {
       {
         title: 'Generate a payment report',
         steps: [
+          'Only you can preview and generate payment reports.',
           'Open “Payments”, choose all vendors or some vendors, and click “Preview”. Nothing is saved yet.',
           'Check the totals and the “Held” list — elements with no approved rate, no state on the outlet, or no size are left out and picked up by a later report once fixed.',
           'Click “Generate payment report” and confirm. Everything in it is marked paid — this is final and cannot be undone.',
-          'The Excel downloads straight away and stays in the history for re-download.',
+          'The Excel downloads straight away and stays in the history for re-download. Head Office can see the history and downloads too.',
+        ],
+      },
+      {
+        title: 'Download reports',
+        steps: [
+          'Open “Reports” for the Recce Report, the same one Head Office sees, including the cost columns.',
+          'Filter it, then download it as Excel or export selected outlets to PowerPoint.',
         ],
       },
     ],
@@ -239,7 +314,8 @@ export const HELP_CONTENT: Record<HelpRole, RoleGuide> = {
         title: 'Manage vendors and users',
         steps: [
           'Open “Vendors” to add or edit the vendor companies working your outlets.',
-          'Open “Users” to create field vendors, ASMs, auditors and other logins, and set their role.',
+          'Open “Users” to create field vendors, ASMs, auditors, Auditor Admins and other logins, and set their role.',
+          'Waiting installations are shared out equally between active auditors. Deactivating an auditor shares their waiting work out to the others; creating or re-activating one re-shares all waiting work.',
           'Assign field users to a vendor so their outlet list and work are scoped correctly.',
         ],
       },
@@ -275,11 +351,19 @@ export const HELP_CONTENT: Record<HelpRole, RoleGuide> = {
         ],
       },
       {
+        title: 'Watch the auditor team',
+        steps: [
+          'Open “Auditor team” for each auditor’s figures over a date range: assigned, approved, rejected, pending now, waiting on HO (element changes waiting for your decision — not counted as the auditor’s pending work), speed, and rejections you overruled.',
+          'If installations are waiting with no auditor assigned, a red banner shows on Analytics and on the Auditor team page. Add or re-activate an auditor to clear it.',
+          'In the audit queue you can filter by “Assigned to” (including “Unassigned”). You can still audit any installation yourself; it is credited to you.',
+        ],
+      },
+      {
         title: 'Approve element rates and track payments',
         steps: [
-          'Open “Element rates” to approve the rates the auditor submitted, or send one back with a reason. Approved rates are locked.',
+          'Open “Element rates” to approve the rates the auditors or the Auditor Admin submitted, or send one back with a reason. Approved rates are locked.',
           'To change an approved rate, “Unlock” it with a reason — the approved amount stays in force until the new amount is approved.',
-          'Open “Payments” for unpaid, paid and held costs per vendor and element, and to download past payment reports. The auditor generates payment reports.',
+          'Open “Payments” for unpaid, paid and held costs per vendor and element, and to download past payment reports. The Auditor Admin generates payment reports.',
         ],
       },
     ],
@@ -350,12 +434,13 @@ export const HELP_ROLES: HelpRole[] = [
   'VENDOR_FIELD',
   'ASM',
   'AUDITOR',
+  'AUDITOR_ADMIN',
   'CLIENT_ADMIN',
   'GIFSY_ADMIN',
   'VENDOR_HO',
 ];
 
-/** Type guard: is this string one of the six known roles? */
+/** Type guard: is this string one of the known roles? */
 export function isHelpRole(role: string | null | undefined): role is HelpRole {
   return role != null && Object.prototype.hasOwnProperty.call(HELP_CONTENT, role);
 }

@@ -7,11 +7,12 @@ import { Reflector } from '@nestjs/core';
 import * as XLSX from 'xlsx';
 import { UsersService, activityBound } from './users.service';
 import { UsersController } from './users.controller';
-import { toActivityItem, type ActivityLogRow, type PersonRef } from './user-activity';
+import { toActivityItem, SENSITIVE_ROLES, SENSITIVE_RESET_ROLES, type ActivityLogRow, type PersonRef } from './user-activity';
 import { RolesGuard } from '../common/guards/roles.guard';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { AuthService } from '../auth/auth.service';
+import type { AuditAssignmentService } from '../audit-assignment/audit-assignment.service';
 
 const admin: JwtPayload = { sub: 'adm', role: 'CLIENT_ADMIN', clientId: 'c1', name: 'Priya' };
 const owner: JwtPayload = { sub: 'op', role: 'GIFSY_ADMIN', clientId: 'gifsy', name: 'Op' };
@@ -51,10 +52,13 @@ function makeSvc() {
       createMany: jest.fn(async ({ data }) => audit.push(...data)),
       findMany: jest.fn(async () => []),
     },
-    $transaction: jest.fn(),
+    // Interactive form → run the callback against the same mock (array form is stubbed per test).
+    $transaction: jest.fn(async (arg: unknown): Promise<unknown> =>
+      typeof arg === 'function' ? (arg as (tx: unknown) => unknown)(prisma) : []),
   };
   const auth = { invalidateAllSessions: jest.fn(async () => 1) } as unknown as AuthService;
-  return { svc: new UsersService(prisma as PrismaService, auth), prisma, audit, auth };
+  const assignment = { rebalance: jest.fn(), auditorLeft: jest.fn(), lockTenant: jest.fn() } as unknown as AuditAssignmentService;
+  return { svc: new UsersService(prisma as PrismaService, auth, assignment), prisma, audit, auth, assignment };
 }
 
 describe('users.service writes an activity-ready audit row for every user-account event', () => {
@@ -175,6 +179,17 @@ describe('toActivityItem', () => {
     expect(toActivityItem(row({ oldValues: { role: 'AUDITOR' }, newValues: { role: 'ASM' } }), people, vendorLabel)!.sensitive).toBe(true);
     expect(toActivityItem(row({ oldValues: { role: 'ASM' }, newValues: { role: 'VENDOR_HO' } }), people, vendorLabel)!.sensitive).toBe(false);
     expect(toActivityItem(row({ action: 'CREATE', newValues: { name: 'Neha', role: 'AUDITOR' }, entityId: 'x' }), people, vendorLabel)!.sensitive).toBe(true);
+  });
+
+  it('AUDITOR_ADMIN is sensitive: created as one, role changed into / out of it, and its password reset', () => {
+    expect(SENSITIVE_ROLES).toContain('AUDITOR_ADMIN');
+    expect(SENSITIVE_RESET_ROLES).toContain('AUDITOR_ADMIN');
+    expect(toActivityItem(row({ action: 'CREATE', newValues: { name: 'Lead', role: 'AUDITOR_ADMIN' }, entityId: 'x' }), people, vendorLabel)!.sensitive).toBe(true);
+    expect(toActivityItem(row({ oldValues: { role: 'ASM' }, newValues: { role: 'AUDITOR_ADMIN' } }), people, vendorLabel)!.sensitive).toBe(true);
+    expect(toActivityItem(row({ oldValues: { role: 'AUDITOR_ADMIN' }, newValues: { role: 'VENDOR_HO' } }), people, vendorLabel)!.sensitive).toBe(true);
+    const lead = new Map(people);
+    lead.set('ravi', { id: 'ravi', name: 'Ravi', role: 'AUDITOR_ADMIN', email: 'ravi@k.in' });
+    expect(toActivityItem(row({ oldValues: { role: 'AUDITOR_ADMIN' }, newValues: { role: 'AUDITOR_ADMIN' }, metadata: { passwordReset: true } }), lead, vendorLabel)!.sensitive).toBe(true);
   });
 
   it('vendor change, activation, detail edits; several actions in one row', () => {

@@ -75,6 +75,51 @@ describe('BulkActionPanel', () => {
     expect(screen.getAllByText(/processed/i).length).toBeGreaterThan(0);
   });
 
+  it('users saved but auditor re-share failed: rebalanceMessage is shown as a persistent warning next to the counts', async () => {
+    const upload = vi.fn().mockResolvedValue({
+      success: true,
+      data: makeResult({
+        rowCount: 2, successCount: 2, errorCount: 0, successFileBase64: 'BBBB',
+        rebalanceFailed: true,
+        rebalanceMessage: 'Users were saved, but sharing out auditor work failed — re-activate an auditor to retry.',
+      }),
+    });
+    render(<BulkActionPanel templateUrl="/t" upload={upload} />);
+    pickFile(makeFile('ok.xlsx', 1000));
+    fireEvent.click(screen.getByRole('button', { name: /^upload$/i }));
+    const warning = await screen.findByRole('alert');
+    expect(warning).toHaveTextContent('Users were saved, but sharing out auditor work failed — re-activate an auditor to retry.');
+    // Never a clean green "all done" while the re-share failed.
+    expect(screen.getByText(/All 2 rows processed/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /download success report/i })).toBeInTheDocument();
+  });
+
+  it('rebalanceFailed with no message still warns (never silent)', async () => {
+    const upload = vi.fn().mockResolvedValue({
+      success: true,
+      data: makeResult({ rowCount: 1, successCount: 1, errorCount: 0, rebalanceFailed: true }),
+    });
+    render(<BulkActionPanel templateUrl="/t" upload={upload} />);
+    pickFile(makeFile('ok.xlsx', 1000));
+    fireEvent.click(screen.getByRole('button', { name: /^upload$/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/auditor work could not be re-shared/i);
+  });
+
+  it('a row can be saved AND flagged: when processed + flagged exceed the total, the copy does not claim they add up', async () => {
+    const upload = vi.fn().mockResolvedValue({
+      success: true,
+      data: makeResult({ rowCount: 3, successCount: 3, errorCount: 1, errorFileBase64: 'AAAA', successFileBase64: 'BBBB' }),
+    });
+    render(<BulkActionPanel templateUrl="/t" upload={upload} />);
+    pickFile(makeFile('ok.xlsx', 1000));
+    fireEvent.click(screen.getByRole('button', { name: /^upload$/i }));
+    expect(await screen.findByText(/3 of 3 rows saved/)).toBeInTheDocument();
+    expect(screen.queryByText(/3 of 3 processed — 1 rejected/)).toBeNull();
+    expect(screen.getByText(/saved and still listed in the error file/)).toBeInTheDocument();
+    expect(screen.getByText(/In the error file:/)).toBeInTheDocument();
+    expect(screen.queryByText(/Rejected:/)).toBeNull();
+  });
+
   it('shows ONLY the error button when there is no success file', async () => {
     const upload = vi.fn().mockResolvedValue({
       success: true,

@@ -12,12 +12,15 @@ import { MIN_PASSWORD_LENGTH } from '../../common/password';
 
 /**
  * Roles an admin may provision here. GIFSY_ADMIN (platform operator) is intentionally NOT
- * provisionable through this tenant-admin API.
+ * provisionable through this tenant-admin API. Shared by create, update and the users bulk upload.
+ * AUDITOR_ADMIN = the auditing-agency lead (multi-auditor plan §5): tenant-wide, view-only on the
+ * audit queues, runs payments, enters rates, sees HO reports incl. costs; never audits.
  */
 export const MANAGED_ROLES = [
   'CLIENT_ADMIN',
   'ASM',
   'AUDITOR',
+  'AUDITOR_ADMIN',
   'VENDOR_HO',
   'VENDOR_FIELD',
 ] as const;

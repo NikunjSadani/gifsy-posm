@@ -37,7 +37,8 @@ npm run e2e         # Playwright (needs a running stack; see e2e/README.md)
 
 ## Role → portal map (`ROLE_ROUTES`)
 
-Roles: `GIFSY_ADMIN`, `CLIENT_ADMIN`, `ASM`, `AUDITOR`, `VENDOR_HO`, `VENDOR_FIELD`. The proxy gates
+Roles: `GIFSY_ADMIN`, `CLIENT_ADMIN`, `ASM`, `AUDITOR`, `AUDITOR_ADMIN`, `VENDOR_HO`, `VENDOR_FIELD`. Prefixes match whole path segments (`/audit` never
+covers `/auditor-admin`). The proxy gates
 **page** navigation; the API enforces roles on `/v1/*`.
 
 | Prefix | Allowed roles |
@@ -45,6 +46,7 @@ Roles: `GIFSY_ADMIN`, `CLIENT_ADMIN`, `ASM`, `AUDITOR`, `VENDOR_HO`, `VENDOR_FIE
 | `/admin` | `GIFSY_ADMIN`, `CLIENT_ADMIN` |
 | `/review` | `ASM`, `CLIENT_ADMIN`, `GIFSY_ADMIN` |
 | `/audit` | `AUDITOR`, `CLIENT_ADMIN`, `GIFSY_ADMIN` |
+| `/auditor-admin` | `AUDITOR_ADMIN` |
 | `/vendor` | `VENDOR_HO` |
 | `/field` | `VENDOR_FIELD` |
 

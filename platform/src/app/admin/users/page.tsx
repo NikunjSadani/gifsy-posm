@@ -4,7 +4,7 @@
  * Users master — list + create + edit + deactivate/reactivate, plus an "Activity" tab (the
  * user-account activity log: who created users, changed roles / vendors, reset passwords).
  *
- * Roles: CLIENT_ADMIN · ASM · AUDITOR · VENDOR_HO · VENDOR_FIELD (GIFSY_ADMIN is not
+ * Roles: CLIENT_ADMIN · ASM · AUDITOR · AUDITOR_ADMIN · VENDOR_HO · VENDOR_FIELD (GIFSY_ADMIN is not
  * provisionable here). The vendor picker shows ONLY for VENDOR_* roles (a vendor login must
  * be linked to a vendor; a non-vendor role must not). Deactivation is a soft-delete that
  * evicts sessions; the backend blocks deactivating yourself or the last active admin — those
@@ -21,6 +21,7 @@ import { Badge } from '@/components/ui/badge';
 import { DataTable, type Column } from '@/components/admin/data-table';
 import { FormDialog } from '@/components/admin/form-dialog';
 import { ConfirmDialog } from '@/components/admin/confirm-dialog';
+import { AuditorLeaveNotice } from '@/components/audit/auditor-leave-notice';
 import { StatusBadge } from '@/components/admin/status-badge';
 import { BulkActionPanel } from '@/components/admin/bulk-action-panel';
 import { Modal } from '@/components/ui/modal';
@@ -477,7 +478,7 @@ export default function UsersPage() {
             </form>
           ) : (
             <BulkActionPanel
-              instructions="A new phone creates a login; an existing phone updates only its name & promoter code (role/vendor never change — use Edit). role is CLIENT_ADMIN / ASM / AUDITOR / VENDOR_HO / VENDOR_FIELD; vendor_code is required for VENDOR_* roles."
+              instructions="A new phone creates a login; an existing phone updates only its name & promoter code (role/vendor never change — use Edit). role is CLIENT_ADMIN / ASM / AUDITOR / AUDITOR_ADMIN / VENDOR_HO / VENDOR_FIELD; vendor_code is required for VENDOR_* roles."
               templateUrl="/api/users/bulk-upload/template"
               templateFileName="user-upload-template.xlsx"
               reportBaseName="user-upload"
@@ -499,6 +500,12 @@ export default function UsersPage() {
         onSubmit={submit}
       >
         {userFields}
+        {/* Changing an active auditor's role away from Auditor takes them off the team (rule 5). */}
+        {editing?.mode === 'edit' &&
+          editing.user.role === 'AUDITOR' &&
+          editing.user.isActive &&
+          !!form.role &&
+          form.role !== 'AUDITOR' && <AuditorLeaveNotice auditorId={editing.user.id} />}
       </FormDialog>
 
       <ConfirmDialog
@@ -510,7 +517,10 @@ export default function UsersPage() {
         loading={confirmBusy}
         error={confirmError}
         onConfirm={doDeactivate}
-      />
+      >
+        {/* Multi-auditor rule 5: say what happens to an auditor's waiting work (never silent). */}
+        {confirm?.role === 'AUDITOR' && confirm.isActive && <AuditorLeaveNotice auditorId={confirm.id} className="mb-4" />}
+      </ConfirmDialog>
 
       {/* Bulk deactivate users */}
       <Modal
@@ -519,7 +529,7 @@ export default function UsersPage() {
         title="Bulk deactivate users"
       >
         <BulkActionPanel
-          instructions="Upload an .xlsx with an email column; listed active users are deactivated."
+          instructions="Upload an .xlsx with an email column; listed active users are deactivated. For any auditor in the file, their waiting installations are shared out between the other active auditors — if no active auditor is left, they wait with no auditor until you add or re-activate one."
           templateUrl={usersApi.bulkDeactivateTemplateUrl}
           templateFileName="user-deactivate-template.xlsx"
           reportBaseName="user-deactivate"
