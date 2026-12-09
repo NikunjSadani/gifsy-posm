@@ -43,17 +43,41 @@ process.on('uncaughtException', async (e) => {
   process.exit(1);
 });
 
-async function pick(list) {
-  for (const r of list) {
-    const st = await page.evaluate(async (id) => {
-      const res = await fetch(`/api/audit/installations/${id}`);
-      if (!res.ok) return { http: res.status };
-      const j = await res.json();
-      const d = j && j.data && j.data.status ? j.data : j;
-      return { status: d.status, reclassifyStatus: d.reclassifyStatus };
-    }, r.installId);
-    if (st.status === 'SUBMITTED' && st.reclassifyStatus !== 'PENDING') return r;
+// Multi-auditor (2026-12): each auditor sees ONLY the installations assigned to them (equal split,
+// automatic). So the login is chosen before recording: the first demo auditor whose own queue holds an
+// unused record of every kind this video needs (normal / far / similar / change). Read via the API
+// directly (Node, never on camera).
+const API = 'http://localhost:4000/v1';
+const CLIENT_ID = JSON.parse(fs.readFileSync(path.join(TV_DIR, 'demo-fixtures.json'), 'utf8')).clientId;
+const AUDITOR_LOGINS = ['auditor@kwality.in', 'auditor2@kwality.in', 'auditor3@kwality.in', 'auditor4@kwality.in'];
+async function ownQueueIds(email) {
+  const r = await fetch(`${API}/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ clientId: CLIENT_ID, email, password: 'Password123' }),
+  });
+  if (!r.ok) return null;
+  const tok = (await r.json()).data.accessToken;
+  const q = await (await fetch(`${API}/audit/installations?page=1&limit=200`, { headers: { authorization: `Bearer ${tok}` } })).json();
+  return new Set((q.data.items || []).filter((i) => i.status === 'SUBMITTED' && i.reclassifyStatus !== 'PENDING').map((i) => i.id));
+}
+let LOGIN = null;
+let OWN = null;
+for (const email of AUDITOR_LOGINS) {
+  const ids = await ownQueueIds(email);
+  if (!ids) continue;
+  if (['normal', 'distance', 'similar', 'change'].every((k) => fx[k].some((r) => ids.has(r.installId)))) {
+    LOGIN = email;
+    OWN = ids;
+    break;
   }
+}
+if (!LOGIN) throw new Error('No demo auditor holds an unused record of every kind (normal/far/similar/change) — reseed the demo DB');
+console.log('auditor login:', LOGIN);
+
+async function pick(list) {
+  const r = list.find((x) => OWN.has(x.installId));
+  if (r) return r;
   throw new Error('No unused fixture left in this list — reseed the demo DB');
 }
 
@@ -133,7 +157,7 @@ async function toQueue() {
 // The media endpoint watermarks on the fly (~1.5 s per photo, cached 5 min by the browser), so
 // photos are fetched once here; on camera every photo then appears instantly, as on a warm device.
 await s.goto('/auth/login');
-await page.getByLabel('Email', { exact: true }).fill('auditor@kwality.in');
+await page.getByLabel('Email', { exact: true }).fill(LOGIN);
 await page.getByLabel('Password', { exact: true }).fill('Password123');
 await page.getByRole('button', { name: 'Sign in', exact: true }).click();
 await page.waitForURL('**/audit', { timeout: 60000 });
@@ -173,19 +197,20 @@ await s.pause(600);
 // ================= Scene 1: login =================
 s.markStart();
 await s.caption('Sign in with your auditor email and password', { ms: 1000 });
-await s.login('auditor@kwality.in', 'Password123');
+await s.login(LOGIN, 'Password123');
 
 // ================= Scene 2: dashboard =================
-await page.getByText('Awaiting audit').waitFor({ timeout: 15000 });
+await page.getByText('Assigned to you').waitFor({ timeout: 15000 });
 await settle();
-await s.caption('Your dashboard: how many installations await your audit', { ms: 700 });
-await s.highlight(page.getByText('Awaiting audit').locator('xpath=../..'), 2300);
+await s.caption('Your dashboard: how many installations are assigned to you', { ms: 700 });
+await s.highlight(page.getByText('Assigned to you').locator('xpath=../..'), 2300);
 await s.caption('Open the review queue to start', { ms: 1000 });
 await nav(page.getByRole('link', { name: /Start reviewing|Open the queue/ }), '/audit/installations');
 
 // ================= Scene 3: queue =================
 await page.getByRole('heading', { name: 'Review queue' }).waitFor();
-await s.caption('Oldest first — each card shows outlet, installer and elements', { ms: 2800 });
+await s.caption('Your queue: only the installations assigned to you, oldest first', { ms: 2800 });
+await s.caption('Each card shows the outlet, the installer and the elements', { ms: 2500 });
 const toCheck = page.getByText(/\d+ to check/).first();
 if (await toCheck.count()) {
   await s.caption('"To check" marks installs with a warning to look at', { ms: 400 });

@@ -224,6 +224,29 @@ if the API is made IAM-only, the frontend SA has `roles/run.invoker` on it.
 
 ## Status log (serving SHAs — keep current on every deploy/cutover)
 
+- **2026-12-09 (cutover)** — **prod cut over to `65196ba`** (`main == prod == staging`; develop carries
+  this doc-only log commit on top). Multi-auditor workload split + AUDITOR_ADMIN role
+  (`MULTI-AUDITOR-PLAN.md`). Backup `opshub-db` id `1796813309118` ("pre-deploy 65196ba
+  multi-auditor"). `deploy-prod` run `48286372154` = success (API + FE gates green). Migration
+  `20261208120000_multi_auditor` applied by `posm-migrate-prod-4tqps` (succeeded). Verified:
+  `posm-api-prod` `00016-8j8` + `posm-frontend-prod` `00015-85b` serve `65196ba`@100%, bulk worker on
+  `65196ba`, clean boot (AuditAssignmentModule initialised, no errors), api `/health` ok,
+  `kwalityvisibility.gifsy.in/version` = `65196ba`, `/v1/audit/team-stats` → 401 with
+  `private, no-store`, `/auditor-admin` → login redirect. Prod had 0 outlets / 0 waiting installations, so
+  the launch backfill moved nothing. No signed-in per-role check on prod (no prod auditor / Auditor Admin
+  logins exist yet); the signed-in matrix was proven on staging (32/32, entry below).
+
+- **2026-12-08 (staging)** — **staging = develop = `65196ba`** (multi-auditor split + AUDITOR_ADMIN,
+  `docs/plans/MULTI-AUDITOR-PLAN.md`); **prod still `e531c11`**. GitHub Test + Deploy-Staging green;
+  migration `20261208120000_multi_auditor` ran via `posm-migrate-staging` (additive; launch backfill
+  logged). Staging `/version` = `65196ba`. Signed-in check `rt-staging-multi.cjs`: 32/32 PASS — 6 pending
+  items split 2/2/2 across 3 active auditors, own-queue only, 409 "moved", Auditor Admin read-only
+  (403 approve/reject/reclassify), payments preview/history = Auditor Admin only (auditor + HO 403 on
+  preview), outlet report with costs, digest 403, team-stats 403 for auditors, foreign tenant header
+  ignored. New staging TEST logins (owner OK): `auditoradmin.test@kwality.in` (AUDITOR_ADMIN) +
+  `auditor2.test@kwality.in` (AUDITOR); creds only in git-ignored `.env.staging-test.local`; deactivate
+  with the other test logins after the owner's tests.
+
 - **2026-12-08 (cutover)** — **prod cut over to `e531c11`** (`main == develop == prod`). Batches since
   `dd2915d`: report toggle/sort/Beat-Address-Pincode/install popup, nearby 25/50 km + stage pins, My Work
   tints/collapse, sort every column + row paging, Recce/Installation Done By + photos-first order,

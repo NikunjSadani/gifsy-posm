@@ -23,6 +23,7 @@ Output folder: `C:\Users\nikun\Downloads\Kwality training videos\`
 | 6 | `6 - Admin - Setup and options.mp4` | CLIENT_ADMIN, desktop | outlets (search/filter, bulk upload as BACKGROUND job with progress + report, bulk deactivate), users (roles), vendors, element types (catalogue with image/sizes), manual tasks, settings, email reports |
 | 7 | `7 - Admin - Dashboard and analytics.mp4` | CLIENT_ADMIN, desktop | analytics: KPI tiles → drill-down sheet + Excel; execution funnel All/App/Manual; clustered outlet map (zoom, pin details); vendor scorecards; Recce report → PPT export + execution report Excel |
 | 8 | `8 - Auditor and Vendor HO - Dashboards.mp4` | AUDITOR then VENDOR_HO, desktop | auditor dashboard/queue stats; vendor HO: own-fleet-only dashboard, map, recce report & PPT for their outlets |
+| 9 | `9 - Auditor Admin - Team, queues and payments.mp4` | AUDITOR_ADMIN, desktop (added 2026-12-09, multi-auditor) | Team snapshot → read-only queues → enter + submit a rate → payments preview/generate/history → report with cost columns. Prep: `scripts/v9-prep-auditor-admin.mjs` |
 
 Verify every flow against the REAL app before scripting it (routes in `docs/ARCHITECTURE.md` §12 and
 `platform/src/app/**`). If the app does something differently from the story above, follow the APP and

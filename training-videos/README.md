@@ -16,7 +16,7 @@ driving a real browser through the app on a **LOCAL demo copy** and adding capti
 | `seed-demo.mjs` / `verify-demo.mjs` | (Re)build the demo database with realistic data, then sanity-check it. |
 | `gen-photos.mjs`, `assets/` | Generated shop photos + Excel files used by the demo data and uploads. |
 | `demo-fixtures.json` | Records the seed created (which outlets/recces each video uses). |
-| `scripts/v1…v8-*.mjs` | One script per video. `probe-*.mjs` = small one-off investigation helpers. |
+| `scripts/v1…v9-*.mjs` | One script per video. `probe-*.mjs` = small one-off investigation helpers. Video 9 (Auditor Admin) needs `scripts/v9-prep-auditor-admin.mjs` run first (and again before every take). |
 | `out/` | Raw recordings, frames, intermediate files — **git-ignored** (≈ 850 MB). |
 
 ## Re-record a video

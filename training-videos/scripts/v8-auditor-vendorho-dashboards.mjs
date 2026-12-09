@@ -155,31 +155,41 @@ await page.getByLabel('Email', { exact: true }).fill('auditor@kwality.in');
 await page.getByLabel('Password', { exact: true }).fill('Password123');
 await page.getByRole('button', { name: 'Sign in', exact: true }).click();
 await page.waitForURL('**/audit', { timeout: 30000 });
-await page.getByText('Awaiting audit').waitFor({ timeout: 30000 });
-console.log('warmed (auditor):', await warm(['/api/audit/installations?page=1&limit=50', '/api/audit/installations?town=Thane&page=1&limit=50']));
+await page.getByText('Assigned to you').waitFor({ timeout: 30000 });
+// The auditor sees only their own items (multi-auditor split), so filter by a town that is really in
+// their queue: Thane if they have one there, else their most common town.
+const TOWN = await page.evaluate(async () => {
+  const j = await (await fetch('/api/audit/installations?page=1&limit=200')).json();
+  const n = {};
+  for (const i of (j.data || j).items || []) if (i.site && i.site.town) n[i.site.town] = (n[i.site.town] || 0) + 1;
+  if (n.Thane >= 2) return 'Thane';
+  return Object.entries(n).sort((a, b) => b[1] - a[1])[0]?.[0] || 'Thane';
+});
+console.log('town filter:', TOWN);
+console.log('warmed (auditor):', await warm(['/api/audit/installations?page=1&limit=50', `/api/audit/installations?town=${encodeURIComponent(TOWN)}&page=1&limit=50`]));
 await settle();
 await s.pause(800);
 
 // ================= Part 1: Auditor =================
 s.markStart();
-await s.caption('The auditor’s dashboard: installations waiting for audit', { ms: 600 });
-await s.highlight(page.getByText('Awaiting audit').locator('xpath=../..'), 2600);
+await s.caption('The auditor’s dashboard: installations assigned to them', { ms: 600 });
+await s.highlight(page.getByText('Assigned to you').locator('xpath=../..'), 2600);
 await s.caption('It also shows how long the oldest one has been waiting', { ms: 400 });
 await s.highlight(page.getByText(/Oldest waiting/), 2400);
 await s.caption('Open the review queue', { ms: 900 });
 await nav(page.getByRole('link', { name: /Start reviewing|Open the queue/ }), '/audit/installations');
 await page.getByRole('heading', { name: 'Review queue' }).waitFor();
 await waitImgs();
-await s.caption('The queue lists every installation awaiting audit, oldest first', { ms: 400 });
+await s.caption('The queue lists only the installations assigned to them, oldest first', { ms: 400 });
 await s.highlight(page.getByText(/installations? awaiting audit/), 2600);
 await s.caption('Use filters to narrow it down, e.g. by town', { ms: 600 });
 await s.click(page.getByRole('button', { name: 'Filters' }), { pauseAfter: 700 });
-await s.type(page.getByPlaceholder('Town'), 'Thane', { delay: 90, pauseAfter: 400 });
+await s.type(page.getByPlaceholder('Town'), TOWN, { delay: 90, pauseAfter: 400 });
 await page.waitForFunction(() => /awaiting audit/.test(document.body.innerText) && !document.querySelector('.animate-spin'), null, { timeout: 45000 });
 await settle();
 await waitImgs();
 await s.pause(600);
-await s.caption('Now only Thane installations are listed', { ms: 2800 });
+await s.caption(`Now only ${TOWN} installations are listed`, { ms: 2800 });
 
 // ---- switch user ----
 await s.caption('Next: the Vendor HO (vendor head office) view', { ms: 600 });
