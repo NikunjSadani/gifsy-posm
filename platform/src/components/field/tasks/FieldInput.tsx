@@ -37,6 +37,10 @@ interface FieldInputProps {
   disabled?: boolean;
 }
 
+/** Ad-hoc task GPS (GPS_POINT + CAMERA geotag) instant-accept threshold (m) — the pre-2026-12-10
+ *  quality bar, kept for task data (the recce/install capture screens use min(50 m, tenant cap)). */
+const TASK_GEO_ACCEPT_M = 20;
+
 const INPUT_CLASS =
   'w-full rounded-xl border-2 border-gray-200 bg-white px-3 py-3 text-sm text-gray-900 focus:border-[var(--brand-primary)] focus:outline-none disabled:bg-gray-50 disabled:text-gray-500';
 
@@ -212,7 +216,9 @@ function ToggleControl({ field, value, onChange, disabled }: FieldInputProps & {
 /* ─── CAMERA ────────────────────────────────────────────────────────────────── */
 
 function CameraField({ field, value, onChange, disabled }: FieldInputProps & { disabled: boolean }) {
-  const geo = useGeo();
+  // Ad-hoc task photo geotags keep the old 20 m instant-accept (no pre-warm) — see TASK_GEO_ACCEPT_M.
+  // Unfenced, so a good first fix may be accepted at once (old speed).
+  const geo = useGeo({ acceptAccuracyM: TASK_GEO_ACCEPT_M, trustFirstFix: true });
   const [file, setFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -327,7 +333,9 @@ function CameraField({ field, value, onChange, disabled }: FieldInputProps & { d
 /* ─── GPS_POINT ─────────────────────────────────────────────────────────────── */
 
 function GpsField({ field, value, onChange, disabled }: FieldInputProps & { disabled: boolean }) {
-  const geo = useGeo();
+  // Ad-hoc task GPS points keep the old 20 m instant-accept (no pre-warm) — see TASK_GEO_ACCEPT_M.
+  // Unfenced, so a good first fix may be accepted at once (old speed).
+  const geo = useGeo({ acceptAccuracyM: TASK_GEO_ACCEPT_M, trustFirstFix: true });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 

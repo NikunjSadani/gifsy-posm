@@ -1,4 +1,5 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
+import { platformWide } from '../common/tenant-scope';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
@@ -13,6 +14,12 @@ const isObject = (v: unknown): v is Record<string, unknown> =>
 
 export interface CaptureConfigResponse {
   geoFence: { enabled: boolean; radiusMeters: number; maxAccuracyMeters: number };
+}
+
+/** The field-safe capture policy (GET /v1/settings/capture/field) — deliberately minimal. */
+export interface FieldCapturePolicyResponse {
+  geoFenceEnabled: boolean;
+  maxAccuracyMeters: number;
 }
 
 /**
@@ -33,6 +40,27 @@ export class SettingsService {
       select: { settings: true },
     });
     return this.effective(client?.settings);
+  }
+
+  /**
+   * GET /v1/settings/capture/field — the READ-ONLY slice the field capture screens need to match
+   * their GPS early-accept to the tenant's accuracy cap. Returns ONLY the fence on/off flag and the
+   * accuracy cap (never the radius or any other setting). Tenant = the caller's JWT clientId; an
+   * un-assumed GIFSY_ADMIN has no tenant context → 400.
+   */
+  async getFieldCapturePolicy(user: JwtPayload): Promise<FieldCapturePolicyResponse> {
+    if (platformWide(user)) {
+      throw new BadRequestException('Assume a tenant before reading its capture policy.');
+    }
+    const client = await this.prisma.client.findUnique({
+      where: { id: user.clientId },
+      select: { settings: true },
+    });
+    const cfg = readPosmCaptureConfig(client?.settings);
+    return {
+      geoFenceEnabled: cfg.geoFence.enabled,
+      maxAccuracyMeters: readGpsAccuracyCapMeters(client?.settings),
+    };
   }
 
   /** PUT /v1/settings/capture — validate + merge into Client.settings.posmCapture, return effective. */

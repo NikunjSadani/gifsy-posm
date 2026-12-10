@@ -128,7 +128,8 @@ export default function MyWorkPage() {
   const closeInstallSheet = useCallback(() => setSelectedInstall(null), []);
 
   // Sort-by-distance — the shared device-location hook (no second geolocation path), default Nearest.
-  const { coords, loading: geoLoading, capture } = useGeo();
+  // Sort only (unfenced) → a good first fix may be accepted at once (keeps the old speed).
+  const { coords, loading: geoLoading, capture } = useGeo({ trustFirstFix: true });
   const [sortMode, setSortMode] = useState<FieldSortMode>('nearest');
 
   useEffect(() => {

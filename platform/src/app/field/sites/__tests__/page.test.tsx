@@ -4,16 +4,20 @@ import { render, screen, cleanup, act } from '@testing-library/react';
 // ── Mocks ─────────────────────────────────────────────────────────────────────
 // A controllable device fix: tests flip `geoState.coords` before rendering. useGeo is the ONLY
 // geolocation path — the page reuses it, so mocking it here fully controls the sort.
-const { geoState } = vi.hoisted(() => ({
+const { geoState, useGeoOpts } = vi.hoisted(() => ({
   geoState: { coords: null as null | { lat: number; lng: number } },
+  useGeoOpts: [] as unknown[],
 }));
 vi.mock('@/lib/field/geo', () => ({
-  useGeo: () => ({
-    coords: geoState.coords ? { ...geoState.coords, capturedAt: '2026-01-01T00:00:00.000Z' } : null,
-    loading: false,
-    error: null,
-    capture: () => Promise.resolve({ lat: 0, lng: 0, capturedAt: '2026-01-01T00:00:00.000Z' }),
-  }),
+  useGeo: (opts?: unknown) => {
+    useGeoOpts.push(opts);
+    return {
+      coords: geoState.coords ? { ...geoState.coords, capturedAt: '2026-01-01T00:00:00.000Z' } : null,
+      loading: false,
+      error: null,
+      capture: () => Promise.resolve({ lat: 0, lng: 0, capturedAt: '2026-01-01T00:00:00.000Z' }),
+    };
+  },
 }));
 
 // SiteSheet (always mounted by the page) reads useRouter — give it a mounted stub.
@@ -67,6 +71,17 @@ afterEach(cleanup);
 
 /** Rendered outlet codes in DOM order (getAllByText returns document order). */
 const renderedOrder = () => screen.getAllByText(/^OUT-[ABC]$/).map((e) => e.textContent);
+
+describe('SitesPage — GPS wiring', () => {
+  it('the nearest-first sort trusts the first fix (unfenced — keeps its old speed), no pre-warm', async () => {
+    useGeoOpts.length = 0;
+    await act(async () => {
+      render(<SitesPage />);
+    });
+    expect(useGeoOpts.length).toBeGreaterThan(0);
+    for (const o of useGeoOpts) expect(o).toEqual({ trustFirstFix: true });
+  });
+});
 
 describe('SitesPage — distance sort', () => {
   it('NO fix: list renders in its original order and offers a use-my-location retry', async () => {

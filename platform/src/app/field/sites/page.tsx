@@ -66,7 +66,8 @@ export default function SitesPage() {
   const [selected, setSelected] = useState<Site | null>(null);
 
   // ── Sort-by-distance (reuses the shared useGeo device-location hook — no second geo path) ─────
-  const { coords, loading: geoLoading, capture } = useGeo();
+  // Sort only (unfenced) → a good first fix may be accepted at once (keeps the old speed).
+  const { coords, loading: geoLoading, capture } = useGeo({ trustFirstFix: true });
   // Default Nearest: with a fix the list ranks by proximity; with NO fix, nearest-mode leaves the
   // list in its natural order (rankByDistance returns unrankable items untouched) — so the default
   // is harmless until a fix arrives, and a hint invites the rep to enable location.

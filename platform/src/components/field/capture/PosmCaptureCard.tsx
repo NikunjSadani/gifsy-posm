@@ -24,6 +24,7 @@ import { CameraCapture } from './CameraCapture';
 import { ElementBoxPlacer } from './ElementBoxPlacer';
 import { MarkupOverlay } from '@/components/ui/markup-overlay';
 import { useGeo, formatFix, type GeoFix } from '@/lib/field/geo';
+import { useFieldAcceptAccuracyM } from '@/lib/field/capture-policy';
 import { uploadMedia, type MediaQuality } from '@/lib/field/media-upload';
 import type { RecceMarkup } from '@/lib/markup';
 
@@ -120,7 +121,12 @@ export function PosmCaptureCard({
   initialWidth,
   initialHeight,
 }: PosmCaptureCardProps) {
-  const geo = useGeo();
+  // Pre-warm the shared GPS watch while this capture screen is open (when location permission is
+  // already granted), so a fix is usually in hand by the time the rep taps the camera — one shared
+  // watch for all cards. The instant-accept threshold is capped at the tenant's GPS-accuracy cap
+  // (fetched once per session for all cards; 20 m while loading / on failure).
+  const acceptAccuracyM = useFieldAcceptAccuracyM();
+  const geo = useGeo({ prewarm: true, acceptAccuracyM });
 
   const [posmTypeId, setPosmTypeId] = useState(initialPosmTypeId ?? '');
   const [width, setWidth] = useState(initialWidth != null ? String(initialWidth) : '');

@@ -1,3 +1,4 @@
+import { BadRequestException } from '@nestjs/common';
 import { SettingsService } from './settings.service';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
@@ -47,6 +48,39 @@ describe('SettingsService.getCaptureConfig', () => {
     const { prisma, fns } = makePrisma({});
     await new SettingsService(prisma).getCaptureConfig(user({ clientId: 'cX' }));
     expect(fns.client.findUnique.mock.calls[0][0].where).toEqual({ id: 'cX' });
+  });
+});
+
+describe('SettingsService.getFieldCapturePolicy (read-only field view)', () => {
+  it('returns ONLY { geoFenceEnabled, maxAccuracyMeters } — never the radius or anything else', async () => {
+    const { prisma } = makePrisma({
+      posmCapture: { geoFence: { enabled: true, radiusMeters: 500, maxAccuracyMeters: 30 }, otherKey: 'secret' },
+      emailReports: { recipients: ['ops@x.com'] },
+    });
+    const res = await new SettingsService(prisma).getFieldCapturePolicy(user({ role: 'VENDOR_FIELD' }));
+    expect(res).toEqual({ geoFenceEnabled: true, maxAccuracyMeters: 30 });
+  });
+
+  it('defaults safely when settings are empty (fence off, 100 m cap)', async () => {
+    const { prisma } = makePrisma({});
+    const res = await new SettingsService(prisma).getFieldCapturePolicy(user({ role: 'VENDOR_FIELD' }));
+    expect(res).toEqual({ geoFenceEnabled: false, maxAccuracyMeters: 100 });
+  });
+
+  it('is tenant-scoped to the caller (findUnique pins the JWT clientId)', async () => {
+    const { prisma, fns } = makePrisma({});
+    await new SettingsService(prisma).getFieldCapturePolicy(user({ role: 'VENDOR_FIELD', clientId: 'cF' }));
+    expect(fns.client.findUnique.mock.calls[0][0].where).toEqual({ id: 'cF' });
+  });
+
+  it('an un-assumed GIFSY_ADMIN (no tenant context) is refused with 400; an assumed one is served', async () => {
+    const { prisma, fns } = makePrisma({});
+    const svc = new SettingsService(prisma);
+    await expect(svc.getFieldCapturePolicy(user({ role: 'GIFSY_ADMIN' }))).rejects.toBeInstanceOf(BadRequestException);
+    expect(fns.client.findUnique).not.toHaveBeenCalled();
+    await expect(
+      svc.getFieldCapturePolicy(user({ role: 'GIFSY_ADMIN', assumed: true })),
+    ).resolves.toEqual({ geoFenceEnabled: false, maxAccuracyMeters: 100 });
   });
 });
 

@@ -61,18 +61,26 @@ vi.mock('../ElementBoxPlacer', () => ({
   ),
 }));
 
+// Records the options each useGeo() call received, so the pre-warm wiring is assertable.
+const { useGeoOpts } = vi.hoisted(() => ({ useGeoOpts: [] as unknown[] }));
 vi.mock('@/lib/field/geo', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/field/geo')>();
   return {
     ...actual,
-    useGeo: () => ({
-      coords: null,
-      error: null,
-      loading: false,
-      capture: vi.fn().mockResolvedValue({ lat: 12.34, lng: 56.78, accuracy: 5, capturedAt: '2026-01-01T00:00:00Z' }),
-    }),
+    useGeo: (opts?: unknown) => {
+      useGeoOpts.push(opts);
+      return {
+        coords: null,
+        error: null,
+        loading: false,
+        capture: vi.fn().mockResolvedValue({ lat: 12.34, lng: 56.78, accuracy: 5, capturedAt: '2026-01-01T00:00:00Z' }),
+      };
+    },
   };
 });
+
+// The tenant's field capture policy → a 30 m instant-accept threshold (shared hook, one fetch).
+vi.mock('@/lib/field/capture-policy', () => ({ useFieldAcceptAccuracyM: () => 30 }));
 
 vi.mock('@/lib/field/media-upload', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/field/media-upload')>();
@@ -114,6 +122,15 @@ function lastReadyLine(onChange: ReturnType<typeof vi.fn>) {
   const states = onChange.mock.calls.map((c) => c[0] as PosmCaptureState);
   return [...states].reverse().find((s) => s.line)?.line;
 }
+
+describe('PosmCaptureCard — GPS pre-warm wiring', () => {
+  it('asks useGeo to pre-warm the shared watch, capped at the tenant accept threshold', () => {
+    useGeoOpts.length = 0;
+    render(<PosmCaptureCard slot={1} posmTypes={TYPES} onChange={vi.fn()} />);
+    expect(useGeoOpts.length).toBeGreaterThan(0);
+    for (const o of useGeoOpts) expect(o).toEqual({ prewarm: true, acceptAccuracyM: 30 });
+  });
+});
 
 describe('PosmCaptureCard — create (editable) mode', () => {
   it('renders an interactive Element-type select and editable dimension inputs', () => {

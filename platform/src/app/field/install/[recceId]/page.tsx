@@ -40,6 +40,7 @@ import { MarkupOverlay } from '@/components/ui/markup-overlay';
 import { OutletCode } from '@/components/ui/outlet-code';
 import { useFocusTrap } from '@/components/audit/use-focus-trap';
 import { useGeo, formatFix, type GeoFix } from '@/lib/field/geo';
+import { useFieldAcceptAccuracyM } from '@/lib/field/capture-policy';
 import { uploadMedia, mediaViewUrl } from '@/lib/field/media-upload';
 import { RecceReferenceThumb } from '@/components/field/recce-reference-thumb';
 
@@ -260,7 +261,11 @@ function InstallPosmCapture({
   posm: RecceGetPosm;
   onChange: (val: CapturedInstall | null) => void;
 }) {
-  const geo = useGeo();
+  // Pre-warm the shared GPS watch while the install capture screen is open (when location permission
+  // is already granted; one watch for all elements). Instant-accept is capped at the tenant's
+  // GPS-accuracy cap (fetched once per session; 20 m while loading / on failure).
+  const acceptAccuracyM = useFieldAcceptAccuracyM();
+  const geo = useGeo({ prewarm: true, acceptAccuracyM });
   const [file, setFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploaded, setUploaded] = useState<CapturedInstall | null>(null);
@@ -286,19 +291,27 @@ function InstallPosmCapture({
   const beforeKey = posm.photo?.key;
   const beforeUrl = useMemo(() => (beforeKey ? mediaViewUrl(beforeKey) : null), [beforeKey]);
 
+  // Monotonic token for the detached capture/upload (mirrors PosmCaptureCard's uploadGenRef). Bumped
+  // on every new capture AND whenever the photo is replaced/cleared, so a SLOW upload from a
+  // since-discarded photo can never bind its stale media key + GPS fix onto the current photo.
+  const uploadGenRef = useRef(0);
+
   const captureAndUpload = async (picked: File) => {
+    const gen = ++uploadGenRef.current;
     setError(null);
     setUploaded(null);
     setUploading(true);
     try {
       const fix = await geo.capture();
       const { key } = await uploadMedia(picked, fix);
+      if (gen !== uploadGenRef.current) return; // superseded by a newer shot / clear — drop it
       setUploaded({ key, geo: fix });
     } catch (e) {
+      if (gen !== uploadGenRef.current) return; // stale failure — a newer capture owns the state
       setError((e as { message?: string })?.message ?? 'Could not attach location or upload the photo.');
       setUploaded(null);
     } finally {
-      setUploading(false);
+      if (gen === uploadGenRef.current) setUploading(false);
     }
   };
 
@@ -306,7 +319,11 @@ function InstallPosmCapture({
     setFile(picked);
     setUploaded(null);
     if (picked) void captureAndUpload(picked);
-    else setError(null);
+    else {
+      uploadGenRef.current++; // invalidate any in-flight upload of the discarded photo
+      setUploading(false);
+      setError(null);
+    }
   };
 
   // Close the reference lightbox on Escape.

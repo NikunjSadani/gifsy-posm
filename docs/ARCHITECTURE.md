@@ -543,7 +543,9 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
   already includes role + user id. `COST_VIEWER_ROLES` = CLIENT_ADMIN, GIFSY_ADMIN only (owner
   2026-12-05: auditors have no Recce Report access).
 - **`settings`** (floor admin): `GET/PUT /settings/capture` — per-tenant geo-fence config into
-  `Client.settings.posmCapture`.
+  `Client.settings.posmCapture`. Plus READ-ONLY `GET /settings/capture/field` (VENDOR_FIELD,
+  VENDOR_HO, CLIENT_ADMIN, GIFSY_ADMIN) → ONLY `{ geoFenceEnabled, maxAccuracyMeters }` for the caller's
+  JWT tenant (never the radius); un-assumed GIFSY_ADMIN → 400. Feeds the field GPS accept threshold.
 - **`media`** (all authenticated): `POST /media/upload` (5 MB, magic-byte sniff, stores original bytes,
   returns instant quality flags), `GET /media/view` (tenant + vendor-fleet-confined; stored object
   untouched). **Renditions — generate once, keep:**
@@ -774,6 +776,32 @@ bulk-deactivate. Rules that matter:
   shows all the exec's own recces across every RS (`GET /v1/recce`, vendor + submitter scoped, 200/page).
   Rows carry `site.lat/lng` for the distance sort, so no outlet fetch. "Recce to do" keeps RS compulsory.
   Both screens share the per-device RS filter, so "Clear" on one clears the other.
+- **Field — photo geotag (`lib/field/geo.ts`, owner 2026-12-10):** ONE shared, ref-counted high-accuracy
+  `watchPosition` (`maximumAge` 20 s). The recce capture cards (`PosmCaptureCard`: APP recce, resubmit,
+  manual recce) and the install capture screen PRE-WARM it while mounted, but only when location
+  permission is already granted (Permissions API; otherwise the prompt stays on the camera tap; a
+  permission change away from granted clears the watch, a re-grant restarts it); the watch stops when
+  the last subscriber (incl. an in-flight capture) leaves. Freshness is independent of the position
+  timestamp and of wall-clock changes: a fix's age is the monotonic time (`performance.now()`) since it
+  was RECEIVED; the position timestamp is only passed through as `capturedAt`. The FIRST fix a watch
+  delivers — also the first after the page was hidden ≥ 60 s (`GEO_RESUME_RESET_MS`; a shorter hide,
+  e.g. the native-camera round-trip of every photo, does NOT reset it) or after a > 10 s gap with no fix
+  counting visible time only — and every result of the one-shot nudge may be the device's cached position (e.g. the
+  previous outlet), so it is never instant-accepted — only a fallback, and a live fix is always
+  preferred over it — on the geofenced recce/install capture only: unfenced screens (sites/work
+  nearest-first sort, `FieldInput` task GPS) pass `trustFirstFix`, which lets just their own captures
+  accept such a fix at once. Fixes with non-finite lat/lng are ignored. `capture()` takes a fresh
+  (received ≤ 10 s ago) LIVE fix at or under the accept threshold at once — threshold = min(50 m, the
+  tenant's GPS-accuracy cap from `GET /settings/capture/field`, via `lib/field/capture-policy.ts`: one
+  shared request, reused for 60 s); while that loads or if it fails there is NO instant accept. Else at
+  5 s it takes the best fix received during the capture or a fresh pre-warm fix (a stale pre-warm fix
+  is never used; a capture that keeps receiving fixes cannot time out); with no fix it waits up to 15 s,
+  then "took too long" (or "could not get a fix" if the device reported it unavailable). On a
+  permission-denied error a usable fix is resolved, else it rejects immediately; any other error
+  resolves early only with a LIVE usable fix (or a trusted one on unfenced screens), otherwise it keeps
+  waiting for the 5 s fallback / 15 s deadline. Ad-hoc task GPS (`FieldInput` GPS_POINT / CAMERA
+  geotag) uses a fixed 20 m instant-accept and no pre-warm. The ±N m accuracy is never shown to the rep;
+  the API's fence + accuracy cap stay the authority.
 - **Field — Nearby (`GET /v1/sites?near=lat,lng&radiusKm=`, 0.1–50 km, default 2):** same scoping as the
   list (`listWhere`). Rows = 500 nearest ∪ 500 nearest recce-to-do ∪ all the caller's ready-to-install /
   HO-rejected outlets in the radius; returns pre-cap `counts {all, recceToDo, readyToInstall}`,
