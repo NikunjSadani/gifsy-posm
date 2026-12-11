@@ -224,6 +224,24 @@ if the API is made IAM-only, the frontend SA has `roles/run.invoker` on it.
 
 ## Status log (serving SHAs — keep current on every deploy/cutover)
 
+- **2026-12-11 (cutover)** — **prod cut over to `b2b8fb1`** (`main == prod == staging`; develop carries this
+  doc-only log commit on top). GPS head start + `GET /v1/settings/capture/field` + install-page upload
+  generation token. Backup `opshub-db` id `1796965364811` ("pre-deploy b2b8fb1 gps head start").
+  `deploy-prod` run `48718348634` = success; `posm-migrate-prod-vqvlp` succeeded (no new migration).
+  Verified: `posm-api-prod` `00017-8p6` + `posm-frontend-prod` `00016-d6g` serve `b2b8fb1`@100%, no
+  ERROR logs on the new API revision, api `/health` ok, `kwalityvisibility.gifsy.in/version` = `b2b8fb1`,
+  `/v1/settings/capture/field` → 401 signed out with `private, no-store`. Full role E2E ran locally
+  2026-12-11 (recce → ASM → HO → install → auditor, plus out-of-fence refusal). Owner's real-phone outdoor
+  check still to do before Kwality field work starts (prod has 0 outlets).
+
+- **2026-12-10 (staging)** — **staging = develop = `b2b8fb1`** (GPS head start on recce/install capture +
+  `GET /v1/settings/capture/field` + install-page upload generation token; ARCHITECTURE §12 "Field — photo
+  geotag"); **prod still `65196ba`**. GitHub Test + Deploy-Staging green; no migration. Staging `/version` =
+  `b2b8fb1`; `/v1/settings/capture/field` → 200 `{geoFenceEnabled:false, maxAccuracyMeters:100}` for a
+  signed-in admin (`private, no-store`), 401 signed out. Local runtime check (simulated GPS + camera):
+  watch starts on recce-screen open, location attached ~40 ms after the shutter, watch cleared on leave,
+  field login 403 on the admin settings route. Awaiting the owner's outdoor phone check before prod.
+
 - **2026-12-09 (cutover)** — **prod cut over to `65196ba`** (`main == prod == staging`; develop carries
   this doc-only log commit on top). Multi-auditor workload split + AUDITOR_ADMIN role
   (`MULTI-AUDITOR-PLAN.md`). Backup `opshub-db` id `1796813309118` ("pre-deploy 65196ba
