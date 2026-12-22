@@ -107,6 +107,7 @@ for (const [url, ready] of [
   [`/admin/ho-review/${IO.installId}`, () => p.getByText('Before · Recce').first()],
   [`/admin/ho-review/${IU.installId}`, () => p.getByText('Before · Recce').first()],
   [`/admin/ho-review/${RC.installId}`, () => p.getByText('Before · Recce').first()],
+  ['/audit/installations', () => p.locator('a[href^="/audit/installations/"]').first()],
 ]) {
   const t0 = Date.now();
   await s.goto(url);
@@ -211,7 +212,60 @@ await s.click(p.getByRole('dialog', { name: 'Apply this element reclassification
 await p.waitForURL(/\/admin\/ho-review$/, { timeout: 15000 });
 await queueReady();
 await s.caption('The auditor now does the final audit with the new type', { ms: 3000 });
-await s.caption('That’s HO approvals: recces, audit rejections, element changes', { ms: 3200 });
+
+// ── Auditor team (multi-auditor) ────────────────────────────────────────────
+await s.caption('Auditor team: how each auditor is doing', { ms: 400 });
+await s.click(p.locator('aside').getByRole('link', { name: 'Auditor team', exact: true }));
+await p.getByRole('table', { name: 'Auditor figures' }).waitFor({ timeout: 30000 });
+await p.waitForLoadState('networkidle').catch(() => {});
+await s.pause(800);
+await s.callout({ title: 'Team performance at a glance', line: 'Workload, speed and Head Office overrules per auditor', icon: 'chart', ms: 3800, wait: false });
+await s.caption('One row per auditor for the dates you pick', { ms: 3000 });
+const figs = p.getByRole('table', { name: 'Auditor figures' });
+const th = (name) => figs.getByRole('columnheader', { name, exact: true });
+await s.caption('Workload: assigned, approved, rejected and pending now', { ms: 300 });
+await s.highlight(th('Assigned'), 1300, { wait: false });
+await s.pause(450);
+await s.highlight(th('Pending now'), 1800);
+await s.caption('Speed: average time to decide and the oldest waiting item', { ms: 300 });
+await s.highlight(th('Avg time to decide'), 1400, { wait: false });
+await s.pause(600);
+await s.highlight(th('Oldest pending'), 1800);
+await s.caption('Overruled by HO: their rejections you later approved', { ms: 300 });
+await s.highlight(th('Overruled by HO'), 2600);
+
+// ── Audit queue: every auditor's work, "Assigned to" ────────────────────────
+// Head Office has no menu link to the audit console — it is opened at its address (/audit).
+await s.caption('Head Office can also open the audit queue, at /audit', { ms: 1400 });
+await s.goto('/audit/installations');
+await p.getByRole('heading', { name: 'Audit queue' }).waitFor({ timeout: 30000 });
+await p.locator('a[href^="/audit/installations/"]').first().waitFor({ timeout: 30000 });
+await imagesLoaded();
+await s.pause(1200);
+await s.pause(600);
+await s.caption('Every auditor’s waiting installations, with who it is assigned to', { ms: 300 });
+await s.highlight(p.getByText('Assigned to', { exact: true }).nth(1).locator('..'), 2600);
+const focusName = 'Kavita Menon';
+await s.caption(`Filter by auditor, e.g. ${focusName}`, { ms: 500 });
+const asel = p.locator('#assignee-filter');
+await s.click(asel, { pauseAfter: 300 });
+await asel.selectOption({ label: focusName });
+await p.waitForLoadState('networkidle').catch(() => {});
+await imagesLoaded();
+await s.pause(1600);
+await s.caption('Open one — Head Office can still audit any installation', { ms: 500 });
+const qrow = p.locator('a[href^="/audit/installations/"]').first();
+await s.click(qrow, { pauseAfter: 300 });
+await p.getByRole('heading', { level: 1 }).waitFor({ timeout: 30000 });
+await p.waitForLoadState('networkidle').catch(() => {});
+await imagesLoaded();
+await s.pause(800);
+const approveBtn = p.getByRole('button', { name: /^Approve/ }).first();
+await s.caption('Approve or reject it yourself — the decision is credited to you', { ms: 3000 });
+await s.clearCaption(); // the decision buttons sit in the bottom bar, under the caption
+await s.moveTo(approveBtn);
+await s.highlight(p.getByRole('button', { name: /^Reject/ }).first().locator('..'), 2600);
+await s.caption('That’s HO approvals: recces, audit rejections, element changes, team', { ms: 3200 });
 await s.hideCursor();
 
 const res = await s.finish();

@@ -21,6 +21,39 @@ const toJson = (v: unknown): Prisma.InputJsonValue =>
   JSON.parse(JSON.stringify(v)) as Prisma.InputJsonValue;
 
 /**
+ * The outlet DETAILS a manual walk-in captures onto its provisional Site (RecceService manual create:
+ * address / phone / pincode / beatName) that HO attach carries onto the existing target outlet — ONLY
+ * where the target's value is blank (owner decision 2026-12-21). Identity / geo / fleet / lifecycle
+ * fields (code, name, lat, lng, vendorId, status, asmIdCode, …) are NEVER copied.
+ */
+export const WALK_IN_FILL_FIELDS = ['address', 'phone', 'pincode', 'beatName'] as const;
+export type WalkInFillField = (typeof WALK_IN_FILL_FIELDS)[number];
+type WalkInDetails = Partial<Record<WalkInFillField, string | null>>;
+
+const isBlank = (v: string | null | undefined): boolean => v == null || v.trim() === '';
+
+/**
+ * Plan the blank-only fill: for each {@link WALK_IN_FILL_FIELDS} field where the TARGET is null / empty
+ * / whitespace AND the walk-in SOURCE has a non-blank value → `{ field, seen: <target's current value>,
+ * value: <trimmed source> }`. A set target value is never in the plan; a blank source is ignored.
+ */
+export function planWalkInFill(
+  source: WalkInDetails,
+  target: WalkInDetails,
+): { field: WalkInFillField; seen: string | null; value: string }[] {
+  const plan: { field: WalkInFillField; seen: string | null; value: string }[] = [];
+  for (const field of WALK_IN_FILL_FIELDS) {
+    const src = source[field];
+    if (isBlank(src) || !isBlank(target[field])) continue;
+    plan.push({ field, seen: target[field] ?? null, value: (src as string).trim() });
+  }
+  return plan;
+}
+
+/** The AuditLog reason stamped on the target SITE row for the attach-time blank fill. */
+const WALK_IN_FILL_REASON = 'blank details filled from manual-recce walk-in on attach';
+
+/**
  * The recce-HO review shape — the recce's site, submitter, the POSM lines + photo view-paths (so
  * the HO console can render what the ASM approved) PLUS the current HO decision state. Mirrors the
  * ASM review include (ApprovalService.RECCE_INCLUDE) with the HO reviewer relation added.
@@ -257,7 +290,7 @@ export class RecceHoReviewService {
     user: JwtPayload,
     recce: {
       id: string; clientId: string; status: string; hoReviewStatus: string;
-      site: { id: string; code: string; name: string; vendorId: string | null };
+      site: { id: string; code: string; name: string; vendorId: string | null } & WalkInDetails;
     },
     dto: RecceHoApproveDto,
   ) {
@@ -288,7 +321,11 @@ export class RecceHoReviewService {
         .filter((sid) => sid !== recce.site.id);
       const other = ids.length === 0 ? null : await this.prisma.site.findFirst({
         where: { clientId: recce.clientId, id: { in: ids } },
-        select: { id: true, code: true, name: true, vendorId: true, status: true, lat: true, lng: true },
+        select: {
+          id: true, code: true, name: true, vendorId: true, status: true, lat: true, lng: true,
+          // The target's current details — attach fills ONLY the blank ones from the walk-in.
+          address: true, phone: true, pincode: true, beatName: true,
+        },
       });
       if (other) {
         if (!dto.attachToExisting) {
@@ -388,14 +425,16 @@ export class RecceHoReviewService {
    * master): re-point the recce onto `other`, approve it (status + hoReviewStatus APPROVED), and — if
    * the recce's OWN outlet was a provisional `MAN-` walk-in now left empty — deactivate that orphan.
    * No duplicate outlet, no rename. The caller has already enforced same-tenant + same-fleet.
+   * The walk-in's captured details (address / phone / pincode / beat — {@link WALK_IN_FILL_FIELDS})
+   * fill the target's BLANK fields only, never overwriting a set value, audited on the target SITE.
    */
   private attachAndApprove(
     user: JwtPayload,
     recce: {
       id: string; clientId: string; status: string; hoReviewStatus: string;
-      site: { id: string; code: string; name: string; vendorId: string | null };
+      site: { id: string; code: string; name: string; vendorId: string | null } & WalkInDetails;
     },
-    other: { id: string; code: string; name: string; vendorId: string | null },
+    other: { id: string; code: string; name: string; vendorId: string | null } & WalkInDetails,
     geoUpdate: {
       captureLat?: number | null; captureLng?: number | null; captureAccuracy?: number | null;
       distanceMeters?: number | null; geoFenceOk?: boolean | null;
@@ -437,6 +476,37 @@ export class RecceHoReviewService {
             entityId: other.id,
             oldValues: toJson({ vendorId: null }),
             newValues: toJson({ vendorId: recce.site.vendorId, reason: 'fleet adopted on manual-recce attach', recceId: id }),
+            metadata: { clientId: user.clientId } as Prisma.InputJsonValue,
+          },
+        });
+      }
+
+      // Carry the walk-in's captured details onto the target — BLANK fields only (owner decision
+      // 2026-12-21: never overwrite an existing value). Each write is guarded on the value we saw
+      // (null / the exact blank string), so a value set concurrently matches 0 rows and is left
+      // alone; only fields actually written are audited (one SITE row, old → new). Nothing to fill
+      // → no write, no audit row.
+      const filledOld: Record<string, string | null> = {};
+      const filledNew: Record<string, string> = {};
+      for (const { field, seen, value } of planWalkInFill(recce.site, other)) {
+        const { count } = await tx.site.updateMany({
+          where: { id: other.id, [field]: seen },
+          data: { [field]: value },
+        });
+        if (count === 1) {
+          filledOld[field] = seen;
+          filledNew[field] = value;
+        }
+      }
+      if (Object.keys(filledNew).length > 0) {
+        await tx.auditLog.create({
+          data: {
+            actorId: user.sub,
+            action: 'UPDATE',
+            entityType: 'SITE',
+            entityId: other.id,
+            oldValues: toJson(filledOld),
+            newValues: toJson({ ...filledNew, reason: WALK_IN_FILL_REASON, recceId: id, fromSiteId: sourceSiteId }),
             metadata: { clientId: user.clientId } as Prisma.InputJsonValue,
           },
         });
@@ -560,7 +630,14 @@ export class RecceHoReviewService {
         id: true, clientId: true, status: true, hoReviewStatus: true, recceMode: true,
         // vendorId: the re-parent attach (approveManual) may only move a recce onto an outlet of the
         // SAME fleet, so we compare the source outlet's vendor to the attach target's.
-        site: { select: { id: true, code: true, name: true, vendorId: true } },
+        // address/phone/pincode/beatName: the walk-in's captured details, carried onto an attach
+        // target's BLANK fields (planWalkInFill).
+        site: {
+          select: {
+            id: true, code: true, name: true, vendorId: true,
+            address: true, phone: true, pincode: true, beatName: true,
+          },
+        },
       },
     });
     if (!recce) throw new NotFoundException('Recce not found');

@@ -224,6 +224,14 @@ if the API is made IAM-only, the frontend SA has `roles/run.invoker` on it.
 
 ## Status log (serving SHAs — keep current on every deploy/cutover)
 
+- **2026-12-21 (staging)** — develop pushed with the vendor-sort + walk-in-attach batch (staging only;
+  prod stays `b2b8fb1`). Outlet report vendor sort A→Z and Z→A puts vendor-less outlets last (screen +
+  xlsx); HO attaching a walk-in (MANUAL) recce to an existing outlet fills only that outlet's BLANK
+  address / phone / pincode / beat from the walk-in, with one SITE UPDATE audit row. No migration.
+  Gates: api tsc 0, jest 1725 passed (18 skipped), nest build 0; FE tsc 0, eslint 0, vitest 1276, next
+  build 0. Runtime-verified on local posm_demo (36-page vendor sort both ways; attach filled
+  phone+pincode, kept address, audit row exact). Also re-recorded training videos 3/5/6/7 (scripts only).
+
 - **2026-12-11 (cutover)** — **prod cut over to `b2b8fb1`** (`main == prod == staging`; develop carries this
   doc-only log commit on top). GPS head start + `GET /v1/settings/capture/field` + install-page upload
   generation token. Backup `opshub-db` id `1796965364811` ("pre-deploy b2b8fb1 gps head start").

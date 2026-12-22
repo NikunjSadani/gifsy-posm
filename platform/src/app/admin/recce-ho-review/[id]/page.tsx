@@ -470,8 +470,10 @@ export default function RecceHoReviewDetailPage({ params }: { params: Promise<{ 
                 <>
                   Attach this recce to <span className="font-semibold">{attachTarget.name}</span>{' '}
                   (Outlet ID <span className="font-semibold">{attachTarget.id}</span>)? It will be
-                  recorded against that existing outlet — the walk-in details you entered won&apos;t
-                  create a new outlet. This can&apos;t be undone from here.
+                  recorded against that existing outlet — the walk-in details captured in the field won&apos;t
+                  create a new outlet. Any empty address, phone, pincode or beat on that outlet is
+                  filled from this walk-in; details it already has are kept. This can&apos;t be undone
+                  from here.
                 </>
               ) : null
             }

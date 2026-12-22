@@ -1615,6 +1615,107 @@ describe('Recce Report click-to-sort (whitelist + outlet-level DB orderBy, serve
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Vendor sort: vendor-less outlets LAST in BOTH directions (like every other blank cell)
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Recce Report — Vendor sort puts vendor-less outlets LAST (asc AND desc)', () => {
+  const vs = (id: string, vendorName: string | null): RepSite =>
+    ({
+      ...sampleSite(),
+      id,
+      code: id.toUpperCase(),
+      vendorId: vendorName ? `v-${vendorName}` : null,
+      vendor: vendorName ? { name: vendorName } : null,
+      recces: [], // all mode → exactly one "Not started" row per outlet (row id `site-<id>`)
+    }) as unknown as RepSite;
+  // Deliberately interleaved ids so neither id order nor list order hides a bug.
+  const sites = () => [vs('s1', null), vs('s2', 'Beta'), vs('s3', 'Alpha'), vs('s4', null), vs('s5', 'Beta')];
+
+  /**
+   * A `site.findMany` with REAL Postgres semantics for `ORDER BY vendor.name <dir>, id ASC` (LEFT
+   * JOIN): a NULL name sorts as larger than every value → LAST for asc, FIRST for desc. Honours the
+   * `id in` page/batch loads and the light `select` (id / vendorId / _count) shapes.
+   */
+  const pgFindMany = (list: RepSite[]) =>
+    jest.fn(async (args: any) => {
+      let out = [...list] as any[];
+      const ids: string[] | undefined = args?.where?.AND?.[1]?.id?.in ?? args?.where?.id?.in;
+      if (ids) out = out.filter((s) => ids.includes(s.id));
+      const ob = args?.orderBy;
+      if (Array.isArray(ob) && ob[0]?.vendor) {
+        const dir = ob[0].vendor.name as 'asc' | 'desc';
+        const sign = dir === 'asc' ? 1 : -1;
+        out.sort((a, b) => {
+          const an: string | null = a.vendor?.name ?? null;
+          const bn: string | null = b.vendor?.name ?? null;
+          if (an !== bn) {
+            if (an === null) return sign; // NULL is "largest"
+            if (bn === null) return -sign;
+            return (an < bn ? -1 : 1) * sign;
+          }
+          return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+        });
+      }
+      if (args?.select) {
+        return out.map((s) => ({
+          id: s.id,
+          ...(args.select.vendorId ? { vendorId: s.vendorId } : {}),
+          ...(args.select._count ? { _count: { recces: s.recces.length } } : {}),
+        }));
+      }
+      return out;
+    });
+
+  const ids = (rows: { id: string }[]) => rows.map((r) => r.id);
+
+  it.each([
+    ['asc', ['site-s3', 'site-s2', 'site-s5', 'site-s1', 'site-s4']],
+    ['desc', ['site-s2', 'site-s5', 'site-s3', 'site-s1', 'site-s4']],
+  ] as const)('screen %s: vendor-less outlets LAST, exact across page boundaries; xlsx order == screen order', async (dir, expected) => {
+    const { service, fns } = makeService();
+    fns.site.findMany = pgFindMany(sites());
+    const screen: string[] = [];
+    for (let page = 1; page <= 3; page++) {
+      const res = await service.outletExecution(admin(), { sortBy: 'vendor', sortDir: dir, limit: 2, page });
+      expect(res.total).toBe(5);
+      expect(res.totalOutlets).toBe(5);
+      screen.push(...ids(res.rows));
+    }
+    expect(screen).toEqual(expected);
+
+    // The .xlsx (outlet-level id-snapshot path) emits the very same order.
+    const buf = await streamToBuffer(service.outletExecutionXlsxStream(admin(), { sortBy: 'vendor', sortDir: dir }));
+    const aoa = XLSX.utils.sheet_to_json<string[]>(XLSX.read(buf, { type: 'buffer' }).Sheets['Recce Report'], { header: 1, defval: '' });
+    const h = aoa[0];
+    const xlsxCodes = aoa.slice(1).map((r) => r[h.indexOf('Outlet Code')]);
+    expect(xlsxCodes).toEqual(expected.map((id) => id.replace('site-', '').toUpperCase()));
+    // …and the blank Vendor cells are the trailing ones.
+    expect(aoa.slice(1).map((r) => r[h.indexOf('Vendor')]).slice(-2)).toEqual(['', '']);
+  });
+
+  it('xlsx vendor sort spanning >1 export batch keeps vendor-less outlets at the very end (no skip/dup)', async () => {
+    const { service, fns } = makeService();
+    // 1,500 outlets: every 3rd is vendor-less → they must ALL trail, across the 1,000-row batch boundary.
+    const many = Array.from({ length: 1500 }, (_, i) => vs(`s${String(i).padStart(4, '0')}`, i % 3 === 0 ? null : `V${i % 7}`));
+    fns.site.findMany = pgFindMany(many);
+    const buf = await streamToBuffer(service.outletExecutionXlsxStream(admin(), { sortBy: 'vendor', sortDir: 'desc' }));
+    const aoa = XLSX.utils.sheet_to_json<string[]>(XLSX.read(buf, { type: 'buffer' }).Sheets['Recce Report'], { header: 1, defval: '' });
+    const h = aoa[0];
+    const vendors = aoa.slice(1).map((r) => r[h.indexOf('Vendor')]);
+    const codes = aoa.slice(1).map((r) => r[h.indexOf('Outlet Code')]);
+    expect(codes).toHaveLength(1500);
+    expect(new Set(codes).size).toBe(1500);
+    const firstBlank = vendors.indexOf('');
+    expect(firstBlank).toBe(1000);
+    expect(vendors.slice(firstBlank).every((v) => v === '')).toBe(true);
+    // Vendor names descending before the blanks; the blank tail keeps the id tiebreak (ascending).
+    const named = vendors.slice(0, firstBlank);
+    expect([...named].sort().reverse()).toEqual(named);
+    const tail = codes.slice(firstBlank);
+    expect([...tail].sort()).toEqual(tail);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Row paging + click-to-sort on EVERY non-photo column (owner decision 2026-11-23: "page by recce row")
 // ─────────────────────────────────────────────────────────────────────────────
 describe('Recce Report — row paging + per-row column sort', () => {

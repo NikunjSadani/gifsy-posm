@@ -187,8 +187,13 @@ const DEFAULT_OUTLET_ORDER: Prisma.SiteOrderByWithRelationInput[] = [{ code: 'as
  * `sortBy` reaches Prisma (the DTO's `@IsIn` already 400s anything else; an unmapped key falls back to
  * the default order here too). Nullable Site columns put blanks LAST in both directions (`nulls:
  * 'last'`) so empty cells never flood page 1. `vendor` sorts by the related Vendor's name — Vendor.name
- * is non-null so Prisma offers no `nulls` option there: Postgres places vendor-less outlets LAST for
- * asc and FIRST for desc. `outletStatus` sorts by the SiteStatus enum's declaration order.
+ * is non-null so Prisma offers no `nulls` option there, and Postgres would place vendor-less outlets
+ * LAST for asc but FIRST for desc. So BOTH outlet-level ordering queries (the screen's order /
+ * ReportOrderCache entry and the .xlsx id snapshot) also select `vendorId` on a vendor sort and pass
+ * the full ordered list through {@link vendorlessLast}, which moves the vendor-less outlets (one
+ * contiguous, id-ordered block in the DB result) to the END — blanks LAST in both directions, like
+ * every other column, from ONE query (no second snapshot to drift). `outletStatus` sorts by the
+ * SiteStatus enum's declaration order.
  */
 const OUTLET_SORT_MAP: Record<OutletSortKey, (dir: ReportSortDir) => Prisma.SiteOrderByWithRelationInput> = {
   region: (sort) => ({ region: { sort, nulls: 'last' } }),
@@ -398,6 +403,17 @@ export function outletReportOrderBy(
   if (!build) return DEFAULT_OUTLET_ORDER.map((o) => ({ ...o }));
   const dir: ReportSortDir = sortDir === 'desc' ? 'desc' : 'asc';
   return [build(dir), { id: 'asc' }];
+}
+
+/**
+ * Vendor sort only: STABLY move the vendor-less outlets to the end of an already-DB-ordered list
+ * (`[{ vendor: { name } }, { id: 'asc' }]`). In that DB result the vendor-less outlets tie on a NULL
+ * name, so they form ONE contiguous block already ordered by the `id` tiebreak (first for desc, last
+ * for asc); a stable partition keeps both halves' DB order exactly. Any other sort → unchanged.
+ */
+export function vendorlessLast<T extends { vendorId?: string | null }>(sortBy: string | undefined, rows: T[]): T[] {
+  if (sortBy !== 'vendor') return rows;
+  return [...rows.filter((r) => r.vendorId != null), ...rows.filter((r) => r.vendorId == null)];
 }
 
 /** The raw digest counts for one tenant (all tenant-scoped, never cross-tenant). */
@@ -1176,10 +1192,15 @@ export class ReportsService {
     const counted = await this.prisma.site.findMany({
       where,
       orderBy: outletReportOrderBy(sortBy, sortDir),
-      select: { id: true, _count: { select: { recces: reportRowCountSelect(mode) } } },
+      select: {
+        id: true,
+        // vendorId only for a Vendor sort — vendorlessLast moves the vendor-less outlets to the end.
+        ...(sortBy === 'vendor' ? { vendorId: true } : {}),
+        _count: { select: { recces: reportRowCountSelect(mode) } },
+      },
     });
     const outlets: { id: string; n: number }[] = [];
-    for (const s of counted) {
+    for (const s of vendorlessLast(sortBy, counted as { id: string; vendorId?: string | null; _count?: { recces: number } }[])) {
       const n = rowsForCount(mode, s._count?.recces ?? 0);
       if (n > 0) outlets.push({ id: s.id, n });
     }
@@ -1433,7 +1454,14 @@ export class ReportsService {
       let offset = 0;
       nextBatch = async () => {
         if (ids === null) {
-          ids = (await this.prisma.site.findMany({ where, orderBy, select: { id: true } })).map((s) => s.id);
+          // Same ordering as the screen's outletOrder: a Vendor sort also selects vendorId and moves
+          // the vendor-less outlets to the end (vendorlessLast) — identical order, screen vs file.
+          const snap = await this.prisma.site.findMany({
+            where,
+            orderBy,
+            select: q.sortBy === 'vendor' ? { id: true, vendorId: true } : { id: true },
+          });
+          ids = vendorlessLast(q.sortBy, snap as { id: string; vendorId?: string | null }[]).map((s) => s.id);
         }
         // streamXlsx ends on the first EMPTY batch, so keep pulling slices until one yields rows (a
         // slice can come back empty if its outlets were deleted mid-export) or the snapshot is done.

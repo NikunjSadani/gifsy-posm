@@ -35,6 +35,15 @@ await s.context.route('**/api/media/view**', async (route) => {
 const T0 = Date.now();
 const log = (m) => console.log(`[v3 +${((Date.now() - T0) / 1000).toFixed(0)}s] ${m}`);
 setTimeout(() => fail(s, 'v3-watchdog', new Error('watchdog: take exceeded 8 min')), 8 * 60 * 1000).unref();
+// Evidence for the "GPS head start" callout: the photo upload only starts once the location is in
+// hand (install page: `await geo.capture()` then `uploadMedia`), so shutter → upload-request = GPS wait.
+let tShotGlobal = 0;
+page.on('request', (r) => {
+  if (tShotGlobal && r.method() === 'POST' && /\/api\/media/.test(r.url())) {
+    console.log(`[v3] GPS wait: shutter → upload request ${Date.now() - tShotGlobal} ms`);
+    tShotGlobal = 0;
+  }
+});
 const apiErrors = [];
 page.on('response', (r) => {
   if (r.url().includes('/auth/')) log(`auth ${r.status()} ${r.request().method()} ${r.url()}`);
@@ -95,7 +104,7 @@ try {
   await waitTiles();
   await sleep(1200);
   await s.caption('Your outlets around you, within the radius you pick', { ms: 400 });
-  await s.callout({ title: 'Nearby outlets by distance', line: '1, 2, 5 or 10 km around your location', icon: 'nearby', wait: false });
+  await s.callout({ title: 'Nearby outlets by distance', line: 'From 1 km up to 50 km around your location', icon: 'nearby', wait: false });
   await sleep(3000);
   await s.caption('Tap “Install” to see only outlets ready to install', { ms: 400 });
   await s.click(page.getByRole('tab', { name: 'Install' }), { pauseAfter: 600 });
@@ -128,6 +137,17 @@ try {
   // ── 3. At the outlet: open it from Installation ───────────────────────────
   log('to outlet');
   await s.setLocation({ lat: target.site.lat, lng: target.site.lng });
+  // A real phone's GPS keeps reporting a fresh fix about once a second. Chromium's emulated
+  // geolocation only reports on a change, so nudge it by < 1 m every second (accuracy 8 m) — this is
+  // what lets the install screen's background location watch (the "GPS head start",
+  // platform/src/lib/field/geo.ts prewarm) hold a LIVE fix before the shutter, exactly as on a phone.
+  let jit = 0;
+  const gpsTimer = setInterval(() => {
+    jit++;
+    const d = (jit % 2 ? 1 : -1) * 0.000004;
+    s.context.setGeolocation({ latitude: target.site.lat + d, longitude: target.site.lng - d, accuracy: 8 }).catch(() => {});
+  }, 1000);
+  gpsTimer.unref();
   await s.caption('At the outlet, open the Installation tab again', { ms: 400 });
   await s.click(page.getByRole('link', { name: 'Installation' }), { pauseAfter: 600 });
   await page.waitForURL(/\/field\/work/, { timeout: 20000 });
@@ -185,15 +205,24 @@ try {
     await page.getByRole('button', { name: 'Capture photo' }).waitFor({ timeout: 15000 });
     if (i === 0) {
       await s.callout({ title: 'Camera-only, tamper-resistant photos', line: 'No gallery uploads; reused photos are rejected', icon: 'camera', wait: false });
-      await s.caption('Frame the installed element and capture', { ms: 2600 });
+      await s.caption('Frame the installed element and capture', { ms: 3300 });
+      await s.caption('Your location is already being found in the background', { ms: 400 });
+      await s.callout({ title: 'Location found while you frame', line: 'No waiting for GPS after the photo', icon: 'map-pin', wait: false, ms: 4000 });
+      await sleep(2200);
     } else {
       await sleep(1600);
     }
-    await s.click(page.getByRole('button', { name: 'Capture photo' }), { pauseAfter: 600 });
+    const tShot = Date.now();
+    const shutter = page.getByRole('button', { name: 'Capture photo' });
+    await s.moveTo(shutter);
+    tShotGlobal = Date.now() + 470; // click() below waits ~470 ms (pauseBefore + ripple) before the real click
+    await s.click(shutter, { pauseAfter: 0 });
     await page.getByText(UPLOADED).nth(i).waitFor({ timeout: 25000 });
+    log(`element ${i + 1}: shutter → "Uploaded" + location in ${((Date.now() - tShot) / 1000).toFixed(1)} s`);
+    await sleep(600);
     const cardEl = page.getByText(UPLOADED).nth(i);
     if (i === 0) {
-      await s.caption('Uploaded with the GPS location — compare the two halves', { ms: 300 });
+      await s.caption('The photo uploads with its GPS location already attached', { ms: 300 });
       await s.scrollTo(page.getByRole('img', { name: 'Captured photo preview' }).first(), { block: 'center', pauseAfter: 400 });
       await s.highlight(cardEl, 2600);
     } else {

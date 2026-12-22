@@ -33,7 +33,12 @@ function makePrisma() {
     imageHash: { findMany: jest.fn().mockResolvedValue([]) },
     // Site used by the manual-recce Outlet-ID exists-check + code write at approve.
     // findFirst = the tenant-scoped read of the colliding outlet resolved by $queryRaw (below).
-    site: { findFirst: jest.fn().mockResolvedValue(null), update: jest.fn().mockResolvedValue({}) },
+    // updateMany = the guarded blank-only fill of the attach target's details from the walk-in.
+    site: {
+      findFirst: jest.fn().mockResolvedValue(null),
+      update: jest.fn().mockResolvedValue({}),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+    },
     // Installation count backs the attach orphan-cleanup guard (0 = source outlet now empty).
     installation: { count: jest.fn().mockResolvedValue(0) },
     auditLog: { create: jest.fn().mockResolvedValue({}) },
@@ -543,6 +548,130 @@ describe('RecceHoReviewService.approve — MANUAL recces (Outlet-ID gate)', () =
     expect(fns.recce.update.mock.calls[0][0].data).toMatchObject({ siteId: 's2', status: 'APPROVED', hoReviewStatus: 'APPROVED' });
     // Manual is outside the app flow: no outlet-closed query on the HO attach path.
     expect(fns.recce.findFirst.mock.calls.some((c: any[]) => isClosureQuery(c[0]))).toBe(false);
+  });
+
+  // ── ATTACH carries the walk-in's captured details onto the target — BLANK fields only ──────────
+  describe('ATTACH fills the target outlet\'s BLANK details from the walk-in (never overwrites)', () => {
+    const FILL_REASON = 'blank details filled from manual-recce walk-in on attach';
+    const attach = async (
+      source: Record<string, unknown>,
+      target: Record<string, unknown>,
+      tweak?: (fns: Record<string, any>) => void,
+    ) => {
+      const { prisma, fns } = makePrisma();
+      routeHo(fns, manualRecce({ site: { id: 's1', code: 'MAN-abc', name: 'Prov Shop', vendorId: 'V1', ...source } }));
+      siteHit(fns, { id: 's2', code: 'OUT-9', name: 'Shah Stores', vendorId: 'V1', status: 'ACTIVE', ...target });
+      fns.recce.update.mockResolvedValue({ id: 'rM', siteId: 's2' });
+      tweak?.(fns);
+      const svc = new RecceHoReviewService(prisma);
+      await svc.approve(user({ role: 'CLIENT_ADMIN', sub: 'ho-1', clientId: 'c1' }), 'rM', { outletId: 'OUT-9', attachToExisting: true });
+      const fillAudits = fns.auditLog.create.mock.calls
+        .map((c: any[]) => c[0].data)
+        .filter((d: any) => d.entityType === 'SITE' && d.entityId === 's2' && JSON.stringify(d.newValues).includes(FILL_REASON));
+      return { fns, fillAudits };
+    };
+
+    it('fills ONLY the target\'s blank (null / empty / whitespace) fields, trimmed; never overwrites a set one', async () => {
+      const { fns, fillAudits } = await attach(
+        { address: '  12 Main St ', phone: '9876543210', pincode: ' 560001 ', beatName: 'Beat 4' },
+        { address: null, phone: '9000000000', pincode: '   ', beatName: '' },
+      );
+      // One guarded write per filled field, each pinned to the value we saw (blank) — a concurrent
+      // fill in between matches 0 rows instead of being overwritten.
+      const writes = fns.site.updateMany.mock.calls.map((c: any[]) => c[0]);
+      expect(writes).toEqual([
+        { where: { id: 's2', address: null }, data: { address: '12 Main St' } },
+        { where: { id: 's2', pincode: '   ' }, data: { pincode: '560001' } },
+        { where: { id: 's2', beatName: '' }, data: { beatName: 'Beat 4' } },
+      ]);
+      // The set phone is never touched — by any write.
+      expect(writes.some((w: any) => 'phone' in w.data)).toBe(false);
+      expect(fns.site.update.mock.calls.some((c: any[]) => c[0].where.id === 's2' && 'phone' in c[0].data)).toBe(false);
+      // ONE audit row on the target SITE with EXACTLY the filled fields, old → new.
+      expect(fillAudits).toHaveLength(1);
+      expect(fillAudits[0]).toMatchObject({ actorId: 'ho-1', action: 'UPDATE', entityType: 'SITE', entityId: 's2' });
+      expect(fillAudits[0].oldValues).toEqual({ address: null, pincode: '   ', beatName: '' });
+      expect(fillAudits[0].newValues).toEqual({
+        address: '12 Main St', pincode: '560001', beatName: 'Beat 4',
+        reason: FILL_REASON, recceId: 'rM', fromSiteId: 's1',
+      });
+    });
+
+    it('blank / whitespace-only walk-in values are NOT copied', async () => {
+      const { fns, fillAudits } = await attach(
+        { address: '   ', phone: '', pincode: null, beatName: 'Beat 4' },
+        { address: null, phone: null, pincode: null, beatName: null },
+      );
+      expect(fns.site.updateMany.mock.calls.map((c: any[]) => c[0].data)).toEqual([{ beatName: 'Beat 4' }]);
+      expect(fillAudits).toHaveLength(1);
+      expect(fillAudits[0].oldValues).toEqual({ beatName: null });
+    });
+
+    it('nothing blank on the target → no fill write, no fill audit row (attach still approves)', async () => {
+      const { fns, fillAudits } = await attach(
+        { address: 'A', phone: '1', pincode: '2', beatName: 'B' },
+        { address: 'X', phone: '9', pincode: '8', beatName: 'Y' },
+      );
+      expect(fns.site.updateMany).not.toHaveBeenCalled();
+      expect(fillAudits).toHaveLength(0);
+      expect(fns.recce.update.mock.calls[0][0].data).toMatchObject({ siteId: 's2', status: 'APPROVED' });
+    });
+
+    it('a field filled concurrently (guarded write matches 0 rows) is NOT overwritten and NOT audited', async () => {
+      const { fillAudits } = await attach(
+        { address: '12 Main St', pincode: '560001' },
+        { address: null, pincode: null },
+        (fns) => fns.site.updateMany.mockImplementation(async (a: any) => ({ count: 'address' in a.data ? 0 : 1 })),
+      );
+      expect(fillAudits).toHaveLength(1);
+      expect(fillAudits[0].oldValues).toEqual({ pincode: null });
+      expect(fillAudits[0].newValues).toMatchObject({ pincode: '560001' });
+      expect(fillAudits[0].newValues).not.toHaveProperty('address');
+    });
+
+    it('never copies identity/geo/fleet fields (code, name, lat, lng, vendor, status) from the walk-in', async () => {
+      const { fns } = await attach(
+        { address: 'A', name: 'Walk-in Name', lat: 1, lng: 2, status: 'ACTIVE' },
+        { address: null, name: 'Shah Stores', lat: null, lng: null },
+      );
+      expect(fns.site.updateMany).toHaveBeenCalledTimes(1); // only the blank address
+      for (const c of fns.site.updateMany.mock.calls) {
+        for (const k of Object.keys(c[0].data)) expect(['address', 'phone', 'pincode', 'beatName']).toContain(k);
+      }
+    });
+
+    it('the fill runs INSIDE the attach transaction, after the guarded recce re-parent', async () => {
+      const order: string[] = [];
+      await attach(
+        { pincode: '560001' },
+        { pincode: null },
+        (fns) => {
+          fns.$transaction.mockImplementation((fn: any) => { order.push('tx'); return fn(fns); });
+          fns.recce.update.mockImplementation(async () => { order.push('recce'); return { id: 'rM' }; });
+          fns.site.updateMany.mockImplementation(async () => { order.push('fill'); return { count: 1 }; });
+        },
+      );
+      expect(order.slice(0, 3)).toEqual(['tx', 'recce', 'fill']);
+    });
+
+    it('a lost HO race (recce already decided) → 409 and NO fill write', async () => {
+      const { prisma, fns } = makePrisma();
+      routeHo(fns, manualRecce({ site: { id: 's1', code: 'MAN-abc', name: 'Prov Shop', vendorId: 'V1', pincode: '560001' } }));
+      siteHit(fns, { id: 's2', code: 'OUT-9', name: 'Shah Stores', vendorId: 'V1', status: 'ACTIVE', pincode: null });
+      fns.recce.update.mockRejectedValue(notFoundError());
+      const svc = new RecceHoReviewService(prisma);
+      await expect(
+        svc.approve(user({ role: 'CLIENT_ADMIN', clientId: 'c1' }), 'rM', { outletId: 'OUT-9', attachToExisting: true }),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(fns.site.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('loads the walk-in\'s and the target\'s detail fields (so the fill can see them)', async () => {
+      const { fns } = await attach({}, {});
+      const load = fns.recce.findFirst.mock.calls.map((c: any[]) => c[0]).find((a: any) => a.select?.site);
+      expect(load.select.site.select).toMatchObject({ address: true, phone: true, pincode: true, beatName: true });
+      expect(fns.site.findFirst.mock.calls[0][0].select).toMatchObject({ address: true, phone: true, pincode: true, beatName: true });
+    });
   });
 
   it('without attachToExisting a colliding Outlet ID still 409s (default stays "pick another ID")', async () => {

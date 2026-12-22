@@ -322,7 +322,15 @@ SUBMITTED + NONE recce reads "ASM approval pending"); on the geo map it stays in
 2. **HO recce review** `approveManual`: Outlet ID is mandatory (unless the attached outlet already has a
    real code), checked for collisions case-insensitively (409 naming the clash, or attach-to-existing
    when requested; re-confirming the outlet's own code in another case is not a rename); on
-   approve sets both `status=APPROVED` and `hoReviewStatus=APPROVED`.
+   approve sets both `status=APPROVED` and `hoReviewStatus=APPROVED`. **Attach-to-existing** (only from
+   a provisional walk-in, onto an ACTIVE same-fleet or fleet-less outlet) also copies the walk-in's
+   captured details — `WALK_IN_FILL_FIELDS` = address / phone / pincode / beatName, trimmed — onto the
+   target **only where the target's field is null/blank; never overwriting a set value** (owner decision
+   2026-12-21). Same transaction as the attach; each write is guarded on the blank value seen (a
+   concurrent fill matches 0 rows and is kept); the fields actually written get ONE `SITE` `UPDATE`
+   AuditLog row (old → new, reason "blank details filled from manual-recce walk-in on attach"); nothing
+   to fill → no write, no row. Code/name/lat/lng/vendor/status are never copied. (The FIELD-side
+   manual create that resolves to an existing outlet by Outlet ID still never writes the master.)
 
 ### Recce — resubmit (both modes)
 `POST /v1/recce/:id/resubmit` (only an **HO-rejected** recce, APP or MANUAL — the ASM-rejected APP recce
@@ -510,7 +518,10 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
   400) + `sortDir` asc|desc, exact across pages. Two paths: (1) default / OUTLET-LEVEL key
   (`OUTLET_SORT_KEYS` region/state/cluster/asmId/rsCode/rsName/outletCode/outletName/beatName/
   outletStatus/address/pincode/lat/lng/outletUploadDate/vendor) → a fixed Site `orderBy` (nullable
-  `nulls: 'last'`; outletStatus = enum order, outletCode = raw code) + `{ id: 'asc' }`, ONE light query
+  `nulls: 'last'`; outletStatus = enum order, outletCode = raw code; `vendor` = related Vendor.name,
+  which Prisma can't give `nulls`, so the same query also selects `vendorId` and `vendorlessLast`
+  stably moves the vendor-less block to the END — vendor-less outlets LAST in both directions, applied
+  identically to the screen order/cache and the .xlsx id snapshot) + `{ id: 'asc' }`, ONE light query
   of ids + mode-filtered `_count.recces` finds the page's outlets, which are loaded in full and sliced
   to the 50-row window; (2) any other column → a ROW SORT-KEY pass: id-cursor batches of 2,000 outlets
   with a minimal select (`rowSortSelect`: recce + installation scalars; posms only for `el1*/el2*`,

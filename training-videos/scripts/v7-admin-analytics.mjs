@@ -87,6 +87,17 @@ try {
   await page.waitForURL((u) => u.pathname.startsWith('/admin/analytics'), { timeout: 30000 });
   await page.getByTestId('funnel-stages').waitFor({ timeout: 30000 });
   await page.locator('.analytics-cluster').first().waitFor({ timeout: 30000 });
+  // Pre-roll (trimmed): build the same PPT once off-camera so the photo files are warm on the local
+  // demo server (the first, cold build stalled the busy button for ~18 s on camera).
+  const warm = await page.evaluate(async () => {
+    const j = await (await fetch('/api/reports/outlet-execution?mode=installed&town=Andheri&page=1&limit=3')).json();
+    const rows = (j.data || j).rows || [];
+    const codes = rows.map((r) => r.outletCode).filter(Boolean).slice(0, 3);
+    const t0 = Date.now();
+    if (codes.length) await (await fetch(`/api/reports/outlet-execution.pptx?mode=installed&outletCodes=${codes.join(',')}`)).arrayBuffer();
+    return `${codes.join(',')} ${Date.now() - t0} ms`;
+  });
+  console.log(`[v7] PPT warm-up ${warm}`);
   await settle(2500);
   s.markStart();
 
@@ -101,7 +112,8 @@ try {
   await sheet().locator('.overflow-y-auto').first().evaluate((el) => el.scrollBy({ top: 260, behavior: 'smooth' })).catch(() => {});
   await sleep(1600);
   await s.caption('Export Excel downloads every record in the list', { ms: 600 });
-  await download(() => s.click(sheet().getByRole('link', { name: 'Export these records to Excel' }), { pauseAfter: 400 }), 'drilldown-pending-ho.xlsx');
+  await download(() => s.click(sheet().getByRole('button', { name: 'Export these records to Excel' }), { pauseAfter: 400 }), 'drilldown-pending-ho.xlsx');
+  await page.getByText('Your Excel file is downloading').waitFor({ timeout: 30000 }).catch(() => console.warn('[v7] no drill-down export toast'));
   await sleep(1400);
   await closeSheet();
 
@@ -227,10 +239,31 @@ try {
   const boxes = page.getByRole('checkbox', { name: /Select outlet .* for PPT export/ });
   for (let i = 0; i < 3; i++) await s.click(boxes.nth(i), { pauseAfter: 600 });
   await s.callout({ title: 'One-click PPT & Excel', line: 'Client-ready exports, straight from the report', icon: 'export', wait: false, ms: 4000 });
+  await s.caption('Export PPT: each ticked outlet becomes one slide, with photos', { ms: 0 });
+  const tPpt = Date.now();
   await download(() => s.click(page.getByRole('button', { name: /Export PPT/ }), { pauseAfter: 300 }), 'recce-report.pptx');
   await page.getByText('PPT downloaded').waitFor({ timeout: 30000 }).catch(() => {});
+  console.log(`[v7] PPT export took ${Date.now() - tPpt} ms`);
   await sleep(1800);
-  await s.caption('Download .xlsx gives the same report as a spreadsheet', { ms: 600 });
+  // Cost columns — server-driven, only for admin callers (api/src/reports/reports.controller.ts).
+  const costTh = page.getByRole('columnheader', { name: 'Installation Cost' });
+  if (await costTh.count()) {
+    await s.caption('Admins also see each element’s cost and its payment status', { ms: 300 });
+    await page.getByRole('columnheader', { name: 'Element 1 Cost' }).evaluate((el) => {
+      const box = el.closest('.overflow-auto');
+      box.scrollTo({ left: el.offsetLeft - 80, behavior: 'smooth' });
+    });
+    await sleep(1400);
+    await s.highlight(costTh, 2400, { wait: false });
+    await sleep(600);
+    await s.highlight(page.getByRole('columnheader', { name: 'Payment Status' }), 2000);
+    await s.caption('Cost = approved rate × installed size or count', { ms: 2800 });
+    await page.locator('table').first().evaluate((t) => t.closest('.overflow-auto').scrollTo({ left: 0, behavior: 'smooth' }));
+    await sleep(1000);
+  } else {
+    console.warn('[v7] no cost columns on the report');
+  }
+  await s.caption('Download .xlsx gives the same report, cost columns included', { ms: 600 });
   await download(() => s.click(page.getByRole('button', { name: 'Download .xlsx' }), { pauseAfter: 300 }), 'recce-report.xlsx');
   await page.getByText('Report downloaded').waitFor({ timeout: 30000 }).catch(() => console.warn('[v7] no "Report downloaded" toast'));
   await sleep(1600);
@@ -251,10 +284,10 @@ try {
   await s.click(nav('Analytics'));
   await settle(2000);
   const t1 = Date.now();
-  await download(() => s.click(page.getByRole('link', { name: 'Export to Excel' }), { pauseAfter: 300 }), 'outlet-execution-report.xlsx');
+  await download(() => s.click(page.getByRole('button', { name: 'Export to Excel' }), { pauseAfter: 300 }), 'outlet-execution-report.xlsx');
   console.log(`[v7] outlet report downloaded in ${Date.now() - t1} ms`);
-  // This export is a plain download link (no in-app toast) — say so once the file has arrived.
-  await s.caption('The Excel file downloads to your computer', { ms: 2400 });
+  await page.getByText('Your Excel report is downloading').waitFor({ timeout: 30000 }).catch(() => console.warn('[v7] no export toast'));
+  await s.caption('“Your Excel report is downloading” confirms the export', { ms: 2600 });
   await s.caption('One report with every outlet, element, approval and audit', { ms: 3000 });
   assertClean();
   await s.hideCursor();

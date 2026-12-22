@@ -158,10 +158,12 @@ try {
   await s.caption('The admin portal opens on Analytics — covered in the next video', { ms: 2500 });
   await s.caption('Masters: vendors, users, element types and outlets', { ms: 400 });
   await s.highlight(page.locator('aside nav > div').nth(0), 2600);
-  await s.caption('Operations: manual tasks and Head Office approval queues', { ms: 400 });
+  await s.caption('Operations: manual tasks, HO approval queues and the auditor team', { ms: 400 });
   await s.highlight(page.locator('aside nav > div').nth(1), 2400);
+  await s.caption('Costs: element rates and vendor payments', { ms: 400 });
+  await s.highlight(page.locator('aside nav > div').nth(2), 2200);
   await s.caption('Reports: analytics, the Recce Report and email reports', { ms: 400 });
-  await s.highlight(page.locator('aside nav > div').nth(2), 2400);
+  await s.highlight(page.locator('aside nav > div').nth(3), 2400);
 
   // Outlets — search / filter
   await s.caption('Outlets: every outlet your vendors service', { ms: 600 });
@@ -250,15 +252,17 @@ try {
   await s.click(nav('Users'));
   await settle(1800);
   await s.click(page.getByRole('button', { name: 'New user' }), { pauseAfter: 1000 });
-  await s.caption('Roles: admin, ASM, auditor, Vendor HO and field executive', { ms: 2800 });
+  await s.caption('Roles: admin, ASM, auditor, Auditor Admin, Vendor HO, field', { ms: 2800 });
   await s.clearCaption(); // the role list opens downwards, under the caption bar
-  await s.click(page.getByRole('combobox', { name: 'Role' }), { pauseAfter: 2600 });
+  await s.click(page.getByRole('combobox', { name: 'Role' }), { pauseAfter: 900 });
+  await s.highlight(page.getByRole('option', { name: 'Auditor Admin' }), 2200);
   await s.click(page.getByRole('option', { name: 'Vendor — Field' }), { pauseAfter: 900 });
   await s.click(page.getByRole('combobox', { name: 'Vendor' }), { pauseAfter: 1600 });
   await s.click(page.getByRole('option', { name: 'Mitra Marketing (MITRA)' }), { pauseAfter: 400 });
   await s.caption('Vendor logins are linked to their vendor', { ms: 600 });
   await s.callout({ title: 'Vendor sees only their outlets', line: 'Strict data separation between vendors', icon: 'lock', ms: 3800 });
   await s.click(page.getByRole('dialog').getByRole('button', { name: 'Cancel' }), { pauseAfter: 800 });
+  await s.caption('An Auditor Admin oversees the auditors, element rates and payments', { ms: 3000 });
   await s.caption('Edit any user to change their role, vendor or password', { ms: 600 });
   const rahulRow = page.getByRole('row').filter({ hasText: 'fielda@kwality.in' });
   await s.click(rahulRow.getByRole('button', { name: 'Edit' }), { pauseAfter: 1800 });
@@ -299,7 +303,7 @@ try {
   await s.caption('Review each submission and approve or reject it', { ms: 2400 });
 
   // Settings
-  await s.caption('Settings: the geo-fence for every photo capture', { ms: 600 });
+  await s.caption('Settings: switch the geo-fence on or off for photo capture', { ms: 600 });
   await s.click(page.locator('aside').getByRole('link', { name: 'Settings' }));
   await settle(1500);
   await s.moveTo(page.getByText('Enforce the geo-fence', { exact: true }));
@@ -309,6 +313,9 @@ try {
   await s.caption('The radius used for the check — here 100 m from the outlet', { ms: 600 });
   await s.moveTo(page.locator('#radius'));
   await s.highlight(page.locator('#radius'), 2600);
+  await s.caption('GPS-accuracy cap: a fix less accurate than this is flagged', { ms: 600 });
+  await s.moveTo(page.getByText('GPS-accuracy cap (metres)'));
+  await s.highlight(page.getByText('GPS-accuracy cap (metres)').locator('xpath=ancestor::section[1]'), 2800);
 
   // Email reports
   await s.caption('Admins can schedule a daily email digest', { ms: 600 });
