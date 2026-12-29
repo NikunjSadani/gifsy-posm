@@ -32,6 +32,16 @@ npm run e2e         # Playwright (needs a running stack; see e2e/README.md)
 - **`src/proxy.ts`** (Next 16's renamed middleware, exported as `proxy`) verifies the cookie with
   `jose`, **role-gates page routes** (`ROLE_ROUTES`), injects `Authorization: Bearer` + `x-user-*`
   for `/api/*`, and silently refreshes on navigation. `JWT_SECRET` must equal the API's.
+- **Forgot / change password:** "Forgot password?" on login → `/auth/forgot-password` emails a
+  single-use 24-hour link `/auth/reset-password#token=…` (token in the URL fragment, kept in tab-scoped
+  sessionStorage for a reload — 30-min max age, cleared when the user leaves the page; only the newest
+  link works; both pages and their `/api/auth/*` calls are public). `/auth/change-password` works for
+  every signed-in role and is linked from every portal header (signed out → login with
+  `?next=%2Fauth%2Fchange-password`); its API call is server-action-only (the proxy 404s a browser call to
+  `/api/auth/change-password`). Login honours `?next=` only for change-password or the role's own portal. An admin-set password is a **forced** change (unless the admin unticks "Ask them to choose a new
+  password…" / bulk `require_password_change = no`): login goes to
+  `/auth/change-password?required=1`, and the API's 403 `PASSWORD_CHANGE_REQUIRED` on any other call is
+  routed there by `SessionExpiryGuard`. Details in `CLAUDE.md` and `docs/plans/FORGOT-PASSWORD-PLAN.md`.
 - **PWA is online-only (no service worker)**; `output: "standalone"`; `UpdateNudge` compares the
   baked `NEXT_PUBLIC_BUILD_ID` with the live `/version`.
 

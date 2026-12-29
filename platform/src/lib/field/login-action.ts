@@ -27,6 +27,8 @@ export interface LoginUser {
   name: string;
   role: string;
   email: string;
+  /** An admin set this password → the login page sends the user to the forced change-password screen. */
+  mustChangePassword?: boolean;
 }
 
 export type LoginResult =

@@ -96,12 +96,23 @@ model User {
   // whose createdAt predates it is treated as dead by refreshToken + jwt.strategy — so a
   // racing refresh cannot outlive logout-all. Nullable: no stamp ⇒ no invalidation.
   sessionsInvalidBefore DateTime?
+  // Forced change-password (docs/plans/FORGOT-PASSWORD-PLAN.md): set true whenever an ADMIN sets the
+  // password (single create, admin edit/reset, bulk upload); cleared when the user sets their own
+  // (change-password or the email reset link). While true the API refuses every authenticated route
+  // except auth/me, auth/change-password, auth/logout(-all), auth/refresh (403 PASSWORD_CHANGE_REQUIRED).
+  mustChangePassword    Boolean   @default(false)
+  // Owner decision 8 (2026-12-29): may this login get a forgot-password email? Set = requirePasswordChange
+  // on every admin-set password for SOMEONE ELSE (create / admin reset / bulk new user) — a login whose
+  // password the admin hands out (change NOT required) never gets a reset email. Unchanged when the user
+  // changes their own password (change-password or the reset link).
+  emailResetAllowed     Boolean   @default(true)
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
 
-  client   Client        @relation(fields: [clientId], references: [id])
-  vendor   Vendor?       @relation(fields: [vendorId], references: [id])
-  sessions UserSession[]
+  client               Client               @relation(fields: [clientId], references: [id])
+  vendor               Vendor?              @relation(fields: [vendorId], references: [id])
+  sessions             UserSession[]
+  passwordResetTokens  PasswordResetToken[]
 
   // reverse relations for actor stamps
   asmSites             Site[]             @relation("SiteAsm")
@@ -148,6 +159,33 @@ model UserSession {
 
   @@index([userId])
   @@map("user_sessions")
+}
+
+/// Self-service "forgot password" link (docs/plans/FORGOT-PASSWORD-PLAN.md). The emailed token is
+/// random (32 bytes, base64url) and is stored ONLY as its SHA-256 hex (`tokenHash`), so a DB read can't
+/// recover a usable link. Single-use (`usedAt`), 24 h lifetime (`expiresAt`); requesting a new link
+/// stamps `usedAt` on every older unused link for that user (they die). Confirm claims the row with a
+/// guarded update (`usedAt IS NULL AND expiresAt > now`), so two concurrent confirms can't both win.
+/// Any admin corrective action (password / email / active / role / vendor change, deactivation, bulk
+/// password set) also stamps `usedAt` on every unused link. `sentToEmail` is the address the link was
+/// mailed to: a confirm is refused once it no longer equals the user's current email (defence in depth).
+/// Rows are meaningless without their user → ON DELETE CASCADE. Rows expired > 7 days are purged
+/// opportunistically on each forgot-password request.
+model PasswordResetToken {
+  id          String    @id @default(cuid())
+  userId      String
+  tokenHash   String    @unique
+  sentToEmail String
+  expiresAt   DateTime
+  usedAt      DateTime?
+  createdAt   DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  // The forgot-password purge deletes rows by expiresAt (expired > 7 days) on every request.
+  @@index([expiresAt])
+  @@map("password_reset_tokens")
 }
 
 enum AuditAction {

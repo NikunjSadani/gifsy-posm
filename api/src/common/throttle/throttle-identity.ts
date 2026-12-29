@@ -87,7 +87,17 @@ export function readLoginThrottleLimit(env: NodeJS.ProcessEnv = process.env): nu
 export const LOGIN_THROTTLE_LIMIT = readLoginThrottleLimit();
 
 /** The per-IP flood backstops. */
-export type ThrottleBackstops = { anonIp: number; loginIp: number; refreshIp: number };
+export type ThrottleBackstops = {
+  anonIp: number;
+  loginIp: number;
+  refreshIp: number;
+  /** Forgot / reset per-IP backstop; optional so existing callers/tests keep compiling (default from env). */
+  passwordResetIp?: number;
+  /** Forgot-only per-IP limit (default {@link FORGOT_IP_LIMIT}); optional like passwordResetIp. */
+  forgotIp?: number;
+  /** Daily per-email forgot cap (default {@link FORGOT_PASSWORD_EMAIL_DAY_LIMIT}); tests pass small values. */
+  forgotEmailDay?: number;
+};
 
 /**
  * Read the per-IP flood backstops from env (all per minute, per client IP):
@@ -298,6 +308,172 @@ export function isRefreshRoute(context: ExecutionContext): boolean {
   return Reflect.getMetadata(REFRESH_ROUTE, context.getHandler()) === true;
 }
 
+// ── Forgot / reset password (docs/plans/FORGOT-PASSWORD-PLAN.md) ──────────────────────────────────
+/**
+ * POST /auth/forgot-password is anonymous and sends an email, so it is bounded PER PERSON on the
+ * TENANT + normalised submitted EMAIL (`forgot:<clientId>|<email>`; final audit 2026-12-29 — the same
+ * email in another tenant is another person and never shares the bucket) — {@link FORGOT_PASSWORD_EMAIL_LIMIT}
+ * requests per {@link FORGOT_PASSWORD_EMAIL_TTL_MS} (15 min) and {@link FORGOT_PASSWORD_EMAIL_DAY_LIMIT} per
+ * 24 h — so nobody can flood one mailbox, from any number of addresses. Same email rules as login
+ * ({@link plausibleLoginEmail}); a plausible tenant id is 1–128 chars with no whitespace. A missing /
+ * implausible email or tenant is bucketed per client IP (`ip:<ip>|forgot:`), never one global bucket.
+ * Plus the per-IP limits ({@link FORGOT_IP_KEY}, {@link PASSWORD_RESET_IP_CEILING_KEY}).
+ *
+ * REPEATS ARE NOT COUNTED (final audit 2026-12-29, "recovery blocking"): a request for a key that already
+ * had a COUNTED request in the last {@link FORGOT_REPEAT_WINDOW_MS} (5 min — the same window as the DB
+ * "one link per 5 min" rule) can never issue a link, so it skips both per-email buckets
+ * ({@link isRepeatForgotRequest}) and the handler does no link work for it. Only a request that could
+ * issue a link is counted. The marker is set for EVERY counted request that passes the limits — known and
+ * unknown emails alike — so throttling stays identical for both (no enumeration). Without this an
+ * attacker spamming a victim's address would burn the 5/15 min + 10/24 h buckets and lock the real user
+ * out of recovery for a day. Throttling is identical for known and unknown emails.
+ */
+export function forgotPasswordTracker(req: Record<string, any>): string {
+  const body = (req as Req).body as { email?: unknown; clientId?: unknown } | undefined;
+  const email = plausibleLoginEmail(body?.email);
+  const clientId = plausibleClientId(body?.clientId);
+  return email && clientId ? `forgot:${clientId}|${email}` : `${ipKey(req as Req)}|forgot:`;
+}
+
+/** A tenant id that may key a bucket: a 1–128-char string without whitespace, else null. */
+export function plausibleClientId(raw: unknown): string | null {
+  return typeof raw === 'string' && raw.length > 0 && raw.length <= 128 && !/\s/.test(raw) ? raw : null;
+}
+
+/** A forgot request within this long of the last COUNTED one for the same tenant + email is a repeat. */
+export const FORGOT_REPEAT_WINDOW_MS = 5 * 60_000;
+/** Cap on remembered forgot keys (oldest dropped first) — attacker-chosen emails can't grow memory unbounded. */
+export const FORGOT_REPEAT_MAX_KEYS = 100_000;
+
+/**
+ * Process-wide "last counted forgot request" marker per `forgot:<clientId>|<email>` key (in memory, per
+ * Cloud Run instance — like the throttle buckets; the DB rule still holds across instances). `now` is a
+ * monotonic clock that tests may replace; `clear()` resets it (tests).
+ */
+export const forgotRepeatMarker = {
+  now: (): number => globalThis.performance.now(),
+  seen: new Map<string, number>(),
+  clear(): void {
+    this.seen.clear();
+  },
+};
+
+const REPEAT = Symbol('forgotRepeat');
+type ReqWithRepeat = Req & { [REPEAT]?: boolean };
+
+/**
+ * Is this forgot-password request a REPEAT (a counted request for the same tenant + email < 5 min ago)?
+ * Read-only and cached on the request, so every throttler and the handler see the same answer. Requests
+ * without a per-person key (malformed email / tenant → per-IP bucket) are never repeats.
+ */
+export function isRepeatForgotRequest(req: Record<string, any>): boolean {
+  const r = req as ReqWithRepeat;
+  if (r[REPEAT] !== undefined) return r[REPEAT]!;
+  const key = forgotPasswordTracker(req);
+  const last = key.startsWith('forgot:') ? forgotRepeatMarker.seen.get(key) : undefined;
+  const repeat = last !== undefined && forgotRepeatMarker.now() - last < FORGOT_REPEAT_WINDOW_MS;
+  r[REPEAT] = repeat;
+  return repeat;
+}
+
+/**
+ * Record a COUNTED forgot request (call it from the handler, i.e. only after the request passed every
+ * limit — a 429'd request is not recorded, so the next one is counted too and the cap cannot be bypassed).
+ */
+export function markForgotRequestCounted(req: Record<string, any>): void {
+  const key = forgotPasswordTracker(req);
+  if (!key.startsWith('forgot:')) return;
+  const { seen } = forgotRepeatMarker;
+  const now = forgotRepeatMarker.now();
+  seen.delete(key); // re-insert → insertion order = recency
+  seen.set(key, now);
+  // Over the cap → drop the least-recently-counted keys (Map order). Dropping one only means its next
+  // request is counted again — never a bypass of the limits.
+  while (seen.size > FORGOT_REPEAT_MAX_KEYS) {
+    const oldest = seen.keys().next();
+    if (oldest.done) break;
+    seen.delete(oldest.value);
+  }
+}
+
+/** Name of the 15-minute per-email forgot throttler (the forgot route skips the `default` throttler). */
+export const FORGOT_EMAIL_KEY = 'forgotEmail';
+/** Forgot-password requests per email per window (owner plan: per email, not one shared bucket). */
+export const FORGOT_PASSWORD_EMAIL_LIMIT = 5;
+/** The per-email forgot-password window: 15 minutes. */
+export const FORGOT_PASSWORD_EMAIL_TTL_MS = 15 * 60_000;
+
+/**
+ * DAILY per-email cap on forgot-password (security audit 2026-12-29, inbox flooding): at most
+ * {@link FORGOT_PASSWORD_EMAIL_DAY_LIMIT} requests per {@link FORGOT_PASSWORD_EMAIL_DAY_TTL_MS} (24 h) per
+ * normalised email, ON TOP OF the 5 / 15 min window. Same tracker ({@link forgotPasswordTracker}), its
+ * own named throttler ({@link FORGOT_EMAIL_DAY_KEY}) that applies ONLY to the forgot route.
+ */
+export const FORGOT_PASSWORD_EMAIL_DAY_LIMIT = 10;
+export const FORGOT_PASSWORD_EMAIL_DAY_TTL_MS = 24 * 60 * 60_000;
+/** Name of the daily per-email forgot throttler. */
+export const FORGOT_EMAIL_DAY_KEY = 'forgotEmailDay';
+
+/**
+ * Forgot-ONLY per-IP limit (requests/min per client IP, across all emails) — default
+ * {@link DEFAULT_FORGOT_IP_LIMIT}, env `AUTH_FORGOT_IP_LIMIT`. Tighter than the shared forgot/reset
+ * backstop ({@link PASSWORD_RESET_IP_CEILING_KEY}), which stays as is. ⚠️ On prod the client IP is a
+ * shared Cloudflare egress address until the shared-proxy header plan lands, so many reps asking at once
+ * from one egress IP share this bucket (owner-accepted: forgot-password is rare).
+ */
+export const DEFAULT_FORGOT_IP_LIMIT = 20;
+export const FORGOT_IP_LIMIT = envLimit('AUTH_FORGOT_IP_LIMIT', DEFAULT_FORGOT_IP_LIMIT);
+/** Name of the forgot-only per-IP throttler. */
+export const FORGOT_IP_KEY = 'forgotIp';
+/** Route metadata key marking the forgot-password handler (opts it into the two forgot-only throttlers). */
+export const FORGOT_PASSWORD_ROUTE = 'throttle:forgotPasswordRoute';
+/** Marks the forgot-password handler. */
+export const ForgotPasswordRoute = () => SetMetadata(FORGOT_PASSWORD_ROUTE, true);
+/** Is this the forgot-password route? */
+export function isForgotPasswordRoute(context: ExecutionContext): boolean {
+  return Reflect.getMetadata(FORGOT_PASSWORD_ROUTE, context.getHandler()) === true;
+}
+
+/**
+ * POST /auth/reset-password (confirm) is anonymous; keyed PER TOKEN on a SHA-256 of the submitted reset
+ * token (never the raw token) — {@link RESET_PASSWORD_TOKEN_LIMIT}/min — so hammering one link is
+ * bounded; a missing token is bucketed per IP. Tokens are 32 random bytes, so guessing is not the threat:
+ * the per-IP backstop only bounds DB lookups.
+ */
+export function resetPasswordTracker(req: Record<string, any>): string {
+  const body = (req as Req).body as { token?: unknown } | undefined;
+  const token = typeof body?.token === 'string' && body.token.length > 0 ? body.token.slice(0, 4096) : null;
+  if (!token) return `${ipKey(req as Req)}|prt:none`;
+  return `prt:${createHash('sha256').update(token, 'utf8').digest('hex').slice(0, 32)}`;
+}
+/** Reset-confirm attempts per minute per reset token. */
+export const RESET_PASSWORD_TOKEN_LIMIT = 10;
+
+/**
+ * POST /auth/change-password (authenticated) — per USER, {@link CHANGE_PASSWORD_USER_LIMIT}/min. The
+ * current-password check also feeds the account lockout (5 wrong → 15 min), so this only bounds load.
+ */
+export const CHANGE_PASSWORD_USER_LIMIT = 10;
+
+/** Default per-IP backstop for the forgot + reset routes (requests/min per client IP, per route). */
+export const DEFAULT_PASSWORD_RESET_IP_LIMIT = 300;
+/**
+ * Forgot / reset attempts per minute per client IP, across all emails / tokens — a FLOOD BACKSTOP only
+ * (`AUTH_PASSWORD_RESET_IP_LIMIT`, default {@link DEFAULT_PASSWORD_RESET_IP_LIMIT}); on prod the IP is a
+ * shared Cloudflare address, so it is deliberately high.
+ */
+export const PASSWORD_RESET_IP_CEILING_LIMIT = envLimit('AUTH_PASSWORD_RESET_IP_LIMIT', DEFAULT_PASSWORD_RESET_IP_LIMIT);
+/** Name of the per-IP forgot/reset ceiling throttler (applies ONLY to routes marked {@link PASSWORD_RESET_ROUTE}). */
+export const PASSWORD_RESET_IP_CEILING_KEY = 'passwordResetIp';
+/** Route metadata key marking the forgot / reset handlers for the {@link PASSWORD_RESET_IP_CEILING_KEY} throttler. */
+export const PASSWORD_RESET_ROUTE = 'throttle:passwordResetRoute';
+/** Marks a handler as a forgot / reset route (opts it into the per-IP password-reset ceiling throttler). */
+export const PasswordResetRoute = () => SetMetadata(PASSWORD_RESET_ROUTE, true);
+/** Is this a forgot / reset route (carries the {@link PASSWORD_RESET_ROUTE} metadata)? */
+export function isPasswordResetRoute(context: ExecutionContext): boolean {
+  return Reflect.getMetadata(PASSWORD_RESET_ROUTE, context.getHandler()) === true;
+}
+
 /** The friendly 429 message every client sees (instead of "ThrottlerException: Too Many Requests"). */
 export const THROTTLE_MESSAGE = 'Too many requests — please wait a minute and try again.';
 
@@ -317,12 +493,20 @@ export function sharedThrottlerStorage(): BoundedThrottlerStorage {
 }
 
 /**
- * The ThrottlerModule options. Three named throttlers (all limits are PER ROUTE — see the header):
+ * The ThrottlerModule options. Seven named throttlers (all limits are PER ROUTE — see the header):
  *  - `default` — every route: per user (verified token) 300/min, else per client IP at the anonymous
  *    backstop (default 600/min). Route-level `@Throttle({ default: … })` overrides still apply
- *    (login per email, refresh per token, media view, reports send-now).
+ *    (login per email, refresh per token, media view, reports send-now, reset per token,
+ *    change-password per user). The forgot route SKIPS `default` (its per-email limit is `forgotEmail`).
  *  - `loginIp` — ONLY the login route: the per-IP login flood backstop.
  *  - `refreshIp` — ONLY the refresh route: the per-IP refresh flood backstop.
+ *  - `passwordResetIp` — ONLY the forgot / reset routes: their per-IP flood backstop.
+ *  - `forgotEmail` — ONLY the forgot route: 5 per tenant + normalised email per 15 min (the forgot route
+ *    skips `default`); repeats within 5 min of a counted request are not counted.
+ *  - `forgotEmailDay` — ONLY the forgot route: 10 per tenant + normalised email per 24 h (same repeat rule).
+ *  - `forgotIp` — ONLY the forgot route: 20/min per client IP.
+ * All buckets live IN MEMORY per Cloud Run instance (BoundedThrottlerStorage), so with N instances the
+ * effective ceiling is up to N× each limit, and a restart/scale-in forgets them.
  * `backstops` defaults to the env-derived {@link THROTTLE_LIMITS}; tests pass small values to prove
  * the backstops trip without firing thousands of requests.
  * `storage` is the BOUNDED in-memory storage (never the stock one — its keys are never deleted and it
@@ -352,6 +536,35 @@ export function buildThrottlerOptions(
         limit: backstops.refreshIp,
         getTracker: (req) => ipKey(req as Req),
         skipIf: (ctx) => throttleSkippedForEnv() || !isRefreshRoute(ctx),
+      },
+      {
+        name: PASSWORD_RESET_IP_CEILING_KEY,
+        ttl: THROTTLE_TTL_MS,
+        limit: backstops.passwordResetIp ?? PASSWORD_RESET_IP_CEILING_LIMIT,
+        getTracker: (req) => ipKey(req as Req),
+        skipIf: (ctx) => throttleSkippedForEnv() || !isPasswordResetRoute(ctx),
+      },
+      {
+        // Per tenant + email, 5 / 15 min. Repeats (< 5 min after a counted request) are not counted.
+        name: FORGOT_EMAIL_KEY,
+        ttl: FORGOT_PASSWORD_EMAIL_TTL_MS,
+        limit: FORGOT_PASSWORD_EMAIL_LIMIT,
+        getTracker: forgotPasswordTracker,
+        skipIf: (ctx) => throttleSkippedForEnv() || !isForgotPasswordRoute(ctx) || isRepeatForgotRequest(ctx.switchToHttp().getRequest()),
+      },
+      {
+        name: FORGOT_EMAIL_DAY_KEY,
+        ttl: FORGOT_PASSWORD_EMAIL_DAY_TTL_MS,
+        limit: backstops.forgotEmailDay ?? FORGOT_PASSWORD_EMAIL_DAY_LIMIT,
+        getTracker: forgotPasswordTracker,
+        skipIf: (ctx) => throttleSkippedForEnv() || !isForgotPasswordRoute(ctx) || isRepeatForgotRequest(ctx.switchToHttp().getRequest()),
+      },
+      {
+        name: FORGOT_IP_KEY,
+        ttl: THROTTLE_TTL_MS,
+        limit: backstops.forgotIp ?? FORGOT_IP_LIMIT,
+        getTracker: (req) => ipKey(req as Req),
+        skipIf: (ctx) => throttleSkippedForEnv() || !isForgotPasswordRoute(ctx),
       },
     ],
     getTracker: throttleTracker,

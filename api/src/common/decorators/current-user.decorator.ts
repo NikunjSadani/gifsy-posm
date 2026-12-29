@@ -26,6 +26,11 @@ export interface JwtPayload {
    * existing RBAC without an extra user lookup. Present only for a vendor user.
    */
   vendorId?: string;
+  /**
+   * NOT a token claim: set on req.user by JwtStrategy from the live DB row ONLY when the user must
+   * change an admin-set password (PasswordChangeGuard reads it). Absent otherwise.
+   */
+  mustChangePassword?: boolean;
   iat?:     number;
   exp?:     number;
 }

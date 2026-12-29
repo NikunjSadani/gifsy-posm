@@ -21,12 +21,17 @@ const mockPrisma = {
   },
   vendor: { findFirst: jest.fn() },
   auditLog: { create: jest.fn() },
+  passwordResetToken: { updateMany: jest.fn() },
+  // The user-row lock (`SELECT … FOR UPDATE`) taken inside update / deactivate.
+  $queryRaw: jest.fn(async () => []),
 };
 
 // Interactive transactions hand the same mock back as the tx client.
 (mockPrisma as any).$transaction = jest.fn((cb: (tx: unknown) => unknown) => cb(mockPrisma));
 
-const mockAuth = { invalidateAllSessions: jest.fn() };
+const mockAuth = { invalidateAllSessions: jest.fn(), sweepSessionsAfterCommit: jest.fn() };
+/** invalidateAllSessions now runs INSIDE the user write's transaction (tx client + stamp). */
+const inTx = (id: string) => [id, mockPrisma, expect.any(Date)] as const;
 // Multi-auditor split engine (proven in audit-assignment.service.spec) — here we prove the HOOKS.
 const mockAssignment = { rebalance: jest.fn(), auditorLeft: jest.fn(), lockTenant: jest.fn() };
 
@@ -52,6 +57,8 @@ describe('UsersService', () => {
     jest.clearAllMocks();
     mockPrisma.auditLog.create.mockResolvedValue({});
     mockAuth.invalidateAllSessions.mockResolvedValue(2);
+    mockAuth.sweepSessionsAfterCommit.mockResolvedValue(0);
+    mockPrisma.passwordResetToken.updateMany.mockResolvedValue({ count: 0 });
     // Default: plenty of active admins so unrelated tests never trip the F6 last-admin guard.
     mockPrisma.user.count.mockResolvedValue(5);
   });
@@ -144,6 +151,14 @@ describe('UsersService', () => {
       expect(data.email).toBe('asm@kw.in');
       expect(typeof data.passwordHash).toBe('string');
       expect(data.passwordHash).not.toContain('supersecret'); // hashed, never plaintext
+      // an ADMIN-set password must be changed by the user at first sign-in
+      expect(data.mustChangePassword).toBe(true);
+    });
+
+    it('a create WITHOUT a password does not set mustChangePassword (nothing to change yet)', async () => {
+      mockPrisma.user.create.mockResolvedValue({ id: 'u4', clientId: 'kwality', role: 'ASM', email: 'np@kw.in', isActive: true, createdAt: new Date(), updatedAt: new Date() });
+      await service.create(clientAdmin, { email: 'np@kw.in', name: 'A', role: 'ASM' } as any);
+      expect(mockPrisma.user.create.mock.calls[0][0].data).not.toHaveProperty('mustChangePassword');
     });
 
     it('a duplicate (clientId, email) is reported as an EMAIL clash', async () => {
@@ -185,7 +200,7 @@ describe('UsersService', () => {
       mockPrisma.user.findFirst.mockResolvedValue(existingVendorUser);
       mockPrisma.user.update.mockResolvedValue({ ...existingVendorUser, isActive: false });
       await service.update(clientAdmin, 'u1', { isActive: false });
-      expect(mockAuth.invalidateAllSessions).toHaveBeenCalledWith('u1');
+      expect(mockAuth.invalidateAllSessions).toHaveBeenCalledWith(...inTx('u1'));
     });
 
     it('a PASSWORD RESET evicts ALL sessions (so a stolen/stale session dies with the reset)', async () => {
@@ -195,7 +210,15 @@ describe('UsersService', () => {
       const data = mockPrisma.user.update.mock.calls[0][0].data;
       expect(typeof data.passwordHash).toBe('string');
       expect(data.failedLoginAttempts).toBe(0); // reset also clears lockout
-      expect(mockAuth.invalidateAllSessions).toHaveBeenCalledWith('u1');
+      expect(data.mustChangePassword).toBe(true); // admin reset → forced change at next sign-in
+      expect(mockAuth.invalidateAllSessions).toHaveBeenCalledWith(...inTx('u1'));
+    });
+
+    it('an edit WITHOUT a password never touches mustChangePassword', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(existingVendorUser);
+      mockPrisma.user.update.mockResolvedValue({ ...existingVendorUser, name: 'New' });
+      await service.update(clientAdmin, 'u1', { name: 'New' });
+      expect(mockPrisma.user.update.mock.calls[0][0].data).not.toHaveProperty('mustChangePassword');
     });
 
     it('F8: an un-assumed GIFSY_ADMIN cannot UPDATE a tenant user (no cross-tenant write)', async () => {
@@ -230,7 +253,7 @@ describe('UsersService', () => {
       expect(mockPrisma.user.update.mock.calls[0][0].data).toEqual({ isActive: false });
       expect(mockPrisma.auditLog.create.mock.calls[0][0].data).toMatchObject({ action: 'DELETE', entityType: 'USER', entityId: 'u1' });
       // The eviction wiring MUST fire.
-      expect(mockAuth.invalidateAllSessions).toHaveBeenCalledWith('u1');
+      expect(mockAuth.invalidateAllSessions).toHaveBeenCalledWith(...inTx('u1'));
     });
 
     it('F8: an un-assumed GIFSY_ADMIN cannot DEACTIVATE a tenant user', async () => {
@@ -254,7 +277,7 @@ describe('UsersService', () => {
       mockPrisma.user.findFirst.mockResolvedValue(existingAsm);
       mockPrisma.user.update.mockResolvedValue({ ...existingAsm, role: 'AUDITOR' });
       await service.update(clientAdmin, 'u1', { role: 'AUDITOR' });
-      expect(mockAuth.invalidateAllSessions).toHaveBeenCalledWith('u1');
+      expect(mockAuth.invalidateAllSessions).toHaveBeenCalledWith(...inTx('u1'));
     });
 
     it('a vendorId re-scope evicts all sessions', async () => {
@@ -263,7 +286,7 @@ describe('UsersService', () => {
       mockPrisma.vendor.findFirst.mockResolvedValue({ id: 'ven2' }); // new vendor is active + in tenant
       mockPrisma.user.update.mockResolvedValue({ ...vendorUser, vendorId: 'ven2' });
       await service.update(clientAdmin, 'u1', { vendorId: 'ven2' });
-      expect(mockAuth.invalidateAllSessions).toHaveBeenCalledWith('u1');
+      expect(mockAuth.invalidateAllSessions).toHaveBeenCalledWith(...inTx('u1'));
     });
 
     it('a name-only update does NOT evict sessions (role + vendor unchanged)', async () => {
@@ -335,7 +358,7 @@ describe('UsersService', () => {
       mockPrisma.user.update.mockResolvedValue({ ...otherAdmin, isActive: false });
       await service.deactivate(clientAdmin, 'ca2');
       expect(mockPrisma.user.update).toHaveBeenCalled();
-      expect(mockAuth.invalidateAllSessions).toHaveBeenCalledWith('ca2');
+      expect(mockAuth.invalidateAllSessions).toHaveBeenCalledWith(...inTx('ca2'));
     });
 
     it('blocks DEMOTING the last CLIENT_ADMIN away from the role via update (400)', async () => {
@@ -414,7 +437,7 @@ describe('UsersService', () => {
       mockPrisma.user.update.mockResolvedValue(row({ isActive: false }));
       await service.deactivate(clientAdmin, 'u1');
       expect(mockAssignment.auditorLeft).toHaveBeenCalledWith(mockPrisma, 'kwality', 'u1', 'ca1');
-      expect(mockAuth.invalidateAllSessions).toHaveBeenCalledWith('u1');
+      expect(mockAuth.invalidateAllSessions).toHaveBeenCalledWith(...inTx('u1'));
     });
 
     it('an auditorLeft failure rolls the deactivation back and evicts nothing', async () => {
@@ -520,6 +543,273 @@ describe('UsersService', () => {
       expect(mockAssignment.lockTenant).toHaveBeenCalledTimes(1);
       expect(order(mockAssignment.lockTenant)).toBeLessThan(order(mockPrisma.user.update));
       expect(mockAssignment.auditorLeft).toHaveBeenCalledWith(mockPrisma, 'kwality', 'u1', 'ca1');
+    });
+  });
+
+  // ── Security audit 2026-12-29 H1 — admin corrective actions kill outstanding reset links ─────
+  describe('outstanding forgot-password links die with an admin corrective action (in the same tx)', () => {
+    const asm = { id: 'u1', clientId: 'kwality', email: 'asm@kw.in', phone: null, name: 'A', role: 'ASM', vendorId: null, isActive: true, createdAt: new Date(), updatedAt: new Date() };
+    const killed = { where: { userId: 'u1', usedAt: null }, data: { usedAt: expect.any(Date) } };
+    const order = (fn: jest.Mock) => fn.mock.invocationCallOrder[0];
+
+    it.each<[string, Record<string, unknown>, Record<string, unknown>]>([
+      ['password', { password: 'brand-new-pass' }, {}],
+      ['email', { email: 'new-asm@kw.in' }, {}],
+      ['deactivation', { isActive: false }, {}],
+      ['reactivation', { isActive: true }, { isActive: false }],
+      ['role', { role: 'AUDITOR' }, {}],
+    ])('%s change → every unused link for that user is stamped used, inside the transaction', async (_l, dto, over) => {
+      mockPrisma.user.findFirst.mockResolvedValue({ ...asm, ...over });
+      mockPrisma.user.update.mockResolvedValue({ ...asm, ...over, ...dto });
+      // Prove "same transaction": the tx callback is still running when the link kill happens.
+      let inside = false;
+      (mockPrisma as any).$transaction.mockImplementationOnce(async (cb: (tx: unknown) => unknown) => {
+        inside = true;
+        try { return await cb(mockPrisma); } finally { inside = false; }
+      });
+      mockPrisma.passwordResetToken.updateMany.mockImplementationOnce(async () => {
+        expect(inside).toBe(true);
+        return { count: 1 };
+      });
+      await service.update(clientAdmin, 'u1', dto as any);
+      expect(mockPrisma.passwordResetToken.updateMany).toHaveBeenCalledWith(killed);
+    });
+
+    it('a vendorId re-scope also kills links', async () => {
+      const v = { ...asm, role: 'VENDOR_FIELD', vendorId: 'ven1' };
+      mockPrisma.user.findFirst.mockResolvedValue(v);
+      mockPrisma.vendor.findFirst.mockResolvedValue({ id: 'ven2' });
+      mockPrisma.user.update.mockResolvedValue({ ...v, vendorId: 'ven2' });
+      await service.update(clientAdmin, 'u1', { vendorId: 'ven2' });
+      expect(mockPrisma.passwordResetToken.updateMany).toHaveBeenCalledWith(killed);
+    });
+
+    it('name / phone / same-email edits leave links alone', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(asm);
+      mockPrisma.user.update.mockResolvedValue(asm);
+      await service.update(clientAdmin, 'u1', { name: 'B', phone: '9876543210', email: ' ASM@kw.in ' } as any);
+      expect(mockPrisma.passwordResetToken.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('deactivate() kills links + evicts sessions in the tx, then sweeps after commit', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(asm);
+      mockPrisma.user.update.mockResolvedValue({ ...asm, isActive: false });
+      await service.deactivate(clientAdmin, 'u1');
+      expect(mockPrisma.passwordResetToken.updateMany).toHaveBeenCalledWith(killed);
+      expect(mockAuth.invalidateAllSessions).toHaveBeenCalledWith(...inTx('u1'));
+      expect(mockAuth.sweepSessionsAfterCommit).toHaveBeenCalledWith('u1', { createdAtOrBefore: expect.any(Date) });
+      expect(order(mockAuth.invalidateAllSessions)).toBeLessThan(order(mockAuth.sweepSessionsAfterCommit));
+    });
+
+    it('a failure inside the tx (link kill) fails the update and runs no post-commit sweep', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(asm);
+      mockPrisma.user.update.mockResolvedValue(asm);
+      mockPrisma.passwordResetToken.updateMany.mockRejectedValueOnce(new Error('db gone'));
+      await expect(service.update(clientAdmin, 'u1', { password: 'brand-new-pass' })).rejects.toThrow('db gone');
+      expect(mockAuth.sweepSessionsAfterCommit).not.toHaveBeenCalled();
+    });
+  });
+
+  // ── Final audit 2026-12-29 — an admin's OWN password is refused in Edit User ────────────────
+  describe('admin edits their OWN password → refused (use Change password)', () => {
+    const me = { id: 'ca1', clientId: 'kwality', email: 'ca@kw.in', phone: null, name: 'CA', role: 'CLIENT_ADMIN', vendorId: null, isActive: true, createdAt: new Date(), updatedAt: new Date() };
+    const caller = { ...clientAdmin, sid: 'sid-mine' };
+
+    it.each<[string, Record<string, unknown>]>([
+      ['password alone', { password: 'my-own-new-pass' }],
+      ['password + other fields', { password: 'my-own-new-pass', name: 'New name', requirePasswordChange: false }],
+    ])('%s → 400 "Use Change password…" and NO other effect (no read, no write, no eviction, no audit)', async (_l, dto) => {
+      mockPrisma.user.findFirst.mockResolvedValue(me);
+      const err = await service.update(caller, 'ca1', dto as any).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(BadRequestException);
+      expect((err as BadRequestException).message).toBe('Use Change password to change your own password.');
+      expect((mockPrisma as any).$transaction).not.toHaveBeenCalled();
+      expect(mockPrisma.user.update).not.toHaveBeenCalled();
+      expect(mockAuth.invalidateAllSessions).not.toHaveBeenCalled();
+      expect(mockPrisma.passwordResetToken.updateMany).not.toHaveBeenCalled();
+      expect(mockPrisma.auditLog.create).not.toHaveBeenCalled();
+    });
+
+    it('editing your own NAME (no password) still works', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(me);
+      mockPrisma.user.update.mockResolvedValue({ ...me, name: 'Renamed' });
+      await expect(service.update(caller, 'ca1', { name: 'Renamed' })).resolves.toMatchObject({ name: 'Renamed' });
+      expect(mockAuth.invalidateAllSessions).not.toHaveBeenCalled();
+    });
+
+    it('an admin setting SOMEONE ELSE’s password still forces the change and evicts every session', async () => {
+      const other = { ...me, id: 'ca2', email: 'ca2@kw.in' };
+      mockPrisma.user.findFirst.mockResolvedValue(other);
+      mockPrisma.user.update.mockResolvedValue(other);
+      await service.update(caller, 'ca2', { password: 'their-new-pass' });
+      expect(mockPrisma.user.update.mock.calls[0][0].data.mustChangePassword).toBe(true);
+      expect(mockAuth.invalidateAllSessions).toHaveBeenCalledWith(...inTx('ca2'));
+      expect(mockAuth.sweepSessionsAfterCommit).toHaveBeenCalledWith('ca2', { createdAtOrBefore: expect.any(Date) });
+    });
+  });
+
+  // ── Final audit 2026-12-29 — the eviction stamp is taken INSIDE the tx, after the user-row lock ──
+  describe('kill-switch stamp is taken after the user row is locked', () => {
+    const asm = { id: 'u1', clientId: 'kwality', email: 'asm@kw.in', phone: null, name: 'A', role: 'ASM', vendorId: null, isActive: true, createdAt: new Date(), updatedAt: new Date() };
+    const order = (fn: jest.Mock) => fn.mock.invocationCallOrder[0];
+
+    it.each<[string, (s: UsersService) => Promise<unknown>]>([
+      ['update (password reset)', (s) => s.update(clientAdmin, 'u1', { password: 'brand-new-pass' })],
+      ['deactivate', (s) => s.deactivate(clientAdmin, 'u1')],
+    ])('%s: FOR UPDATE lock → user write → eviction, and the stamp is not earlier than the lock', async (_l, run) => {
+      mockPrisma.user.findFirst.mockResolvedValue(asm);
+      mockPrisma.user.update.mockResolvedValue(asm);
+      let lockedAt = 0;
+      mockPrisma.$queryRaw.mockImplementationOnce(async () => {
+        lockedAt = Date.now();
+        await new Promise((r) => setTimeout(r, 15)); // the lock is held by another tx for a moment
+        return [];
+      });
+      await run(service);
+      const sql = (mockPrisma.$queryRaw.mock.calls[0] as unknown[])[0] as TemplateStringsArray;
+      expect(sql.join('?')).toMatch(/FOR UPDATE/);
+      expect(order(mockPrisma.$queryRaw)).toBeLessThan(order(mockPrisma.user.update));
+      expect(order(mockPrisma.user.update)).toBeLessThan(order(mockAuth.invalidateAllSessions));
+      const stamp: Date = mockAuth.invalidateAllSessions.mock.calls[0][2];
+      expect(stamp.getTime()).toBeGreaterThanOrEqual(lockedAt + 10); // computed after the lock was granted
+    });
+  });
+
+  // ── Owner decision 7 (2026-12-29) — per-user "require password change", default on ─────────
+  describe('requirePasswordChange (owner decision 7)', () => {
+    const created = { id: 'u9', clientId: 'kwality', role: 'ASM', email: 'fe@kw.in', isActive: true, mustChangePassword: false, createdAt: new Date(), updatedAt: new Date() };
+    const asm = { id: 'u1', clientId: 'kwality', email: 'asm@kw.in', phone: null, name: 'A', role: 'ASM', vendorId: null, isActive: true, mustChangePassword: false, createdAt: new Date(), updatedAt: new Date() };
+    const auditMeta = () => mockPrisma.auditLog.create.mock.calls[0][0].data.metadata;
+
+    it('create with a password + requirePasswordChange:false → mustChangePassword false; audit says so', async () => {
+      mockPrisma.user.create.mockResolvedValue(created);
+      await service.create(clientAdmin, { email: 'fe@kw.in', password: 'easypass1', name: 'FE', role: 'ASM', requirePasswordChange: false } as any);
+      const data = mockPrisma.user.create.mock.calls[0][0].data;
+      expect(typeof data.passwordHash).toBe('string');
+      expect(data.mustChangePassword).toBe(false);
+      expect(auditMeta()).toMatchObject({ passwordSet: true, passwordChangeRequired: false });
+    });
+
+    it('create with a password + requirePasswordChange:true → forced (same as absent)', async () => {
+      mockPrisma.user.create.mockResolvedValue(created);
+      await service.create(clientAdmin, { email: 'fe@kw.in', password: 'easypass1', name: 'FE', role: 'ASM', requirePasswordChange: true } as any);
+      expect(mockPrisma.user.create.mock.calls[0][0].data.mustChangePassword).toBe(true);
+      expect(auditMeta()).toMatchObject({ passwordSet: true, passwordChangeRequired: true });
+    });
+
+    it('create with a password and the flag ABSENT → forced (default on)', async () => {
+      mockPrisma.user.create.mockResolvedValue(created);
+      await service.create(clientAdmin, { email: 'fe@kw.in', password: 'easypass1', name: 'FE', role: 'ASM' } as any);
+      expect(mockPrisma.user.create.mock.calls[0][0].data.mustChangePassword).toBe(true);
+      expect(auditMeta()).toMatchObject({ passwordChangeRequired: true });
+    });
+
+    it('create WITHOUT a password + requirePasswordChange:false → flag ignored (no hash, no mustChangePassword key)', async () => {
+      mockPrisma.user.create.mockResolvedValue(created);
+      await service.create(clientAdmin, { email: 'fe@kw.in', name: 'FE', role: 'ASM', requirePasswordChange: false } as any);
+      const data = mockPrisma.user.create.mock.calls[0][0].data;
+      expect(data).not.toHaveProperty('passwordHash');
+      expect(data).not.toHaveProperty('mustChangePassword');
+      expect(auditMeta()).toMatchObject({ passwordSet: false });
+      expect(auditMeta()).not.toHaveProperty('passwordChangeRequired');
+    });
+
+    it('admin reset with requirePasswordChange:false → mustChangePassword false, but sessions + reset links still die', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(asm);
+      mockPrisma.user.update.mockResolvedValue(asm);
+      await service.update(clientAdmin, 'u1', { password: 'easypass1', requirePasswordChange: false });
+      const data = mockPrisma.user.update.mock.calls[0][0].data;
+      expect(typeof data.passwordHash).toBe('string');
+      expect(data).toMatchObject({ mustChangePassword: false, failedLoginAttempts: 0, lockedUntil: null });
+      expect(mockAuth.invalidateAllSessions).toHaveBeenCalledWith(...inTx('u1'));
+      expect(mockAuth.sweepSessionsAfterCommit).toHaveBeenCalledWith('u1', { createdAtOrBefore: expect.any(Date) });
+      expect(mockPrisma.passwordResetToken.updateMany).toHaveBeenCalledWith({ where: { userId: 'u1', usedAt: null }, data: { usedAt: expect.any(Date) } });
+      expect(auditMeta()).toMatchObject({ passwordReset: true, sessionsRevoked: true, passwordChangeRequired: false });
+    });
+
+    // ── Owner decision 8 — emailResetAllowed follows requirePasswordChange on admin-set passwords ──
+    it.each([true, false])('create with a password + requirePasswordChange:%s → emailResetAllowed the same; audit records it', async (flag) => {
+      mockPrisma.user.create.mockResolvedValue(created);
+      await service.create(clientAdmin, { email: 'fe@kw.in', password: 'easypass1', name: 'FE', role: 'ASM', requirePasswordChange: flag } as any);
+      expect(mockPrisma.user.create.mock.calls[0][0].data).toMatchObject({ mustChangePassword: flag, emailResetAllowed: flag });
+      expect(auditMeta()).toMatchObject({ passwordChangeRequired: flag, emailResetAllowed: flag });
+    });
+
+    it('create WITHOUT a password never writes emailResetAllowed (DB default true)', async () => {
+      mockPrisma.user.create.mockResolvedValue(created);
+      await service.create(clientAdmin, { email: 'fe@kw.in', name: 'FE', role: 'ASM', requirePasswordChange: false } as any);
+      expect(mockPrisma.user.create.mock.calls[0][0].data).not.toHaveProperty('emailResetAllowed');
+    });
+
+    it.each([true, false])('admin reset with requirePasswordChange:%s → emailResetAllowed the same, and outstanding links die in the tx', async (flag) => {
+      mockPrisma.user.findFirst.mockResolvedValue(asm);
+      mockPrisma.user.update.mockResolvedValue(asm);
+      await service.update(clientAdmin, 'u1', { password: 'easypass1', requirePasswordChange: flag });
+      expect(mockPrisma.user.update.mock.calls[0][0].data).toMatchObject({ mustChangePassword: flag, emailResetAllowed: flag });
+      expect(mockPrisma.passwordResetToken.updateMany).toHaveBeenCalledWith({ where: { userId: 'u1', usedAt: null }, data: { usedAt: expect.any(Date) } });
+      expect(auditMeta()).toMatchObject({ emailResetAllowed: flag });
+    });
+
+    it('an edit WITHOUT a password never touches emailResetAllowed', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(asm);
+      mockPrisma.user.update.mockResolvedValue(asm);
+      await service.update(clientAdmin, 'u1', { name: 'Renamed', requirePasswordChange: false });
+      expect(mockPrisma.user.update.mock.calls[0][0].data).not.toHaveProperty('emailResetAllowed');
+    });
+
+    it('list / detail select emailResetAllowed (read-only)', async () => {
+      mockPrisma.user.findMany.mockResolvedValue([]);
+      await service.list(clientAdmin);
+      expect(mockPrisma.user.findMany.mock.calls[0][0].select.emailResetAllowed).toBe(true);
+    });
+
+    it('admin reset with requirePasswordChange:true → forced', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(asm);
+      mockPrisma.user.update.mockResolvedValue(asm);
+      await service.update(clientAdmin, 'u1', { password: 'easypass1', requirePasswordChange: true });
+      expect(mockPrisma.user.update.mock.calls[0][0].data.mustChangePassword).toBe(true);
+      expect(auditMeta()).toMatchObject({ passwordChangeRequired: true });
+    });
+
+    it('admin reset with the flag ABSENT → forced (default on)', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(asm);
+      mockPrisma.user.update.mockResolvedValue(asm);
+      await service.update(clientAdmin, 'u1', { password: 'easypass1' });
+      expect(mockPrisma.user.update.mock.calls[0][0].data.mustChangePassword).toBe(true);
+      expect(auditMeta()).toMatchObject({ passwordChangeRequired: true });
+    });
+
+    it.each([false, true])('requirePasswordChange:%s WITHOUT a password is ignored — never toggles the flag, no eviction', async (flag) => {
+      mockPrisma.user.findFirst.mockResolvedValue({ ...asm, mustChangePassword: true });
+      mockPrisma.user.update.mockResolvedValue({ ...asm, mustChangePassword: true });
+      await service.update(clientAdmin, 'u1', { name: 'Renamed', requirePasswordChange: flag });
+      const data = mockPrisma.user.update.mock.calls[0][0].data;
+      expect(data).not.toHaveProperty('mustChangePassword');
+      expect(data).not.toHaveProperty('passwordHash');
+      expect(mockAuth.invalidateAllSessions).not.toHaveBeenCalled();
+      expect(mockPrisma.passwordResetToken.updateMany).not.toHaveBeenCalled();
+      expect(auditMeta()).not.toHaveProperty('passwordChangeRequired');
+    });
+
+    it.each([false, true])('an admin editing their OWN password with requirePasswordChange:%s is refused (400, nothing written)', async (flag) => {
+      const me = { ...asm, id: 'ca1', role: 'CLIENT_ADMIN' };
+      mockPrisma.user.findFirst.mockResolvedValue(me);
+      await expect(
+        service.update({ ...clientAdmin, sid: 'sid-mine' }, 'ca1', { password: 'my-own-new-pass', requirePasswordChange: flag }),
+      ).rejects.toThrow('Use Change password to change your own password.');
+      expect(mockPrisma.user.update).not.toHaveBeenCalled();
+      expect(mockPrisma.auditLog.create).not.toHaveBeenCalled();
+    });
+
+    it('list / detail select mustChangePassword (read-only) but never the hash or lockout fields', async () => {
+      mockPrisma.user.findMany.mockResolvedValue([]);
+      await service.list(clientAdmin);
+      const select = mockPrisma.user.findMany.mock.calls[0][0].select;
+      expect(select.mustChangePassword).toBe(true);
+      for (const k of ['passwordHash', 'failedLoginAttempts', 'lockedUntil', 'sessionsInvalidBefore']) expect(select).not.toHaveProperty(k);
+      mockPrisma.user.findFirst.mockResolvedValue(asm);
+      await service.get(clientAdmin, 'u1');
+      expect(mockPrisma.user.findFirst.mock.calls[0][0].select.mustChangePassword).toBe(true);
     });
   });
 

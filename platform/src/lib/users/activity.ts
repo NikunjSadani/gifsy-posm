@@ -16,6 +16,9 @@ export const USER_ACTIVITY_ACTIONS = [
   'BULK_UPLOAD',
   'BULK_DEACTIVATE',
   'SESSIONS_LOGGED_OUT',
+  // The user set their OWN password — via the emailed reset link OR "Change password" (forced or
+  // voluntary). One action for both; the row's summary/change says which ("reset via email link" / "changed").
+  'PASSWORD_CHANGED_BY_USER',
 ] as const;
 export type UserActivityAction = (typeof USER_ACTIVITY_ACTIONS)[number];
 
@@ -30,6 +33,7 @@ export const ACTION_LABELS: Record<UserActivityAction, string> = {
   BULK_UPLOAD: 'Bulk upload',
   BULK_DEACTIVATE: 'Bulk deactivate',
   SESSIONS_LOGGED_OUT: 'Logged out everywhere',
+  PASSWORD_CHANGED_BY_USER: 'Changed own password',
 };
 
 export interface ActivityChange {

@@ -56,7 +56,19 @@ interface UserErrorRow {
   vendor_code: string;
   promoter_code: string;
   asm_id: string;
+  require_password_change: string;
   error_remarks: string;
+}
+
+/**
+ * Bulk-upload `require_password_change` cell → true / false, or `'invalid'`. Blank (or column absent)
+ * = true (the default: an admin-set password must be changed at first sign-in). Owner decision 7.
+ */
+export function parseRequirePasswordChange(raw: string): boolean | 'invalid' {
+  const v = raw.trim().toLowerCase();
+  if (v === '' || v === 'yes' || v === 'y' || v === 'true' || v === '1') return true;
+  if (v === 'no' || v === 'n' || v === 'false' || v === '0') return false;
+  return 'invalid';
 }
 
 /**
@@ -70,6 +82,9 @@ const MAX_USER_UPLOAD_ROWS = 5000;
 
 const VENDOR_ROLES: ReadonlySet<string> = new Set(['VENDOR_FIELD', 'VENDOR_HO']);
 const isVendorRole = (role: string) => VENDOR_ROLES.has(role);
+
+/** 400 when an admin sends `password` while editing their OWN account (final audit 2026-12-29). */
+export const OWN_PASSWORD_VIA_CHANGE_PASSWORD = 'Use Change password to change your own password.';
 
 /** JSON-safe snapshot for AuditLog (Dates → ISO strings; strips undefined). */
 const toJson = (v: unknown): Prisma.InputJsonValue =>
@@ -87,6 +102,10 @@ const PUBLIC_SELECT = {
   promoterCode: true,
   asmIdCode: true,
   isActive: true,
+  // Read-only to the admin UI ("Must change password" badge); set only by the password flows.
+  mustChangePassword: true,
+  // Read-only to the admin UI ("No email reset" pill) — owner decision 8.
+  emailResetAllowed: true,
   createdAt: true,
   updatedAt: true,
   // NOTE: passwordHash / lockout fields are deliberately NEVER selected into the admin payload.
@@ -178,6 +197,15 @@ export class UsersService {
     }
     if (!fresh) throw new NotFoundException('User not found');
     return fresh;
+  }
+
+  /**
+   * `SELECT … FOR UPDATE` on the user row — taken AFTER any tenant assignment lock and BEFORE any
+   * reset-token write (the order forgot / reset / change-password share), so the kill-switch stamp taken
+   * right after it is later than every transaction this one waited for.
+   */
+  private async lockUserRow(tx: Prisma.TransactionClient, userId: string): Promise<void> {
+    await tx.$queryRaw`SELECT "id" FROM "users" WHERE "id" = ${userId} FOR UPDATE`;
   }
 
   // ── Reads ──────────────────────────────────────────────────────────────────────
@@ -307,6 +335,8 @@ export class UsersService {
     const promoterCode = this.cleanPromoterCode(dto.promoterCode);
     await this.assertVendorLinkage(clientId, dto.role, dto.vendorId ?? null);
     const passwordHash = dto.password ? await hashPassword(dto.password) : null;
+    // Owner decision 7: the admin may switch the forced first-sign-in change off (default on).
+    const mustChange = !!passwordHash && dto.requirePasswordChange !== false;
 
     try {
       // One transaction: the user row, its activity row, and (a new active AUDITOR) the rebalance of
@@ -324,12 +354,23 @@ export class UsersService {
             vendorId: dto.vendorId ?? null,
             promoterCode,
             asmIdCode: dto.asmIdCode ?? null,
-            ...(passwordHash ? { passwordHash } : {}),
+            // An admin-set password must be changed by the user at first sign-in (FORGOT-PASSWORD-PLAN)
+            // — unless the admin switched that off for this user (requirePasswordChange: false). Owner
+            // decision 8: a password the admin hands out (no change required) also means NO reset email.
+            ...(passwordHash ? { passwordHash, mustChangePassword: mustChange, emailResetAllowed: mustChange } : {}),
           },
           select: PUBLIC_SELECT,
         });
-        // `passwordSet` only says WHETHER a password was set — never a value or hash (activity log).
-        await this.audit(user, 'CREATE', created.id, undefined, created, { passwordSet: !!passwordHash }, tx);
+        // `passwordSet` only says WHETHER a password was set — never a value or hash (activity log);
+        // `passwordChangeRequired` (only with a password) says whether a first-sign-in change is forced.
+        await this.audit(
+          user, 'CREATE', created.id, undefined, created,
+          {
+            passwordSet: !!passwordHash,
+            ...(passwordHash ? { passwordChangeRequired: mustChange, emailResetAllowed: mustChange } : {}),
+          },
+          tx,
+        );
         await this.syncAuditorWork(tx, user, clientId, created.id, null, created);
         return created;
       }, USER_WRITE_TX);
@@ -342,6 +383,11 @@ export class UsersService {
     // F8: an un-assumed GIFSY_ADMIN has no tenant context — refuse tenant-data writes (else its
     // unscoped findScopedOrThrow would match + mutate ANY brand's user, cross-tenant).
     this.assertTenantContext(user);
+    // An admin's OWN password goes through Change password (current-password check, lockout, fresh
+    // session) — never through Edit user (final audit 2026-12-29). Refused before anything else happens.
+    if (id === user.sub && dto.password !== undefined) {
+      throw new BadRequestException(OWN_PASSWORD_VIA_CHANGE_PASSWORD);
+    }
     const existing = await this.findScopedOrThrow(user, id);
 
     // Effective role/vendor AFTER the patch — the invariant is checked against the RESULT.
@@ -370,10 +416,19 @@ export class UsersService {
       const roleOrVendorChanged =
         nextRole !== existing.role || nextVendorId !== existing.vendorId;
       const passwordChanged = nextPasswordHash !== undefined;
+      const emailChanged = nextEmail !== undefined && nextEmail !== existing.email;
+      const activeChanged = dto.isActive !== undefined && dto.isActive !== existing.isActive;
       const evict = deactivating || roleOrVendorChanged || passwordChanged;
-      // One transaction: the user write, its activity row, and the multi-auditor re-share (an auditor
+      // An admin's corrective action kills every outstanding forgot-password link (security audit
+      // 2026-12-29): a link mailed before the change must not undo it.
+      const killResetLinks = passwordChanged || emailChanged || activeChanged || roleOrVendorChanged;
+      // A password here is always for SOMEONE ELSE (an own-password edit was refused above). Owner
+      // decision 7: it forces a change at next sign-in unless the admin sent requirePasswordChange: false
+      // WITH the password. The field alone (no password) is ignored.
+      const mustChange = passwordChanged && dto.requirePasswordChange !== false;
+      // One transaction: the user write, its activity row, the multi-auditor re-share (an auditor
       // joining via role change / re-activation → rebalance; leaving via role change / deactivation →
-      // their pending work is dealt to the others).
+      // their pending work is dealt to the others), the reset-link kill and the session eviction.
       const updated = await this.prisma.$transaction(async (tx) => {
         const before = await this.lockAndReadAuditorState(
           tx,
@@ -381,14 +436,26 @@ export class UsersService {
           existing.id,
           existing.role === 'AUDITOR' || nextRole === 'AUDITOR',
         );
+        // Lock the user row (after any tenant lock — the shared order), THEN take the kill-switch stamp:
+        // it is later than anything a transaction we waited for (e.g. a change-password that re-issued a
+        // session) committed, so that session is revoked here too (final audit 2026-12-29).
+        await this.lockUserRow(tx, existing.id);
+        const stamp = new Date();
         const row = await tx.user.update({
           where: { id: existing.id },
           data: {
             ...(nextPhone !== undefined ? { phone: nextPhone } : {}),
             ...(nextEmail !== undefined ? { email: nextEmail } : {}),
-            // An admin password reset also clears any brute-force lockout state.
+            // An admin password reset also clears any brute-force lockout state, and the user must
+            // choose their own password at next sign-in (mustChangePassword) — unless the admin chose
+            // requirePasswordChange: false (flag written false, so an earlier forced change is lifted).
             ...(nextPasswordHash !== undefined
-              ? { passwordHash: nextPasswordHash, failedLoginAttempts: 0, lockedUntil: null }
+              ? {
+                  passwordHash: nextPasswordHash, failedLoginAttempts: 0, lockedUntil: null,
+                  // Owner decision 8: emailResetAllowed follows requirePasswordChange. When it turns false
+                  // the outstanding links die below (a password change always kills them).
+                  mustChangePassword: mustChange, emailResetAllowed: mustChange,
+                }
               : {}),
             ...(dto.name !== undefined ? { name: dto.name } : {}),
             ...(dto.role !== undefined ? { role: dto.role } : {}),
@@ -409,21 +476,32 @@ export class UsersService {
           row.id,
           existing,
           row,
-          { passwordReset: passwordChanged, sessionsRevoked: evict },
+          {
+            passwordReset: passwordChanged,
+            sessionsRevoked: evict,
+            ...(passwordChanged ? { passwordChangeRequired: mustChange, emailResetAllowed: mustChange } : {}),
+          },
           tx,
         );
         await this.syncAuditorWork(tx, user, existing.clientId, row.id, before, row);
+        if (killResetLinks) {
+          await tx.passwordResetToken.updateMany({ where: { userId: row.id, usedAt: null }, data: { usedAt: stamp } });
+        }
+        // Session-eviction triggers (immediate enforcement, not merely within the access-token TTL),
+        // INSIDE the transaction so the change and the eviction commit together. A reactivation
+        // (false→true) needs no eviction; otherwise evict when:
+        //  - the update DEACTIVATES (isActive true→false), OR
+        //  - the effective role OR vendorId ACTUALLY CHANGES (F4) — a demotion / vendor
+        //    re-scope must bite now, so a stale token can't keep acting under the old grant.
+        //  - a PASSWORD RESET — the primary response to a compromised/offboarded account, so every
+        //    existing session (incl. a stolen refresh token) MUST die, not merely the credential.
+        // The stamp is monotonic (never moves an existing later stamp backwards).
+        if (evict) await this.authService.invalidateAllSessions(row.id, tx, stamp);
         return row;
       }, USER_WRITE_TX);
-      // Session-eviction triggers (immediate enforcement, not merely within the access-token
-      // TTL). A reactivation (false→true) needs no eviction; otherwise evict when:
-      //  - the update DEACTIVATES (isActive true→false), OR
-      //  - the effective role OR vendorId ACTUALLY CHANGES (F4) — a demotion / vendor
-      //    re-scope must bite now, so a stale token can't keep acting under the old grant.
-      //  - a PASSWORD RESET — the primary response to a compromised/offboarded account, so every
-      //    existing session (incl. a stolen refresh token) MUST die, not merely the credential.
       if (evict) {
-        await this.authService.invalidateAllSessions(updated.id);
+        // A session a concurrent refresh minted while the transaction was open could not see the stamp.
+        await this.sweepAfterCommit(updated.id);
       }
       return updated;
     } catch (e) {
@@ -465,9 +543,13 @@ export class UsersService {
   ) {
     // One transaction: the flip, its activity row, and (an active AUDITOR leaving) dealing their
     // pending audit work to the remaining auditors (MULTI-AUDITOR-PLAN §4.3).
+    let revoked = 0;
     const updated = await this.prisma.$transaction(async (tx) => {
       // Lock (an AUDITOR) BEFORE the row write, then re-read the state inside the tx (findings 2 + 5).
       const before = await this.lockAndReadAuditorState(tx, existing.clientId, existing.id, existing.role === 'AUDITOR');
+      // User row lock, then the stamp (same rule as update — later than any transaction we waited for).
+      await this.lockUserRow(tx, existing.id);
+      const stamp = new Date();
       const row = await tx.user.update({
         where: { id: existing.id },
         data: { isActive: false },
@@ -475,12 +557,29 @@ export class UsersService {
       });
       await this.audit(user, 'DELETE', row.id, existing, row, { sessionsRevoked: true }, tx);
       await this.syncAuditorWork(tx, user, existing.clientId, row.id, before, row);
+      // Outstanding forgot-password links die with the deactivation (security audit 2026-12-29).
+      await tx.passwordResetToken.updateMany({ where: { userId: row.id, usedAt: null }, data: { usedAt: stamp } });
+      // Eviction wiring — stamp sessionsInvalidBefore + revoke live sessions, in the SAME transaction.
+      revoked = await this.authService.invalidateAllSessions(row.id, tx, stamp);
       return row;
     }, USER_WRITE_TX);
-    // Eviction wiring — stamp sessionsInvalidBefore + revoke live sessions.
-    const revoked = await this.authService.invalidateAllSessions(updated.id);
+    await this.sweepAfterCommit(updated.id);
     this.logger.log(`Deactivated user ${updated.id} — ${revoked} live session(s) revoked`);
     return updated;
+  }
+
+  /**
+   * After a user write that evicted sessions commits: revoke any live session a concurrent refresh minted
+   * while the transaction was open (bounded by the commit instant). Best-effort — the in-transaction stamp
+   * already kills such a session at its next request / refresh; this only closes the window sooner.
+   * Logged on failure.
+   */
+  private async sweepAfterCommit(userId: string): Promise<void> {
+    try {
+      await this.authService.sweepSessionsAfterCommit(userId, { createdAtOrBefore: new Date() });
+    } catch (e) {
+      this.logger.error(`user ${userId}: post-commit session sweep failed: ${String(e)}`);
+    }
   }
 
   // ── Bulk upload (Excel) ────────────────────────────────────────────────────────
@@ -490,10 +589,13 @@ export class UsersService {
    * per-row validation, base64 rejection report, 5 MB / 5000-row caps, one $transaction).
    *
    * KEY SAFETY DIFFERENCE (auth-sensitive path): this is an UPSERT by (clientId, email), but for an
-   * EXISTING email it writes ONLY name / phone / promoter_code / password — role, vendor and
-   * active-state are NEVER changed by upload. That avoids the mass session-eviction / last-admin
-   * lockout hazards the single-record update guards against. New emails are created with the full
-   * role/vendor/promoter/password payload.
+   * EXISTING email it writes ONLY name / phone / promoter_code / asm_id — role, vendor, active-state
+   * AND PASSWORD are NEVER changed by upload (a password cell on an existing email is ignored and counted
+   * in `passwordsIgnoredForExisting`; owner decision 2026-12-29 — reset one via Edit user). That avoids
+   * the mass session-eviction / last-admin lockout / account-takeover hazards the single-record update
+   * guards against. New emails are created with the full role/vendor/promoter/password payload (an
+   * uploaded password marks the new login mustChangePassword, unless its `require_password_change`
+   * cell says no — owner decision 7; an unrecognised value rejects the row).
    */
   async bulkUpload(user: JwtPayload, file: Express.Multer.File | undefined) {
     // F8: an un-assumed GIFSY_ADMIN has no tenant context — refuse tenant-data writes.
@@ -577,7 +679,7 @@ export class UsersService {
     interface Ok {
       email: string; name: string; role: ManagedRole; phone: string | null; vendorId: string | null;
       promoterCode: string | null; asmIdCode: string | null; passwordRaw: string | null;
-      phonePresent: boolean; promoterPresent: boolean; asmIdPresent: boolean;
+      requirePasswordChange: boolean; phonePresent: boolean; promoterPresent: boolean; asmIdPresent: boolean;
     }
     const successRows: Ok[] = [];
     const errorRows: UserErrorRow[] = [];
@@ -600,6 +702,7 @@ export class UsersService {
       const vendorCode = get('vendor_code');
       const promoterCode = get('promoter_code');
       const asmIdCode = get('asm_id');
+      const requireChangeRaw = get('require_password_change');
       // Password is read RAW (not trimmed) so it matches login exactly — login compares the
       // submitted password untrimmed, so trimming here would store a value that can never be typed.
       const passwordRaw = String(lower['password'] ?? ''); // never echoed into the error report
@@ -608,7 +711,7 @@ export class UsersService {
         errorRows.push({
           rowNumber, email: emailRaw, name, role: roleRaw, phone: phoneRaw,
           vendor_code: vendorCode, promoter_code: promoterCode, asm_id: asmIdCode,
-          error_remarks: reason,
+          require_password_change: requireChangeRaw, error_remarks: reason,
         });
 
       // Email — required, well-formed, unique within the file.
@@ -649,6 +752,12 @@ export class UsersService {
       // Password — OPTIONAL; min length when supplied.
       if (passwordRaw && passwordRaw.length < MIN_PASSWORD_LENGTH) {
         addError(`Password must be at least ${MIN_PASSWORD_LENGTH} characters`); continue;
+      }
+      // require_password_change — OPTIONAL yes/no (blank / column absent = yes). Validated on EVERY row
+      // (a typo is never silently read as yes), but it only takes effect for a NEW login with a password.
+      const requirePasswordChange = parseRequirePasswordChange(requireChangeRaw);
+      if (requirePasswordChange === 'invalid') {
+        addError('require_password_change must be yes or no'); continue;
       }
 
       // Vendor-linkage invariant: vendor roles REQUIRE an active tenant vendor; others must not.
@@ -691,16 +800,23 @@ export class UsersService {
       successRows.push({
         email, name, role: role as ManagedRole, phone, vendorId,
         promoterCode: promoter, asmIdCode: asmIdCode || null, passwordRaw: passwordRaw || null,
-        phonePresent: phoneRaw !== '', promoterPresent: promoterCode !== '',
+        requirePasswordChange, phonePresent: phoneRaw !== '', promoterPresent: promoterCode !== '',
         asmIdPresent: asmIdCode !== '',
       });
     }
 
-    // Hash the supplied passwords (in parallel). Rows without a password create a login that
-    // cannot sign in until an admin sets one.
+    // Hash the supplied passwords (in parallel) — for NEW logins ONLY (owner decision 2026-12-29): a row
+    // whose email already exists never changes that user's password (no hash, no mustChangePassword, no
+    // session eviction, no reset-link kill); it is counted in `passwordsIgnoredForExisting` so the upload
+    // summary can say so. Rows without a password create a login that cannot sign in until an admin sets one.
     const passwordHashes = await Promise.all(
-      successRows.map((r) => (r.passwordRaw ? hashPassword(r.passwordRaw) : Promise.resolve(null))),
+      successRows.map((r) =>
+        r.passwordRaw && !existingEmails.has(r.email) ? hashPassword(r.passwordRaw) : Promise.resolve(null),
+      ),
     );
+    const passwordsIgnoredForExisting = successRows.filter(
+      (r) => r.passwordRaw && existingEmails.has(r.email),
+    ).length;
 
     const batchId = randomUUID();
     /** Set when the post-batch multi-auditor re-share fails (the users are saved regardless). */
@@ -726,11 +842,15 @@ export class UsersService {
             clientId, email: r.email, name: r.name, role: r.role,
             phone: r.phone, vendorId: r.vendorId, promoterCode: r.promoterCode,
             asmIdCode: r.asmIdCode,
-            ...(passwordHash ? { passwordHash } : {}),
+            // Forced first-sign-in change unless the row says require_password_change = no (decision 7);
+            // "no" also means no forgot-password email for this login (decision 8).
+            ...(passwordHash
+              ? { passwordHash, mustChangePassword: r.requirePasswordChange, emailResetAllowed: r.requirePasswordChange }
+              : {}),
           },
-          // SAFETY: an existing login is updated for name / phone / promoter / password ONLY (each
-          // present-gated so a blank cell preserves the current value). role / vendor / isActive are
-          // intentionally never written here. A supplied password also clears the lockout state.
+          // SAFETY: an existing login is updated for name / phone / promoter / asm_id ONLY (each
+          // present-gated so a blank cell preserves the current value). role / vendor / isActive and the
+          // PASSWORD are intentionally never written here (a password cell is ignored for existing users).
           update: {
             name: r.name,
             ...(r.phonePresent ? { phone: r.phone } : {}),
@@ -739,14 +859,13 @@ export class UsersService {
             // carries no eviction/lockout hazard, so it IS written on the existing-user update branch
             // too (present-gated: a blank cell preserves the current value).
             ...(r.asmIdPresent ? { asmIdCode: r.asmIdCode } : {}),
-            ...(passwordHash ? { passwordHash, failedLoginAttempts: 0, lockedUntil: null } : {}),
           },
         });
       });
       // Per-user activity rows (GET /users/activity): every login the upload CREATED, and every existing
-      // login it actually CHANGED (name / phone / employee ID / ASM Id, or a password reset) with before →
-      // after of just those fields. An unchanged existing row writes nothing. Non-secret only: a password
-      // is a flag (passwordSet / passwordReset), never a value or hash.
+      // login it actually CHANGED (name / phone / employee ID / ASM Id) with before → after of just those
+      // fields. An unchanged existing row writes nothing. Non-secret only: a password is a flag
+      // (passwordSet, new logins only), never a value or hash.
       const perUser = successRows.flatMap((r, i): Prisma.AuditLogCreateManyInput[] => {
         const pw = !!passwordHashes[i];
         if (newIds[i]) {
@@ -759,7 +878,10 @@ export class UsersService {
               id: newIds[i], email: r.email, name: r.name, role: r.role, vendorId: r.vendorId, isActive: true,
               phone: r.phone, promoterCode: r.promoterCode, asmIdCode: r.asmIdCode || null,
             }),
-            metadata: { clientId, source: 'BULK_UPLOAD', batchId, passwordSet: pw } as Prisma.InputJsonValue,
+            metadata: {
+              clientId, source: 'BULK_UPLOAD', batchId, passwordSet: pw,
+              ...(pw ? { passwordChangeRequired: r.requirePasswordChange, emailResetAllowed: r.requirePasswordChange } : {}),
+            } as Prisma.InputJsonValue,
           }];
         }
         const before = existingByEmail.get(r.email);
@@ -776,7 +898,7 @@ export class UsersService {
         if (r.phonePresent) diff('phone', before.phone, r.phone);
         if (r.promoterPresent) diff('promoterCode', before.promoterCode, r.promoterCode);
         if (r.asmIdPresent) diff('asmIdCode', before.asmIdCode, r.asmIdCode || null);
-        if (Object.keys(newV).length === 0 && !pw) return []; // nothing actually changed → no row
+        if (Object.keys(newV).length === 0) return []; // nothing actually changed → no row
         return [{
           actorId: user.sub,
           action: 'UPDATE' as const,
@@ -784,7 +906,7 @@ export class UsersService {
           entityId: before.id,
           oldValues: toJson({ name: before.name, role: before.role, email: before.email, ...oldV }),
           newValues: toJson({ name: r.name, role: before.role, email: r.email, ...newV }),
-          metadata: { clientId, source: 'BULK_UPLOAD', batchId, passwordReset: pw, sessionsRevoked: pw } as Prisma.InputJsonValue,
+          metadata: { clientId, source: 'BULK_UPLOAD', batchId } as Prisma.InputJsonValue,
         }];
       });
       if (perUser.length > 0) ops.push(this.prisma.auditLog.createMany({ data: perUser }));
@@ -804,19 +926,8 @@ export class UsersService {
         throw e;
       }
 
-      // SECURITY: a bulk PASSWORD RESET on an EXISTING login must evict that user's sessions (same
-      // as the single-record reset) so a stale/stolen session can't outlive the reset. New users
-      // have no sessions, so we only evict for emails that already existed.
-      const resetEmails = successRows
-        .filter((r, i) => passwordHashes[i] && existingEmails.has(r.email))
-        .map((r) => r.email);
-      if (resetEmails.length > 0) {
-        const affected = await this.prisma.user.findMany({
-          where: { clientId, email: { in: resetEmails } },
-          select: { id: true },
-        });
-        for (const u of affected) await this.authService.invalidateAllSessions(u.id);
-      }
+      // No session eviction / reset-link kill here: an upload never changes an EXISTING login's password,
+      // role, vendor or active state (owner decision 2026-12-29), and new logins have no sessions/links.
 
       // Multi-auditor rule 2: NEW logins are created active, and an existing login's role / isActive
       // is never changed by upload — so the only way an upload adds an active AUDITOR is a new row.
@@ -851,6 +962,8 @@ export class UsersService {
       errorFileBase64: errorRows.length > 0 ? this.buildUserErrorFile(errorRows) : null,
       rebalanceFailed: rebalanceMessage !== null,
       rebalanceMessage,
+      // Rows for an EXISTING email that carried a password: the password was ignored (kept as is).
+      passwordsIgnoredForExisting,
     };
   }
 
@@ -1061,7 +1174,7 @@ export class UsersService {
     const headers = [...USER_ERROR_HEADERS];
     const data = errorRows.map((r) => [
       r.rowNumber, r.email, r.name, r.role, r.phone, r.vendor_code, r.promoter_code, r.asm_id,
-      r.error_remarks,
+      r.require_password_change, r.error_remarks,
     ]);
     const ws = aoaToSheetSafe([headers, ...data]);
     ws['!cols'] = headers.map((h) => ({ wch: h === 'error_remarks' ? 60 : h.length + 6 }));

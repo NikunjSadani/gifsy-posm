@@ -250,6 +250,12 @@ variable "reports_from_email" {
   type        = string
 }
 
+variable "app_public_url" {
+  description = "Public https origin of the app (e.g. https://kwalityvisibility.gifsy.in) -> api env APP_PUBLIC_URL. Used ONLY to build the forgot-password email link; empty = no reset email is sent (the API logs an ERROR)."
+  type        = string
+  default     = ""
+}
+
 variable "log_level" {
   description = "api env LOG_LEVEL."
   type        = string

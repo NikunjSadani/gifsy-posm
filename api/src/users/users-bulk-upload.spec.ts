@@ -97,10 +97,12 @@ describe('UsersService.bulkUpload (email + password)', () => {
     expect(c.create).toMatchObject({ clientId: 'c1', email: 'field1@kw.in', role: 'VENDOR_FIELD', vendorId: 'v1', promoterCode: 'P100' });
     expect(typeof c.create.passwordHash).toBe('string');
     expect(c.create.passwordHash).not.toContain('secretpass'); // hashed, not plaintext
+    expect(c.create.mustChangePassword).toBe(true); // admin-set (uploaded) password → forced change
 
     const rows = readErrorFile(res.errorFileBase64 as string);
     expect(rows[0]).toEqual([
-      'row_number', 'email', 'name', 'role', 'phone', 'vendor_code', 'promoter_code', 'asm_id', 'error_remarks',
+      'row_number', 'email', 'name', 'role', 'phone', 'vendor_code', 'promoter_code', 'asm_id',
+      'require_password_change', 'error_remarks',
     ]);
     // The error report has NO password column (a plaintext password is never echoed back).
     expect(rows[0]).not.toContain('password');
@@ -116,22 +118,62 @@ describe('UsersService.bulkUpload (email + password)', () => {
     expect(badNameRow?.[2]).toBe("'=cmd|'/c calc'!A1");
   });
 
-  it('AUTH-SAFETY: an existing email updates name/phone/promoter/password ONLY (never role/vendor)', async () => {
+  it('AUTH-SAFETY: an existing email updates name/phone/promoter ONLY — never role/vendor, and its PASSWORD cell is ignored', async () => {
     const { prisma, auth, upsert } = makePrisma({
       existing: [{ email: 'field1@kw.in', phone: null, promoterCode: null }],
     });
     const svc = new UsersService(prisma, auth, assignment as never);
-    // The row says VENDOR_FIELD + VC1, but the existing user's role/vendor must NOT change.
+    // The row says VENDOR_FIELD + VC1 + a password, but the existing user's role/vendor/password must NOT change.
     const buffer = buildXlsxBuffer([['field1@kw.in', 'Renamed', 'VENDOR_FIELD', '', 'VC1', 'P999', 'newsecret1']]);
-    await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
+    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
     const update = upsert.mock.calls[0][0].update;
     expect(update.name).toBe('Renamed');
     expect(update.promoterCode).toBe('P999');
-    expect(typeof update.passwordHash).toBe('string');
-    expect(update.failedLoginAttempts).toBe(0); // password reset clears lockout
-    expect(update).not.toHaveProperty('role');
-    expect(update).not.toHaveProperty('vendorId');
-    expect(update).not.toHaveProperty('isActive');
+    // Owner decision 2026-12-29: upload passwords apply to NEW users only.
+    for (const k of ['passwordHash', 'mustChangePassword', 'failedLoginAttempts', 'lockedUntil', 'role', 'vendorId', 'isActive']) {
+      expect(update).not.toHaveProperty(k);
+    }
+    expect(res.passwordsIgnoredForExisting).toBe(1);
+    expect(auth.invalidateAllSessions as unknown as jest.Mock).not.toHaveBeenCalled();
+  });
+
+  it('a NEW row with a password → hashed + mustChangePassword; counted as NOT ignored', async () => {
+    const { prisma, auth, upsert } = makePrisma();
+    const svc = new UsersService(prisma, auth, assignment as never);
+    const buffer = buildXlsxBuffer([['fresh@kw.in', 'Fresh', 'ASM', '', '', '', 'firstpass1']]);
+    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
+    const create = upsert.mock.calls[0][0].create;
+    expect(typeof create.passwordHash).toBe('string');
+    expect(create.mustChangePassword).toBe(true);
+    expect(res.passwordsIgnoredForExisting).toBe(0);
+  });
+
+  it('a NEW row WITHOUT a password value → no hash, no mustChangePassword', async () => {
+    const { prisma, auth, upsert } = makePrisma();
+    const svc = new UsersService(prisma, auth, assignment as never);
+    const buffer = buildXlsxBuffer([['nopw@kw.in', 'No Pw', 'ASM', '', '', '', '']]);
+    await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
+    const create = upsert.mock.calls[0][0].create;
+    expect(create).not.toHaveProperty('passwordHash');
+    expect(create).not.toHaveProperty('mustChangePassword');
+  });
+
+  it('a sheet with NO password column at all → neither a new nor an existing row gets a hash / mustChangePassword', async () => {
+    const { prisma, auth, upsert } = makePrisma({ existing: [{ email: 'old@kw.in', phone: null, promoterCode: null }] });
+    const svc = new UsersService(prisma, auth, assignment as never);
+    const ws = XLSX.utils.aoa_to_sheet([['email', 'name', 'role'], ['new2@kw.in', 'New', 'ASM'], ['old@kw.in', 'Old', 'ASM']]);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Users');
+    const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
+    expect(res.successCount).toBe(2);
+    for (const call of upsert.mock.calls) {
+      for (const branch of [call[0].create, call[0].update]) {
+        expect(branch).not.toHaveProperty('passwordHash');
+        expect(branch).not.toHaveProperty('mustChangePassword');
+      }
+    }
+    expect(res.passwordsIgnoredForExisting).toBe(0);
   });
 
   it('a blank password/promoter on an existing user PRESERVES current values (not written)', async () => {
@@ -194,12 +236,16 @@ describe('UsersService.bulkUpload (email + password)', () => {
     expect(remarks[0]).toMatch(/platform operator/i);
   });
 
-  it('a bulk password reset on an EXISTING email evicts that user’s sessions', async () => {
-    const { prisma, auth } = makePrisma({ existing: [{ email: 'field1@kw.in', phone: null, promoterCode: null }] });
+  it('a password on an EXISTING email is ignored: no eviction, no extra ops in the batch, counted', async () => {
+    const { prisma, auth, $transaction } = makePrisma({ existing: [{ email: 'field1@kw.in', phone: null, promoterCode: null }] });
     const svc = new UsersService(prisma, auth, assignment as never);
     const buffer = buildXlsxBuffer([['field1@kw.in', 'Field One', 'ASM', '', '', '', 'resetpass123']]);
-    await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
-    expect(auth.invalidateAllSessions as unknown as jest.Mock).toHaveBeenCalledWith('u0'); // eviction lookup returns id u0
+    const res = await svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
+    expect(auth.invalidateAllSessions as unknown as jest.Mock).not.toHaveBeenCalled();
+    // upsert + batch IMPORT audit — nothing else (no session / reset-link writes; the id-less fixture
+    // writes no per-user activity row).
+    expect($transaction.mock.calls[0][0]).toHaveLength(2);
+    expect(res.passwordsIgnoredForExisting).toBe(1);
   });
 
   it('throws when a required column (email) is missing', async () => {
@@ -223,7 +269,9 @@ describe('UsersService.bulkUpload (email + password)', () => {
     const wb = XLSX.read(buf, { type: 'buffer' });
     const rows = XLSX.utils.sheet_to_json<string[]>(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '', raw: false }) as string[][];
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toEqual(['email', 'name', 'role', 'phone', 'vendor_code', 'promoter_code', 'asm_id', 'password']);
+    expect(rows[0]).toEqual([
+      'email', 'name', 'role', 'phone', 'vendor_code', 'promoter_code', 'asm_id', 'password', 'require_password_change',
+    ]);
   });
 
   it('F8: an un-assumed GIFSY_ADMIN is refused (400), no parsing/DB work', async () => {
@@ -349,6 +397,122 @@ describe('UsersService.bulkUpload — multi-auditor rebalance (MULTI-AUDITOR-PLA
     const buffer = buildXlsxBuffer([['aud1@kw.in', 'Aud One', 'AUDITOR', '', '', '', '']]);
     const res = await svc.bulkUpload(admin, { originalname: 'u.xlsx', buffer } as Express.Multer.File);
     expect(res).toMatchObject({ rebalanceFailed: false, rebalanceMessage: null });
+  });
+});
+
+describe('UsersService.bulkUpload — require_password_change column (owner decision 7)', () => {
+  const RPC_HEADERS = ['email', 'name', 'role', 'password', 'Require_Password_Change']; // header case-insensitive
+  function buildRpcSheet(dataRows: unknown[][], headers: string[] = RPC_HEADERS): Buffer {
+    const ws = XLSX.utils.aoa_to_sheet([headers, ...dataRows]);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Users');
+    return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  }
+  const upload = (svc: UsersService, buffer: Buffer) =>
+    svc.bulkUpload(admin, { originalname: 'x.xlsx', buffer } as Express.Multer.File);
+
+  it.each([
+    ['no', false], ['NO', false], ['  n ', false], ['false', false], ['FALSE', false], ['0', false],
+    ['yes', true], ['Y', true], ['true', true], ['1', true], ['', true], ['   ', true],
+  ])('a NEW row with a password and require_password_change "%s" → mustChangePassword %s', async (cell, expected) => {
+    const { prisma, auth, upsert } = makePrisma();
+    const svc = new UsersService(prisma, auth, assignment as never);
+    const res = await upload(svc, buildRpcSheet([['fe1@kw.in', 'FE One', 'ASM', 'easypass1', cell]]));
+    expect(res.successCount).toBe(1);
+    expect(res.errorCount).toBe(0);
+    const create = upsert.mock.calls[0][0].create;
+    expect(typeof create.passwordHash).toBe('string');
+    expect(create.mustChangePassword).toBe(expected);
+    // Owner decision 8: "no" also means no forgot-password email for this login.
+    expect(create.emailResetAllowed).toBe(expected);
+  });
+
+  it('real Excel boolean / number cells (FALSE / 0, TRUE / 1) are read like the text values', async () => {
+    const { prisma, auth, upsert } = makePrisma();
+    const svc = new UsersService(prisma, auth, assignment as never);
+    const res = await upload(svc, buildRpcSheet([
+      ['b1@kw.in', 'B1', 'ASM', 'easypass1', false],
+      ['b2@kw.in', 'B2', 'ASM', 'easypass1', 0],
+      ['b3@kw.in', 'B3', 'ASM', 'easypass1', true],
+      ['b4@kw.in', 'B4', 'ASM', 'easypass1', 1],
+    ]));
+    expect(res.successCount).toBe(4);
+    expect(upsert.mock.calls.map((c) => c[0].create.mustChangePassword)).toEqual([false, false, true, true]);
+  });
+
+  it('an unrecognised value rejects THAT row with a clear error (echoed in the report); good rows still saved', async () => {
+    const { prisma, auth, upsert } = makePrisma();
+    const svc = new UsersService(prisma, auth, assignment as never);
+    const res = await upload(svc, buildRpcSheet([
+      ['bad@kw.in', 'Bad', 'ASM', 'easypass1', 'maybe'],
+      ['ok@kw.in', 'Ok', 'ASM', 'easypass1', 'no'],
+    ]));
+    expect(res.successCount).toBe(1);
+    expect(res.errorCount).toBe(1);
+    expect(upsert).toHaveBeenCalledTimes(1);
+    expect(upsert.mock.calls[0][0].create).toMatchObject({ email: 'ok@kw.in', mustChangePassword: false });
+    const rows = readErrorFile(res.errorFileBase64 as string);
+    const idx = rows[0].indexOf('require_password_change');
+    expect(idx).toBeGreaterThan(-1);
+    expect(rows[1][idx]).toBe('maybe');
+    expect(rows[1][rows[1].length - 1]).toBe('require_password_change must be yes or no');
+    expect(rows[0]).not.toContain('password'); // still never echoes the password
+  });
+
+  it('an invalid value is rejected even on a row with no password / an existing email (never silently read as yes)', async () => {
+    const { prisma, auth, upsert } = makePrisma({ existing: [{ email: 'old@kw.in', phone: null, promoterCode: null }] });
+    const svc = new UsersService(prisma, auth, assignment as never);
+    const res = await upload(svc, buildRpcSheet([
+      ['nopw@kw.in', 'No Pw', 'ASM', '', 'nah'],
+      ['old@kw.in', 'Old', 'ASM', '', 'x'],
+    ]));
+    expect(res.successCount).toBe(0);
+    expect(res.errorCount).toBe(2);
+    expect(upsert).not.toHaveBeenCalled();
+  });
+
+  it('column ABSENT → default yes: a new login with a password is forced to change', async () => {
+    const { prisma, auth, upsert } = makePrisma();
+    const svc = new UsersService(prisma, auth, assignment as never);
+    await upload(svc, buildRpcSheet([['fe2@kw.in', 'FE Two', 'ASM', 'easypass1']], ['email', 'name', 'role', 'password']));
+    expect(upsert.mock.calls[0][0].create.mustChangePassword).toBe(true);
+  });
+
+  it('"no" on a NEW row WITHOUT a password → no hash and no mustChangePassword key (nothing to change)', async () => {
+    const { prisma, auth, upsert } = makePrisma();
+    const svc = new UsersService(prisma, auth, assignment as never);
+    await upload(svc, buildRpcSheet([['nopw@kw.in', 'No Pw', 'ASM', '', 'no']]));
+    const create = upsert.mock.calls[0][0].create;
+    expect(create).not.toHaveProperty('passwordHash');
+    expect(create).not.toHaveProperty('mustChangePassword');
+    expect(create).not.toHaveProperty('emailResetAllowed');
+  });
+
+  it('"no" on an EXISTING email → the update branch never touches password / mustChangePassword / emailResetAllowed', async () => {
+    const { prisma, auth, upsert } = makePrisma({ existing: [{ email: 'old@kw.in', phone: null, promoterCode: null }] });
+    const svc = new UsersService(prisma, auth, assignment as never);
+    const res = await upload(svc, buildRpcSheet([['old@kw.in', 'Old', 'ASM', 'easypass1', 'no']]));
+    const update = upsert.mock.calls[0][0].update;
+    expect(update).not.toHaveProperty('passwordHash');
+    expect(update).not.toHaveProperty('mustChangePassword');
+    expect(update).not.toHaveProperty('emailResetAllowed');
+    expect(res.passwordsIgnoredForExisting).toBe(1);
+  });
+
+  it('the per-user CREATE activity row records passwordChangeRequired (only when a password was set)', async () => {
+    const { prisma, auth, $transaction } = makePrisma();
+    const svc = new UsersService(prisma, auth, assignment as never);
+    await upload(svc, buildRpcSheet([
+      ['a1@kw.in', 'A1', 'ASM', 'easypass1', 'no'],
+      ['a2@kw.in', 'A2', 'ASM', 'easypass1', ''],
+      ['a3@kw.in', 'A3', 'ASM', '', 'no'],
+    ]));
+    const ops = $transaction.mock.calls[0][0] as { __createMany?: { data: { metadata: Record<string, unknown> }[] } }[];
+    const metas = ops.find((o) => o.__createMany)!.__createMany!.data.map((d) => d.metadata);
+    expect(metas[0]).toMatchObject({ passwordSet: true, passwordChangeRequired: false });
+    expect(metas[1]).toMatchObject({ passwordSet: true, passwordChangeRequired: true });
+    expect(metas[2]).toMatchObject({ passwordSet: false });
+    expect(metas[2]).not.toHaveProperty('passwordChangeRequired');
   });
 });
 

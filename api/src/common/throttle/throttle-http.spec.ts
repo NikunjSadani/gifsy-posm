@@ -5,10 +5,13 @@ import { ThrottlerGuard, ThrottlerModule, ThrottlerStorage } from '@nestjs/throt
 import { BoundedThrottlerStorage } from './bounded-throttler-storage';
 import { AuthController } from '../../auth/auth.controller';
 import { AuthService } from '../../auth/auth.service';
+import { PasswordService } from '../../auth/password.service';
 import { Public } from '../decorators/roles.decorator';
 import { CLIENT_IP_HEADER, PROXY_SECRET_HEADER } from './client-ip';
 import {
   buildThrottlerOptions, LOGIN_THROTTLE_LIMIT, REFRESH_THROTTLE_LIMIT, THROTTLE_LIMITS,
+  FORGOT_PASSWORD_EMAIL_LIMIT, RESET_PASSWORD_TOKEN_LIMIT, FORGOT_PASSWORD_EMAIL_DAY_LIMIT, DEFAULT_FORGOT_IP_LIMIT,
+  THROTTLE_MESSAGE, FORGOT_REPEAT_WINDOW_MS, forgotRepeatMarker,
   type ThrottleBackstops,
 } from './throttle-identity';
 
@@ -63,6 +66,17 @@ async function start(backstops: ThrottleBackstops = THROTTLE_LIMITS) {
           logoutSession: async () => undefined,
         },
       },
+      {
+        provide: PasswordService,
+        useValue: {
+          requestReset: async (clientId: string, email: string, opts: unknown) => {
+            forgotCalls.push({ clientId, email, opts });
+            return { ok: true };
+          },
+          resetPassword: async () => ({ ok: true }),
+          changePassword: async () => ({ ok: true }),
+        },
+      },
     ],
   }).compile();
   app = mod.createNestApplication();
@@ -109,6 +123,7 @@ const login = (ip: string, email: string) =>
   status('POST', '/auth/login', viaFrontend(ip), { email, password: 'x', clientId: 'c' });
 const refresh = (ip: string, body: unknown) => status('POST', '/auth/refresh', viaFrontend(ip), body);
 const logout = (ip: string, body: unknown) => status('POST', '/auth/logout', viaFrontend(ip), body);
+const SMALL_BASE: ThrottleBackstops = { anonIp: 20, loginIp: 40, refreshIp: 60 };
 
 describe('storage wiring', () => {
   beforeEach(() => start());
@@ -185,8 +200,171 @@ describe('logout (POST /auth/logout) — anonymous, 204, limited PER TOKEN like 
   });
 });
 
+// ── Forgot / reset password (docs/plans/FORGOT-PASSWORD-PLAN.md) ──────────────────────────────────
+// The repeat marker (a request < 5 min after a COUNTED one for the same tenant + email is not counted)
+// runs on its own clock; tests drive it so "5 minutes later" needs no real waiting.
+let markerNow = 0;
+const realMarkerNow = forgotRepeatMarker.now;
+beforeEach(() => {
+  markerNow = 1_000_000;
+  forgotRepeatMarker.now = () => markerNow;
+  forgotRepeatMarker.clear();
+});
+afterAll(() => {
+  forgotRepeatMarker.now = realMarkerNow;
+  forgotRepeatMarker.clear();
+});
+/** Move the repeat-marker clock past the 5-minute window (the next request is counted again). */
+const pastRepeatWindow = () => { markerNow += FORGOT_REPEAT_WINDOW_MS + 1; };
+
+const forgotCalls: { clientId: string; email: string; opts: unknown }[] = [];
+const forgot = (ip: string, email: unknown, clientId: unknown = 'c') =>
+  status('POST', '/auth/forgot-password', viaFrontend(ip), { email, clientId });
+/** A forgot request that is NOT a repeat (the marker clock is moved past the window first). */
+const forgotCounted = (ip: string, email: unknown, clientId: unknown = 'c') => {
+  pastRepeatWindow();
+  return forgot(ip, email, clientId);
+};
+const reset = (ip: string, token: unknown) =>
+  status('POST', '/auth/reset-password', viaFrontend(ip), { token, password: 'longenough1' });
+
+describe('forgot-password is limited PER TENANT + EMAIL (default backstops)', () => {
+  beforeEach(() => start());
+
+  it(`${FORGOT_PASSWORD_EMAIL_LIMIT + 1} counted requests for ONE email from different IPs → the last is throttled (429)`, async () => {
+    const r = await fire(FORGOT_PASSWORD_EMAIL_LIMIT + 1, (i) => forgotCounted(`203.0.113.${i + 1}`, 'mailbox@k.in'));
+    expect(r).toEqual({ ok: FORGOT_PASSWORD_EMAIL_LIMIT, limited: true });
+    // case/space variants share the bucket; another person on the same IP is unaffected
+    expect(await forgotCounted('198.51.100.9', ' MAILBOX@k.IN ')).toBe(429);
+    expect(await forgotCounted('203.0.113.1', 'someone-else@k.in')).toBe(200);
+  });
+
+  it('the SAME email in ANOTHER tenant is another person — its own bucket', async () => {
+    await fire(FORGOT_PASSWORD_EMAIL_LIMIT, (i) => forgotCounted(`203.0.113.${i + 1}`, 'shared@k.in', 'tenant-a'));
+    expect(await forgotCounted('203.0.113.30', 'shared@k.in', 'tenant-a')).toBe(429);
+    expect(await forgotCounted('203.0.113.31', 'shared@k.in', 'tenant-b')).toBe(200);
+  });
+
+  it('REPEATS within 5 min of a counted request are NOT counted: 1 counted + 30 repeats, then 4 more counted all pass; the next counted one is 429', async () => {
+    expect(await forgotCounted('203.0.113.40', 'victim@k.in')).toBe(200);
+    const repeats = await fire(30, (i) => forgot(`198.51.100.${i + 1}`, 'victim@k.in'));
+    expect(repeats).toEqual({ ok: 30, limited: false }); // an attacker spamming can't burn the bucket
+    const more = await fire(FORGOT_PASSWORD_EMAIL_LIMIT - 1, (i) => forgotCounted(`203.0.113.${50 + i}`, 'victim@k.in'));
+    expect(more).toEqual({ ok: FORGOT_PASSWORD_EMAIL_LIMIT - 1, limited: false });
+    expect(await forgotCounted('203.0.113.60', 'victim@k.in')).toBe(429);
+  });
+
+  it('the handler is told which requests are repeats (known and unknown emails alike — no enumeration)', async () => {
+    forgotCalls.length = 0;
+    await forgotCounted('203.0.113.70', 'known@k.in');
+    await forgot('203.0.113.71', 'known@k.in');
+    await forgotCounted('203.0.113.72', 'nobody@k.in');
+    await forgot('203.0.113.73', 'nobody@k.in');
+    expect(forgotCalls.map((c) => [c.email, c.opts])).toEqual([
+      ['known@k.in', { repeat: false }],
+      ['known@k.in', { repeat: true }],
+      ['nobody@k.in', { repeat: false }],
+      ['nobody@k.in', { repeat: true }],
+    ]);
+  });
+
+  it('a 429 is NOT recorded as a counted request — the next one (even < 5 min later) is still counted and 429 (no bypass)', async () => {
+    await fire(FORGOT_PASSWORD_EMAIL_LIMIT, (i) => forgotCounted(`203.0.113.${80 + i}`, 'capped@k.in'));
+    expect(await forgotCounted('203.0.113.90', 'capped@k.in')).toBe(429);
+    forgotCalls.length = 0;
+    expect(await forgot('203.0.113.91', 'capped@k.in')).toBe(429); // NOT skipped as a "repeat" of the 429
+    expect(forgotCalls).toHaveLength(0);
+  });
+
+  it('a malformed email never counts as a repeat (per-IP bucket)', async () => {
+    forgotCalls.length = 0;
+    await forgot('203.0.113.95', 'not-an-email');
+    await forgot('203.0.113.95', 'not-an-email');
+    expect(forgotCalls.map((c) => c.opts)).toEqual([{ repeat: false }, { repeat: false }]);
+  });
+
+  it(`different people asking from ONE IP: ${DEFAULT_FORGOT_IP_LIMIT}/min pass, the next is throttled by the forgot-only per-IP limit; another IP is unaffected`, async () => {
+    expect(DEFAULT_FORGOT_IP_LIMIT).toBe(20);
+    const r = await fire(DEFAULT_FORGOT_IP_LIMIT + 1, (i) => forgot('172.68.1.1', `rep${i}@k.in`));
+    expect(r).toEqual({ ok: DEFAULT_FORGOT_IP_LIMIT, limited: true });
+    expect(await forgot('172.68.1.2', 'rep-elsewhere@k.in')).toBe(200);
+  });
+
+  it('the forgot-only per-IP limit does NOT apply to reset-password (same IP, many tokens)', async () => {
+    await fire(DEFAULT_FORGOT_IP_LIMIT, (i) => forgot('172.68.3.3', `x${i}@k.in`));
+    const r = await fire(DEFAULT_FORGOT_IP_LIMIT + 5, (i) => reset('172.68.3.3', `tok-${i}-AAAAAAAAAAAAAAAA`));
+    expect(r).toEqual({ ok: DEFAULT_FORGOT_IP_LIMIT + 5, limited: false });
+  });
+
+  it('the 429 body is the usual friendly throttle message', async () => {
+    await fire(FORGOT_PASSWORD_EMAIL_LIMIT, (i) => forgotCounted(`203.0.113.${100 + i}`, 'body@k.in'));
+    pastRepeatWindow();
+    const res = await fetch(`${base}/auth/forgot-password`, {
+      method: 'POST',
+      headers: { ...viaFrontend('203.0.113.120'), 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'body@k.in', clientId: 'c' }),
+    });
+    expect(res.status).toBe(429);
+    expect(JSON.stringify(await res.json())).toContain(THROTTLE_MESSAGE);
+  });
+
+  it('the per-email bucket is separate from login (asking for a link never eats the login budget)', async () => {
+    await fire(FORGOT_PASSWORD_EMAIL_LIMIT, () => forgotCounted('203.0.113.60', 'both@k.in'));
+    expect(await login('203.0.113.60', 'both@k.in')).toBe(200);
+  });
+});
+
+describe('reset-password is limited PER TOKEN (default backstops)', () => {
+  beforeEach(() => start());
+
+  it(`one token is bounded at ${RESET_PASSWORD_TOKEN_LIMIT}/min from any IP; other tokens unaffected`, async () => {
+    const r = await fire(RESET_PASSWORD_TOKEN_LIMIT + 1, (i) => reset(`203.0.113.${i + 1}`, 'token-AAAAAAAAAAAAAAAA'));
+    expect(r).toEqual({ ok: RESET_PASSWORD_TOKEN_LIMIT, limited: true });
+    expect(await reset('203.0.113.1', 'token-BBBBBBBBBBBBBBBB')).toBe(200);
+  });
+});
+
+describe('forgot / reset per-IP flood backstop (small configured value)', () => {
+  // forgotIp raised so the SHARED forgot/reset backstop is what trips here.
+  beforeEach(() => start({ ...SMALL_BASE, passwordResetIp: 25, forgotIp: 1_000 }));
+
+  it('many emails from one IP stop at the backstop; another IP is unaffected', async () => {
+    const r = await fire(26, (i) => forgot('203.0.113.70', `u${i}@k.in`));
+    expect(r).toEqual({ ok: 25, limited: true });
+    expect(await forgot('203.0.113.71', 'fresh@k.in')).toBe(200);
+  });
+});
+
+describe('forgot-password DAILY per-email cap (small configured value)', () => {
+  beforeEach(() => start({ ...SMALL_BASE, forgotEmailDay: 3 }));
+
+  it('the production default is 10 per 24 h', () => {
+    expect(FORGOT_PASSWORD_EMAIL_DAY_LIMIT).toBe(10);
+  });
+
+  it('one email stops at the daily cap from ANY IP (case/space variants share it); other emails unaffected', async () => {
+    const r = await fire(4, (i) => forgotCounted(`198.51.100.${i + 1}`, 'daily@k.in'));
+    expect(r).toEqual({ ok: 3, limited: true });
+    expect(await forgotCounted('198.51.100.50', ' DAILY@k.in ')).toBe(429);
+    expect(await forgotCounted('198.51.100.1', 'other-daily@k.in')).toBe(200);
+  });
+
+  it('repeats do not count toward the daily cap either', async () => {
+    expect(await forgotCounted('198.51.100.70', 'daily-repeat@k.in')).toBe(200);
+    expect(await fire(10, (i) => forgot(`198.51.100.${71 + i}`, 'daily-repeat@k.in'))).toEqual({ ok: 10, limited: false });
+    expect(await forgotCounted('198.51.100.90', 'daily-repeat@k.in')).toBe(200);
+    expect(await forgotCounted('198.51.100.91', 'daily-repeat@k.in')).toBe(200);
+    expect(await forgotCounted('198.51.100.92', 'daily-repeat@k.in')).toBe(429); // the 4th COUNTED one
+  });
+
+  it('the daily cap applies only to forgot-password (login for that email still works)', async () => {
+    await fire(3, () => forgotCounted('198.51.100.60', 'both-daily@k.in'));
+    expect(await login('198.51.100.60', 'both-daily@k.in')).toBe(200);
+  });
+});
+
 // ── Per-IP flood backstops (small configured values) ──────────────────────────────────────────────
-const SMALL: ThrottleBackstops = { anonIp: 20, loginIp: 40, refreshIp: 60 };
+const SMALL: ThrottleBackstops = SMALL_BASE;
 
 describe('per-IP flood backstops trip past the configured ceiling', () => {
   beforeEach(() => start(SMALL));

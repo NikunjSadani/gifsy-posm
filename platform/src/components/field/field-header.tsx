@@ -4,6 +4,7 @@ import Image from 'next/image';
 import Link from 'next/link';
 import { HelpCircle, LogOut } from 'lucide-react';
 import { logout } from '@/lib/auth-client';
+import { ChangePasswordLink, HEADER_PILL_TARGET } from '@/components/auth/change-password-link';
 
 /**
  * Sticky red Kwality header for the field PWA — white logo pill on the left, program
@@ -21,7 +22,7 @@ export function FieldHeader() {
             <p className="text-white font-black text-base tracking-wide leading-tight truncate">
               Field Execution
             </p>
-            <p className="text-[var(--brand-accent)] text-[10px] font-semibold tracking-widest uppercase">
+            <p className="text-[var(--brand-accent)] text-[10px] font-semibold tracking-widest uppercase truncate">
               Elements Vendor App
             </p>
           </div>
@@ -30,16 +31,18 @@ export function FieldHeader() {
           <Link
             href="/help"
             aria-label="Help & guides"
-            className="flex items-center gap-1.5 text-white/90 hover:text-white text-xs font-medium bg-white/10 hover:bg-white/20 rounded-xl px-2.5 py-2 active:scale-95 transition-all"
+            className={`flex items-center gap-1.5 text-white/90 hover:text-white text-xs font-medium bg-white/10 hover:bg-white/20 rounded-xl px-2.5 py-2 active:scale-95 transition-all ${HEADER_PILL_TARGET}`}
           >
-            <HelpCircle className="h-4 w-4" />
+            <HelpCircle className="h-4 w-4" aria-hidden="true" />
           </Link>
+          {/* Icon-only, like Help and Log out (the mobile header has no room for labels). */}
+          <ChangePasswordLink labelClassName="sr-only" />
           <button
             onClick={() => logout()}
             aria-label="Log out"
-            className="flex items-center gap-1.5 text-white/90 hover:text-white text-xs font-medium bg-white/10 hover:bg-white/20 rounded-xl px-2.5 py-2 active:scale-95 transition-all"
+            className={`flex items-center gap-1.5 text-white/90 hover:text-white text-xs font-medium bg-white/10 hover:bg-white/20 rounded-xl px-2.5 py-2 active:scale-95 transition-all ${HEADER_PILL_TARGET}`}
           >
-            <LogOut className="h-4 w-4" />
+            <LogOut className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
       </div>

@@ -102,6 +102,21 @@ describe('JwtStrategy', () => {
       await expect(strategy.validate(p as any)).resolves.toEqual(p);
     });
 
+    // ── forced change-password flag (live DB value, not a token claim) ─────────
+    it('copies a TRUE User.mustChangePassword from the session row onto req.user (no extra query)', async () => {
+      mockPrisma.userSession.findFirst.mockResolvedValue(liveSession({ user: { isActive: true, sessionsInvalidBefore: null, mustChangePassword: true } }));
+      await expect(strategy.validate(payload() as any)).resolves.toEqual({ ...payload(), mustChangePassword: true });
+      expect(mockPrisma.userSession.findFirst.mock.calls[0][0].include.user.select.mustChangePassword).toBe(true);
+    });
+
+    it('a cleared flag (false) → req.user is the plain payload, even if the token was minted while pending', async () => {
+      mockPrisma.userSession.findFirst.mockResolvedValue(liveSession({ user: { isActive: true, sessionsInvalidBefore: null, mustChangePassword: false } }));
+      const p = { ...payload(), mustChangePassword: true } as any; // a stale claim must never keep the gate on
+      const res: any = await strategy.validate(p);
+      expect(res).toEqual(payload());
+      expect(res.mustChangePassword).toBeUndefined();
+    });
+
     // ── sliding-session bump ────────────────────────────────────────────────────
     it('slides expiresAt to ≈ now + 7d when the session has decayed by > 1 day', async () => {
       mockPrisma.userSession.findFirst.mockResolvedValue(liveSession({ expiresAt: new Date(Date.now() + 2 * DAY_MS) }));

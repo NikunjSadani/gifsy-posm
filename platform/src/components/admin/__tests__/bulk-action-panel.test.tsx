@@ -153,6 +153,32 @@ describe('BulkActionPanel', () => {
     expect(screen.queryByRole('button', { name: /download success report/i })).toBeNull();
   });
 
+  it.each([
+    [3, '3 existing users kept their current password — use Edit on the Users screen to reset one.'],
+    [1, '1 existing user kept their current password — use Edit on the Users screen to reset one.'],
+  ])('users upload: passwordsIgnoredForExisting=%i → a visible notice', async (n, text) => {
+    const upload = vi.fn().mockResolvedValue({
+      success: true,
+      data: makeResult({ rowCount: 4, successCount: 4, errorCount: 0, passwordsIgnoredForExisting: n }),
+    });
+    render(<BulkActionPanel templateUrl="/t" upload={upload} />);
+    pickFile(makeFile('ok.xlsx', 1000));
+    fireEvent.click(screen.getByRole('button', { name: /^upload$/i }));
+    expect(await screen.findByRole('status')).toHaveTextContent(text);
+  });
+
+  it.each([[0], [undefined], [Number.NaN]])('passwordsIgnoredForExisting=%s → no notice', async (n) => {
+    const upload = vi.fn().mockResolvedValue({
+      success: true,
+      data: makeResult({ rowCount: 1, successCount: 1, errorCount: 0, passwordsIgnoredForExisting: n }),
+    });
+    render(<BulkActionPanel templateUrl="/t" upload={upload} />);
+    pickFile(makeFile('ok.xlsx', 1000));
+    fireEvent.click(screen.getByRole('button', { name: /^upload$/i }));
+    expect(await screen.findByText(/All 1 row processed/)).toBeInTheDocument();
+    expect(screen.queryByText(/kept their current password/)).toBeNull();
+  });
+
   it('rejects a file larger than 5 MB before uploading', async () => {
     const upload = vi.fn();
     render(<BulkActionPanel templateUrl="/t" upload={upload} />);

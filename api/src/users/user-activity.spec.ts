@@ -52,11 +52,16 @@ function makeSvc() {
       createMany: jest.fn(async ({ data }) => audit.push(...data)),
       findMany: jest.fn(async () => []),
     },
+    passwordResetToken: { updateMany: jest.fn(async () => ({ count: 0 })) },
+    $queryRaw: jest.fn(async () => []), // the user-row lock in update / deactivate
     // Interactive form → run the callback against the same mock (array form is stubbed per test).
     $transaction: jest.fn(async (arg: unknown): Promise<unknown> =>
       typeof arg === 'function' ? (arg as (tx: unknown) => unknown)(prisma) : []),
   };
-  const auth = { invalidateAllSessions: jest.fn(async () => 1) } as unknown as AuthService;
+  const auth = {
+    invalidateAllSessions: jest.fn(async () => 1),
+    sweepSessionsAfterCommit: jest.fn(async () => 0),
+  } as unknown as AuthService;
   const assignment = { rebalance: jest.fn(), auditorLeft: jest.fn(), lockTenant: jest.fn() } as unknown as AuditAssignmentService;
   return { svc: new UsersService(prisma as PrismaService, auth, assignment), prisma, audit, auth, assignment };
 }
@@ -73,7 +78,7 @@ describe('users.service writes an activity-ready audit row for every user-accoun
     const { svc, audit, auth } = makeSvc();
     await svc.update(admin, 'ravi', { password: 'S3cret-Pass' } as never);
     expect(audit[0]).toMatchObject({ action: 'UPDATE', entityId: 'ravi', metadata: { passwordReset: true, sessionsRevoked: true } });
-    expect(auth.invalidateAllSessions).toHaveBeenCalledWith('ravi');
+    expect(auth.invalidateAllSessions).toHaveBeenCalledWith('ravi', expect.anything(), expect.any(Date));
     noSecrets(audit);
   });
 
@@ -111,12 +116,13 @@ describe('users.service writes an activity-ready audit row for every user-accoun
     const ws = XLSX.utils.aoa_to_sheet([
       ['email', 'name', 'role', 'phone', 'vendor_code', 'promoter_code', 'password'],
       ['new@k.in', 'New One', 'AUDITOR', '', '', '', 'S3cret-Pass'],
-      ['old@k.in', 'Old One', 'ASM', '', '', '', 'S3cret-Pass'], // name change + password reset
+      ['old@k.in', 'Old One', 'ASM', '', '', '', 'S3cret-Pass'], // name change; password IGNORED (existing user)
       ['same@k.in', 'Same One', 'ASM', '', '', '', ''], // nothing changes → no activity row
     ]);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Users');
-    await svc.bulkUpload(admin, { originalname: 'u.xlsx', buffer: XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) } as never);
+    const res = await svc.bulkUpload(admin, { originalname: 'u.xlsx', buffer: XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) } as never);
+    expect(res.passwordsIgnoredForExisting).toBe(1);
     const ops = prisma.$transaction.mock.calls[0][0];
     expect(ops.map((o: any) => o.op)).toEqual(['upsert', 'upsert', 'upsert', 'createMany', 'create']); // one transaction
     const newId = ops[0].args.create.id;
@@ -127,13 +133,13 @@ describe('users.service writes an activity-ready audit row for every user-accoun
       expect.objectContaining({
         action: 'UPDATE', entityId: 'old1',
         oldValues: expect.objectContaining({ name: 'Old Name' }), newValues: expect.objectContaining({ name: 'Old One' }),
-        metadata: expect.objectContaining({ source: 'BULK_UPLOAD', passwordReset: true }),
+        metadata: expect.not.objectContaining({ passwordReset: true }),
       }),
     ]);
     noSecrets(perUser);
-    // The derived feed reads the bulk UPDATE as "name changed + password reset".
+    // The derived feed reads the bulk UPDATE as "name changed" only (the password was not touched).
     const item = toActivityItem({ id: 'x', createdAt: new Date(), actorId: 'adm', entityType: 'USER', ...perUser[1] }, people, vendorLabel)!;
-    expect(item.actions).toEqual(['PASSWORD_RESET', 'DETAILS_CHANGED']);
+    expect(item.actions).toEqual(['DETAILS_CHANGED']);
     expect(item.changes).toContainEqual({ field: 'name', label: 'Name', from: 'Old Name', to: 'Old One' });
   });
 });
@@ -161,6 +167,68 @@ describe('toActivityItem', () => {
     asm.set('ravi', { id: 'ravi', name: 'Ravi', role: 'ASM', email: 'ravi@k.in' });
     expect(toActivityItem(row({ oldValues: { role: 'ASM' }, newValues: { role: 'ASM' }, metadata: { passwordReset: true } }), asm, vendorLabel)!.sensitive).toBe(false);
     expect(toActivityItem(row({ oldValues: { role: 'CLIENT_ADMIN' }, newValues: { role: 'CLIENT_ADMIN' }, metadata: { passwordReset: true } }), asm, vendorLabel)!.sensitive).toBe(true);
+  });
+
+  it('decision 7: admin reset with passwordChangeRequired:false → summary + change say "(no change required)"; true / absent unchanged', () => {
+    const snap = { name: 'Ravi', role: 'AUDITOR' };
+    const off = toActivityItem(row({ oldValues: snap, newValues: snap, metadata: { clientId: 'c1', passwordReset: true, sessionsRevoked: true, passwordChangeRequired: false } }), people, vendorLabel)!;
+    expect(off.summary).toBe('Priya (CLIENT_ADMIN) reset the password of Ravi (AUDITOR) (no change required) — signed out of all devices');
+    expect(off.changes).toEqual([{ field: 'password', label: 'Password', from: null, to: 'reset (no change required)' }]);
+    expect(off.action).toBe('PASSWORD_RESET');
+    noSecrets(off);
+    const on = toActivityItem(row({ oldValues: snap, newValues: snap, metadata: { clientId: 'c1', passwordReset: true, sessionsRevoked: true, passwordChangeRequired: true } }), people, vendorLabel)!;
+    expect(on.summary).toBe('Priya (CLIENT_ADMIN) reset the password of Ravi (AUDITOR) — signed out of all devices');
+    expect(on.changes).toEqual([{ field: 'password', label: 'Password', from: null, to: 'reset' }]);
+  });
+
+  it('decision 8: emailResetAllowed:false too → "(no change required, no email reset)" on reset, create and bulk create', () => {
+    const snap = { name: 'Ravi', role: 'AUDITOR' };
+    const reset = toActivityItem(row({ oldValues: snap, newValues: snap, metadata: { clientId: 'c1', passwordReset: true, sessionsRevoked: true, passwordChangeRequired: false, emailResetAllowed: false } }), people, vendorLabel)!;
+    expect(reset.summary).toBe('Priya (CLIENT_ADMIN) reset the password of Ravi (AUDITOR) (no change required, no email reset) — signed out of all devices');
+    expect(reset.changes).toEqual([{ field: 'password', label: 'Password', from: null, to: 'reset (no change required, no email reset)' }]);
+    const created = toActivityItem(row({ action: 'CREATE', entityId: 'x', newValues: { name: 'Neha', role: 'ASM' }, metadata: { clientId: 'c1', passwordSet: true, passwordChangeRequired: false, emailResetAllowed: false } }), people, vendorLabel)!;
+    expect(created.summary).toBe('Priya (CLIENT_ADMIN) created Neha (ASM) with a password (no change required, no email reset)');
+    expect(created.changes).toContainEqual({ field: 'password', label: 'Password', from: null, to: 'set (no change required, no email reset)' });
+    const bulk = toActivityItem(row({ action: 'CREATE', entityId: 'x', newValues: { name: 'Neha', role: 'ASM' }, metadata: { clientId: 'c1', source: 'BULK_UPLOAD', passwordSet: true, passwordChangeRequired: false, emailResetAllowed: false } }), people, vendorLabel)!;
+    expect(bulk.summary).toBe('Priya (CLIENT_ADMIN) created Neha (ASM) with a password (no change required, no email reset) (via bulk upload)');
+  });
+
+  it('users.service writes emailResetAllowed into the activity row of an admin reset with no change required', async () => {
+    const { svc, audit } = makeSvc();
+    await svc.update(admin, 'ravi', { password: 'easypass1', requirePasswordChange: false });
+    expect(audit[0].metadata).toMatchObject({ passwordChangeRequired: false, emailResetAllowed: false });
+    noSecrets(audit);
+  });
+
+  it('decision 7: create with passwordChangeRequired:false → "with a password (no change required)"; true / absent unchanged', () => {
+    const off = toActivityItem(row({ action: 'CREATE', entityId: 'x', newValues: { name: 'Neha', role: 'ASM' }, metadata: { clientId: 'c1', passwordSet: true, passwordChangeRequired: false } }), people, vendorLabel)!;
+    expect(off.summary).toBe('Priya (CLIENT_ADMIN) created Neha (ASM) with a password (no change required)');
+    expect(off.changes).toContainEqual({ field: 'password', label: 'Password', from: null, to: 'set (no change required)' });
+    const bulkOff = toActivityItem(row({ action: 'CREATE', entityId: 'x', newValues: { name: 'Neha', role: 'ASM' }, metadata: { clientId: 'c1', source: 'BULK_UPLOAD', passwordSet: true, passwordChangeRequired: false } }), people, vendorLabel)!;
+    expect(bulkOff.summary).toBe('Priya (CLIENT_ADMIN) created Neha (ASM) with a password (no change required) (via bulk upload)');
+    for (const meta of [{ passwordSet: true, passwordChangeRequired: true }, { passwordSet: true }]) {
+      const it = toActivityItem(row({ action: 'CREATE', entityId: 'x', newValues: { name: 'Neha', role: 'ASM' }, metadata: { clientId: 'c1', ...meta } }), people, vendorLabel)!;
+      expect(it.summary).toBe('Priya (CLIENT_ADMIN) created Neha (ASM) with a password');
+      expect(it.changes).toContainEqual({ field: 'password', label: 'Password', from: null, to: 'set' });
+    }
+  });
+
+  it('self-service: reset via the emailed link → PASSWORD_CHANGED_BY_USER, actor = the user, sensitive for an AUDITOR', () => {
+    const snap = { name: 'Ravi', role: 'AUDITOR', email: 'ravi@k.in' };
+    const it = toActivityItem(row({ actorId: 'ravi', oldValues: snap, newValues: snap, metadata: { event: 'password_reset_via_email', clientId: 'c1', sessionsRevoked: true, revoked: 2 } }), people, vendorLabel)!;
+    expect(it).toMatchObject({ action: 'PASSWORD_CHANGED_BY_USER', actions: ['PASSWORD_CHANGED_BY_USER'], actorId: 'ravi', targetUserId: 'ravi', sensitive: true });
+    expect(it.summary).toBe('Ravi (AUDITOR) reset their password using the emailed link — signed out of all other devices');
+    expect(it.changes).toEqual([{ field: 'password', label: 'Password', from: null, to: 'reset via email link' }]);
+    noSecrets(it);
+  });
+
+  it('self-service: change-password (forced first sign-in vs voluntary) → PASSWORD_CHANGED_BY_USER, not sensitive', () => {
+    const snap = { name: 'Ravi', role: 'AUDITOR', email: 'ravi@k.in' };
+    const forced = toActivityItem(row({ actorId: 'ravi', oldValues: snap, newValues: snap, metadata: { event: 'password_changed_by_user', clientId: 'c1', forced: true } }), people, vendorLabel)!;
+    expect(forced).toMatchObject({ action: 'PASSWORD_CHANGED_BY_USER', sensitive: false });
+    expect(forced.summary).toBe('Ravi (AUDITOR) changed the password their administrator set (first sign-in) — signed out of all other devices');
+    const voluntary = toActivityItem(row({ actorId: 'ravi', oldValues: snap, newValues: snap, metadata: { event: 'password_changed_by_user', clientId: 'c1', forced: false } }), people, vendorLabel)!;
+    expect(voluntary.summary).toBe('Ravi (AUDITOR) changed their password — signed out of all other devices');
   });
 
   it('legacy rows: create without passwordSet → "password status not recorded"; an unflagged no-change update → "older entry"', () => {

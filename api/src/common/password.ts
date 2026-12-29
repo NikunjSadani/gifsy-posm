@@ -6,8 +6,13 @@ import * as bcrypt from 'bcryptjs';
  */
 const BCRYPT_COST = 10;
 
-/** Minimum password length accepted when an admin sets one. */
+/** Minimum password length accepted when an admin sets one (and for self-service change/reset). */
 export const MIN_PASSWORD_LENGTH = 8;
+/** Maximum password length (matches the login DTO's MaxLength). */
+export const MAX_PASSWORD_LENGTH = 200;
+/** The password-rule messages (same wording as the admin create/edit DTOs). */
+export const PASSWORD_MIN_MESSAGE = `Password must be at least ${MIN_PASSWORD_LENGTH} characters`;
+export const PASSWORD_MAX_MESSAGE = `Password must be at most ${MAX_PASSWORD_LENGTH} characters`;
 
 /** Hash a plaintext password for storage (never store plaintext). */
 export function hashPassword(plain: string): Promise<string> {

@@ -128,6 +128,7 @@ locals {
       MSG91_SMTP_HOST    = var.msg91_smtp_host
       MSG91_SMTP_PORT    = var.msg91_smtp_port
       REPORTS_FROM_EMAIL = var.reports_from_email
+      APP_PUBLIC_URL     = var.app_public_url # forgot-password link origin (never the request Host)
       RBAC_ENFORCEMENT   = "false"
       LOG_LEVEL          = var.log_level
       # Outlet bulk upload/deactivate worker (Cloud Run Job, created/updated by the deploy workflows,

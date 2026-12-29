@@ -46,6 +46,15 @@ config drops `channel: 'chrome'` when that var is set.
 - **catalogue** — a field user sees the POSM catalogue (+ reachable from the bottom nav).
 - **consoles** — ASM / auditor / vendor-HO / field portals render per role.
 - **reports** — execution report grouped/frozen table renders; `.xlsx` export downloads.
+- **password-*** — forgot / reset / change password (`docs/plans/FORGOT-PASSWORD-PLAN.md`):
+  forced first-login change per role (ASM, VENDOR_FIELD, AUDITOR) incl. the API 403
+  `PASSWORD_CHANGE_REQUIRED` gate and old-password/other-session revocation; admin reset re-arms the
+  forced change; "Change password" reachable from every portal menu; voluntary change with a wrong
+  current password; forgot-password generic message (identical for a known-but-DEACTIVATED email and
+  an unknown one, UI + API — so no reset email is ever sent); invalid reset link. Creates throwaway
+  `e2e-pw-…@<E2E_EMAIL_DOMAIN>` logins via the admin API and soft-deactivates them. Needs
+  `E2E_API_URL` (+ `E2E_VENDOR_ID` off-local). The reset **happy path is `test.skip` by design** (no
+  test-only API hook — it is covered by the API jest specs + manual local/staging runs).
 - **pipeline** — the full capture flow end-to-end: field **recce** → ASM **approve** (real review console)
   → field **install** → auditor **audit** (real audit console) → `AUDIT_APPROVED`. Capture is driven
   through the backend API (the native camera input is the fragile bit); the two approval gates are

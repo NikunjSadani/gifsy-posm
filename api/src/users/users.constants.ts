@@ -7,11 +7,21 @@
  * REQUIRED: `email`, `name`, `role`. `email` is the login id (unique per tenant). `role` is one of
  * CLIENT_ADMIN / ASM / AUDITOR / AUDITOR_ADMIN / VENDOR_HO / VENDOR_FIELD (validated against
  * MANAGED_ROLES in dto/create-user.dto.ts — the single list). `vendor_code` is REQUIRED for VENDOR_*
- * roles and must be EMPTY otherwise. `password` is OPTIONAL (a row without it creates a login that
- * can't sign in until an admin sets one). `phone` + `promoter_code` are optional.
+ * roles and must be EMPTY otherwise. `password` is OPTIONAL and applies to NEW logins only (a new row
+ * without it creates a login that can't sign in until an admin sets one; a new row with it is marked
+ * mustChangePassword). `phone` + `promoter_code` + `asm_id` are optional.
+ *
+ * `require_password_change` is OPTIONAL (owner decision 7, 2026-12-29): yes / no / true / false / 1 / 0
+ * / y / n (case-insensitive, trimmed); blank or column absent = yes. `no` creates the NEW login with its
+ * password but WITHOUT the forced first-sign-in change (e.g. field-exec logins whose passwords the admin
+ * hands out). Any other value rejects the row ("require_password_change must be yes or no"). It only
+ * takes effect for a NEW login with a password (an existing login's password is ignored anyway).
  *
  * SAFETY (auth-sensitive path): a row whose `email` already exists UPDATES only name / phone /
- * promoter_code / password — role, vendor and active-state are NEVER changed by upload.
+ * promoter_code / asm_id — role, vendor, active-state AND PASSWORD are NEVER changed by upload (owner
+ * decision 2026-12-29). A password cell on an existing email is IGNORED (no hash change, no
+ * mustChangePassword, no session eviction, no reset-link kill) and counted in the upload result's
+ * `passwordsIgnoredForExisting`; reset an existing user's password with Edit user.
  */
 export const USER_UPLOAD_HEADERS = [
   'email',
@@ -22,6 +32,7 @@ export const USER_UPLOAD_HEADERS = [
   'promoter_code',
   'asm_id',
   'password',
+  'require_password_change',
 ] as const;
 
 /** Columns whose presence is asserted before any row is processed. */
@@ -57,5 +68,6 @@ export const USER_ERROR_HEADERS = [
   'vendor_code',
   'promoter_code',
   'asm_id',
+  'require_password_change',
   'error_remarks',
 ] as const;

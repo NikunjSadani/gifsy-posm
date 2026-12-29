@@ -52,7 +52,8 @@ same-origin so there is **no CORS** for the app. `NEXT_PUBLIC_API_URL` defaults 
   `Authorization` and **injects `Authorization: Bearer <cookie>` + `x-user-*` headers for `/api/*`**,
   and **silently refreshes** an expired access token on full-page navigation using the refresh cookie.
   Public paths (exact or `p/…`, never a bare prefix): `/auth/login`, `/api/auth/login`,
-  `/api/auth/logout`, `/version`, `/_next`, `/favicon.ico`. Inbound `Authorization`, `x-user-*` and
+  `/api/auth/logout`, `/auth/forgot-password`, `/api/auth/forgot-password`, `/auth/reset-password`,
+  `/api/auth/reset-password`, `/version`, `/_next`, `/favicon.ico`. Inbound `Authorization`, `x-user-*` and
   `x-vendor-id` are stripped from EVERY request; `x-vendor-id` is only ever set for vendor users.
 - On an `/api` 401 the client `SessionExpiryGuard` silently refreshes (single-flight per page,
   serialised across tabs via Web Locks) and retries, else bounces to `/auth/login?expired=1`. A refresh
@@ -78,8 +79,49 @@ same-origin so there is **no CORS** for the app. `NEXT_PUBLIC_API_URL` defaults 
   the refresh cookie (3 s timeout; other devices stay signed in) and ALWAYS clears the cookies +
   `localStorage`, even if that call fails. `JWT_SECRET` in `platform/` **must equal the API's** (the
   proxy verifies the cookie with it).
+- **Forgot / change password** (`docs/plans/FORGOT-PASSWORD-PLAN.md`). Anyone can reset their own
+  password: login → "Forgot password?" → `/auth/forgot-password` emails a single-use link that works for
+  24 hours. The link is `/auth/reset-password#token=…` — the token is in the URL **fragment** (never in
+  server logs or Referer); the page reads it client-side and wipes it from the address bar, keeping it
+  in tab-scoped `sessionStorage` as `{token, savedAt}` with a **30-minute max age** (so StrictMode's
+  double effect and a reload still work; cleared on success / invalid link / "Back to sign in" /
+  "Request a new link" / leaving the page in-app (unmount — a reload never unmounts); a new `#token=`
+  replaces it). Only the newest link works. A reset signs the user out everywhere and sends them to
+  `/auth/login?reset=1` ("Password changed…", announced via a live region filled after mount; focus stays
+  in the email field). The forgot screen always shows the same confirmation ("If <typed email> is
+  registered…" + "Asked a moment ago? We won't send another for 5 minutes…"), whether or not the email
+  exists; the API takes ~5 s (constant time), so forgot/reset fetches use a 20 s timeout. The login
+  page hands a typed email to the forgot screen via `sessionStorage` (never a query param). After
+  sign-in the login page honours `?next=` only for `/auth/change-password` or a path inside the signed-in
+  role's own `ROLE_ROUTES` area (`postLoginPath`, `lib/auth-client.ts` + `lib/role-routes.ts` — the map
+  the proxy gates with); anything else → the role home.
+  **Change password** (`/auth/change-password`, any signed-in role; a "Change password" item sits next
+  to Help in every portal header) runs through the `changePasswordAction` server action (cookie bearer;
+  one refresh + retry on a 401; a REJECTED refresh is `retryable` and the page calls the action once
+  more before "Sign in again", which returns to the page via `?next=`; a 409 "changed elsewhere" is a
+  sign-in-again; the submit stays disabled until the action settles — after 20 s it only says "Still
+  working…" / "This is taking longer than usual…", never a resubmit; after a network error every later
+  failure adds "may already have been changed"); the action writes the re-issued session as the httpOnly
+  cookies, other devices are signed out, this one stays signed in. The page waits for `/api/auth/me`
+  before choosing forced vs voluntary (neutral loading; retry + Log out if it fails; a `/me` 401 first
+  runs ONE `refreshSession` recovery + `/me` retry — the guard skips `/api/auth/*` — and only a 401 after
+  that is "Sign in again"; an unavailable refresh is the retry screen) and re-checks it on focus while
+  forced. Voluntary mode shows "Back" in every state; the hidden password-manager username is `/me`'s
+  `email`. The proxy answers a browser call to `/api/auth/change-password` with **404** (it returns tokens
+  in its body; only the server action calls the API, directly), and a signed-out visit to
+  `/auth/change-password` goes to `/auth/login?next=%2Fauth%2Fchange-password`. **Forced
+  change:** a password an admin sets for someone else marks the user `mustChangePassword` — unless the
+  admin unticks "Ask them to choose a new password when they first sign in" (New/Edit user;
+  `requirePasswordChange: false`; bulk column `require_password_change = no`, new users only). An admin
+  can't set their OWN password on Edit user (the API refuses it — use Change password); logins issued
+  with the box unticked never get a reset email (`emailResetAllowed=false`, "No email reset" pill); the
+  Users list shows a "Must change password" pill. Login then goes straight to
+  `/auth/change-password?required=1` (explains why, only "Log out" in the header), and until they change
+  it the API answers every other call with 403 `code: PASSWORD_CHANGE_REQUIRED` — `SessionExpiryGuard`
+  turns that into a hard navigation to the same screen (once per page, no logout, never from an
+  `/auth/*` page, same-origin `/api/*` URLs only). The 401 refresh behaviour is unchanged.
 
-## Role → portal map (`ROLE_ROUTES` in `src/proxy.ts`)
+## Role → portal map (`ROLE_ROUTES` in `src/lib/role-routes.ts`, used by `src/proxy.ts`)
 
 Seven roles: `GIFSY_ADMIN`, `CLIENT_ADMIN`, `ASM`, `AUDITOR`, `AUDITOR_ADMIN`, `VENDOR_HO`, `VENDOR_FIELD`.
 Prefixes match whole path segments (`/audit` never covers `/auditor-admin`).

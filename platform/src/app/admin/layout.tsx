@@ -24,6 +24,7 @@ import {
   Mail, Settings, HelpCircle, ShieldCheck, ClipboardCheck, FileSpreadsheet, Menu, X, IndianRupee, Wallet, UsersRound, type LucideIcon,
 } from 'lucide-react';
 import { RequireAuth } from '@/components/auth/require-auth';
+import { ChangePasswordLink, HEADER_PILL_TARGET } from '@/components/auth/change-password-link';
 import { logout } from '@/lib/auth-client';
 import { cn } from '@/lib/utils';
 
@@ -111,7 +112,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
                 onClick={() => setMobileOpen((o) => !o)}
                 aria-label="Toggle navigation menu"
                 aria-expanded={mobileOpen}
-                className="lg:hidden text-white/90 hover:text-white bg-white/10 hover:bg-white/20 rounded-xl p-2 active:scale-95 transition-all"
+                className={`lg:hidden shrink-0 flex items-center text-white/90 hover:text-white bg-white/10 hover:bg-white/20 rounded-xl p-2 active:scale-95 transition-all ${HEADER_PILL_TARGET}`}
               >
                 {mobileOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
               </button>
@@ -122,7 +123,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
                 <p className="text-white font-black text-base tracking-wide leading-tight truncate">
                   Field Execution — Admin
                 </p>
-                <p className="text-[var(--brand-accent)] text-[10px] font-semibold tracking-widest uppercase">
+                <p className="text-[var(--brand-accent)] text-[10px] font-semibold tracking-widest uppercase truncate">
                   Masters &amp; Configuration
                 </p>
               </div>
@@ -131,14 +132,16 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
               <Link
                 href="/help"
                 aria-label="Help & guides"
-                className="flex items-center gap-1.5 text-white/90 hover:text-white text-xs font-medium bg-white/10 hover:bg-white/20 rounded-xl px-2.5 py-2 active:scale-95 transition-all"
+                className={`flex items-center gap-1.5 text-white/90 hover:text-white text-xs font-medium bg-white/10 hover:bg-white/20 rounded-xl px-2.5 py-2 active:scale-95 transition-all ${HEADER_PILL_TARGET}`}
               >
                 <HelpCircle className="h-4 w-4" />
                 <span className="hidden sm:inline">Help</span>
               </Link>
+              <ChangePasswordLink labelClassName="hidden md:inline" />
               <button
                 onClick={() => logout()}
-                className="flex items-center gap-1.5 text-white/90 hover:text-white text-xs font-medium bg-white/10 hover:bg-white/20 rounded-xl px-2.5 py-2 active:scale-95 transition-all"
+                aria-label="Log out"
+                className={`flex items-center gap-1.5 text-white/90 hover:text-white text-xs font-medium bg-white/10 hover:bg-white/20 rounded-xl px-2.5 py-2 active:scale-95 transition-all ${HEADER_PILL_TARGET}`}
               >
                 <LogOut className="h-4 w-4" />
                 <span className="hidden sm:inline">Log out</span>

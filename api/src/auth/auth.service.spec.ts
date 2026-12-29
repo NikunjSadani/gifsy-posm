@@ -31,7 +31,8 @@ const sha256 = (s: string) => crypto.createHash('sha256').update(s).digest('hex'
 const mockPrisma = {
   // user.findUnique: getMe + the refresh post-mint sessionsInvalidBefore re-read (defaults
   // undefined so the re-read is a no-op unless a test opts in).
-  user:        { findUnique: jest.fn(), findFirst: jest.fn(), create: jest.fn(), update: jest.fn() },
+  // user.updateMany: the MONOTONIC kill-switch stamp (stampSessionsInvalidBefore).
+  user:        { findUnique: jest.fn(), findFirst: jest.fn(), create: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
   // predecessor lookup is findUnique (keyed on refreshTokenHash); findFirst is the FIX-1
   // live-successor lookup (rotatedFromId, revokedAt:null).
   userSession: { create: jest.fn(), findUnique: jest.fn(), findFirst: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
@@ -55,6 +56,12 @@ const mockConfig = {
     return cfg[key];
   }),
 };
+
+/** The MONOTONIC stamp write: only when null or earlier (never moves sessionsInvalidBefore backwards). */
+const monotonicStamp = (id: string) => ({
+  where: { id, OR: [{ sessionsInvalidBefore: null }, { sessionsInvalidBefore: { lt: expect.any(Date) } }] },
+  data:  { sessionsInvalidBefore: expect.any(Date) },
+});
 
 const gifsyOp = { sub: 'op1', role: 'GIFSY_ADMIN', clientId: 'gifsy', phone: '98', name: 'Op' } as any;
 
@@ -110,6 +117,39 @@ describe('AuthService', () => {
     beforeEach(() => {
       mockPrisma.userSession.create.mockResolvedValue({ id: 'sess_1' });
       mockPrisma.user.update.mockResolvedValue({});
+      // The post-mint re-read (login racing a reset): by default the hash is still the verified one.
+      mockPrisma.user.findUnique.mockImplementation(async () => ({ passwordHash: hash, sessionsInvalidBefore: null }));
+      mockPrisma.userSession.updateMany.mockResolvedValue({ count: 1 });
+    });
+    afterEach(() => mockPrisma.user.findUnique.mockReset());
+
+    it('password replaced while the session was being minted (reset / change race) → the new session is revoked + the SAME 401', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(activeUser());
+      mockPrisma.user.findUnique.mockImplementation(async () => ({ passwordHash: '$2b$12$someone-else-just-set-this', sessionsInvalidBefore: new Date() }));
+      const err = await service.login('deoleo', 'asm@kwality.in', PW).catch((e: unknown) => e);
+      expect(err).toMatchObject({ status: 401, message: 'Invalid email or password.' });
+      // the session that WAS created is revoked by its id
+      const sid = mockPrisma.userSession.create.mock.calls[0][0].data.id;
+      expect(mockPrisma.userSession.updateMany).toHaveBeenCalledWith({
+        where: { id: sid, revokedAt: null },
+        data:  { revokedAt: expect.any(Date) },
+      });
+      // the re-read happens AFTER the session row was written
+      expect(mockPrisma.user.findUnique.mock.invocationCallOrder[0])
+        .toBeGreaterThan(mockPrisma.userSession.create.mock.invocationCallOrder[0]);
+    });
+
+    it('the user vanished between verify and the re-read → revoked + the same 401', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(activeUser());
+      mockPrisma.user.findUnique.mockImplementation(async () => null);
+      await expect(service.login('deoleo', 'asm@kwality.in', PW)).rejects.toMatchObject({ status: 401 });
+      expect(mockPrisma.userSession.updateMany).toHaveBeenCalledTimes(1);
+    });
+
+    it('hash unchanged at the re-read → normal success, nothing revoked', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(activeUser());
+      await expect(service.login('deoleo', 'asm@kwality.in', PW)).resolves.toMatchObject({ user: { id: 'u1' } });
+      expect(mockPrisma.userSession.updateMany).not.toHaveBeenCalled();
     });
 
     it('rejects a missing tenant (400)', async () => {
@@ -175,10 +215,39 @@ describe('AuthService', () => {
       );
     });
 
+    it('the login user object carries mustChangePassword (true for an admin-set password, false otherwise)', async () => {
+      mockPrisma.user.findFirst.mockResolvedValue(activeUser({ mustChangePassword: true }));
+      expect((await service.login('deoleo', 'asm@kwality.in', PW)).user).toMatchObject({ mustChangePassword: true });
+      mockPrisma.user.findFirst.mockResolvedValue(activeUser());
+      expect((await service.login('deoleo', 'asm@kwality.in', PW)).user).toMatchObject({ mustChangePassword: false });
+    });
+
     it('a VENDOR_FIELD login with an inactive vendor → 403', async () => {
       mockPrisma.user.findFirst.mockResolvedValue(activeUser({ role: 'VENDOR_FIELD', vendorId: 'v1' }));
       mockPrisma.vendor.findUnique.mockResolvedValue({ isActive: false });
       await expect(service.login('deoleo', 'asm@kwality.in', PW)).rejects.toBeInstanceOf(ForbiddenException);
+    });
+  });
+
+  // ── getMe ─────────────────────────────────────────────────────────────────────
+  describe('getMe', () => {
+    const me = { sub: 'u1', role: 'ASM', clientId: 'deoleo', name: 'P' } as any;
+    it('exposes mustChangePassword from the DB (boolean, false when absent)', async () => {
+      mockPrisma.user.findUnique.mockResolvedValue({ name: 'P', role: 'ASM', clientId: 'deoleo', vendorId: null, mustChangePassword: true });
+      expect(await service.getMe(me)).toMatchObject({ id: 'u1', mustChangePassword: true });
+      mockPrisma.user.findUnique.mockResolvedValue({ name: 'P', role: 'ASM', clientId: 'deoleo', vendorId: null, mustChangePassword: false });
+      expect(await service.getMe(me)).toMatchObject({ mustChangePassword: false });
+      mockPrisma.user.findUnique.mockResolvedValue(null);
+      expect(await service.getMe(me)).toMatchObject({ mustChangePassword: false });
+    });
+
+    it('exposes the login email (live DB value; token claim as fallback; null when neither)', async () => {
+      mockPrisma.user.findUnique.mockResolvedValue({ name: 'P', role: 'ASM', clientId: 'deoleo', vendorId: null, mustChangePassword: false, email: 'live@kwality.in' });
+      expect(await service.getMe({ ...me, email: 'stale@kwality.in' })).toMatchObject({ email: 'live@kwality.in' });
+      expect(mockPrisma.user.findUnique.mock.calls[0][0].select.email).toBe(true);
+      mockPrisma.user.findUnique.mockResolvedValue(null);
+      expect(await service.getMe({ ...me, email: 'claim@kwality.in' })).toMatchObject({ email: 'claim@kwality.in' });
+      expect(await service.getMe(me)).toMatchObject({ email: null });
     });
   });
 
@@ -301,16 +370,14 @@ describe('AuthService', () => {
 
       await expect(service.refreshToken('rt')).rejects.toThrow('Session expired');
 
-      // STAMP the user (sessionsInvalidBefore) BEFORE revoking every live session.
-      expect(mockPrisma.user.update).toHaveBeenCalledWith({
-        where: { id: 'u1' },
-        data:  { sessionsInvalidBefore: expect.any(Date) },
-      });
+      // STAMP the user (sessionsInvalidBefore, monotonic) BEFORE revoking every live session.
+      expect(mockPrisma.user.updateMany).toHaveBeenCalledWith(monotonicStamp('u1'));
+      expect(mockPrisma.user.update).not.toHaveBeenCalled(); // never an unconditional (backwards-capable) write
       expect(mockPrisma.userSession.updateMany).toHaveBeenCalledWith({
         where: { userId: 'u1', revokedAt: null },
         data:  { revokedAt: expect.any(Date) },
       });
-      const stampOrder  = mockPrisma.user.update.mock.invocationCallOrder[0];
+      const stampOrder  = mockPrisma.user.updateMany.mock.invocationCallOrder[0];
       const revokeOrder = mockPrisma.userSession.updateMany.mock.invocationCallOrder[0];
       expect(stampOrder).toBeLessThan(revokeOrder); // stamp-before-revoke
       // A single SECURITY_EVENT audit row (POSM AuditLog: entityId/actorId = userId, no targetUserId).
@@ -382,7 +449,7 @@ describe('AuthService', () => {
       mockPrisma.userSession.updateMany.mockResolvedValue({ count: 1 });
       mockPrisma.auditLog.create.mockResolvedValue({});
       await expect(service.refreshToken('rt')).rejects.toThrow('Session expired');
-      expect(mockPrisma.user.update).toHaveBeenCalledTimes(1);
+      expect(mockPrisma.user.updateMany).toHaveBeenCalledTimes(1);
       expect(mockPrisma.auditLog.create.mock.calls[0][0].data.metadata.event).toBe('refresh_token_reuse');
     });
 
@@ -438,16 +505,13 @@ describe('AuthService', () => {
 
       const res = await service.logoutAllSessions(caller);
       expect(res).toEqual({ revoked: 3 });
-      expect(mockPrisma.user.update).toHaveBeenCalledWith({
-        where: { id: 'me1' },
-        data:  { sessionsInvalidBefore: expect.any(Date) },
-      });
+      expect(mockPrisma.user.updateMany).toHaveBeenCalledWith(monotonicStamp('me1'));
       expect(mockPrisma.userSession.updateMany).toHaveBeenCalledWith({
         where: { userId: 'me1', revokedAt: null },
         data:  { revokedAt: expect.any(Date) },
       });
       // stamp-before-revoke authority.
-      expect(mockPrisma.user.update.mock.invocationCallOrder[0])
+      expect(mockPrisma.user.updateMany.mock.invocationCallOrder[0])
         .toBeLessThan(mockPrisma.userSession.updateMany.mock.invocationCallOrder[0]);
       const audit = mockPrisma.auditLog.create.mock.calls[0][0].data;
       expect(audit).toMatchObject({ action: 'LOGOUT', actorId: 'me1' });

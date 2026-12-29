@@ -8,6 +8,8 @@ import {
   THROTTLE_USER_LIMIT, THROTTLE_IP_LIMIT, LOGIN_THROTTLE_LIMIT, LOGIN_IP_CEILING_LIMIT, THROTTLE_MESSAGE,
   MEDIA_VIEW_USER_LIMIT, REFRESH_THROTTLE_LIMIT, REFRESH_IP_CEILING_LIMIT, THROTTLE_LIMITS,
   readThrottleBackstops, envLimit, readLoginThrottleLimit, plausibleLoginEmail, sharedThrottlerStorage,
+  forgotPasswordTracker, plausibleClientId, isRepeatForgotRequest, markForgotRequestCounted, forgotRepeatMarker,
+  FORGOT_REPEAT_WINDOW_MS, FORGOT_REPEAT_MAX_KEYS, FORGOT_EMAIL_KEY, FORGOT_PASSWORD_EMAIL_LIMIT, FORGOT_PASSWORD_EMAIL_TTL_MS,
 } from './throttle-identity';
 import { AuthController } from '../../auth/auth.controller';
 import { MediaController } from '../../media/media.controller';
@@ -290,5 +292,70 @@ describe('ThrottlerGuard with the app options', () => {
     process.env.NODE_ENV = 'test';
     const r = await fire(THROTTLE_IP_LIMIT + 10, () => ctx({ headers: {}, ip: '4.4.4.4' }));
     expect(r.ok).toBe(THROTTLE_IP_LIMIT + 10);
+  });
+});
+
+// ── Forgot-password keying + the repeat marker (final audit 2026-12-29) ──────────────────────────
+describe('forgot-password tracker + repeat marker', () => {
+  const realNow = forgotRepeatMarker.now;
+  let now = 0;
+  beforeEach(() => {
+    now = 5_000_000;
+    forgotRepeatMarker.now = () => now;
+    forgotRepeatMarker.clear();
+  });
+  afterAll(() => {
+    forgotRepeatMarker.now = realNow;
+    forgotRepeatMarker.clear();
+  });
+  const req = (body: unknown) => ({ headers: {}, ip: '9.9.9.9', body });
+
+  it('keys on tenant + normalised email; malformed email or tenant → the per-IP bucket', () => {
+    expect(forgotPasswordTracker(req({ clientId: 'kwality', email: ' Rep@K.in ' }))).toBe('forgot:kwality|rep@k.in');
+    expect(forgotPasswordTracker(req({ clientId: 'other', email: 'rep@k.in' }))).toBe('forgot:other|rep@k.in');
+    for (const body of [{ email: 'rep@k.in' }, { clientId: '', email: 'rep@k.in' }, { clientId: 'a b', email: 'rep@k.in' },
+      { clientId: 'x'.repeat(129), email: 'rep@k.in' }, { clientId: 'kwality', email: 'junk' }, undefined]) {
+      expect(forgotPasswordTracker(req(body))).toBe('ip:9.9.9.9|forgot:');
+    }
+    expect(plausibleClientId('kwality')).toBe('kwality');
+    expect(plausibleClientId(42)).toBeNull();
+  });
+
+  it('a request is a repeat only within 5 min of a COUNTED one for the same key; the answer is cached per request', () => {
+    const body = { clientId: 'kwality', email: 'rep@k.in' };
+    const first = req(body);
+    expect(isRepeatForgotRequest(first)).toBe(false);
+    markForgotRequestCounted(first);
+    now += FORGOT_REPEAT_WINDOW_MS - 1;
+    const second = req(body);
+    expect(isRepeatForgotRequest(second)).toBe(true);
+    expect(isRepeatForgotRequest(first)).toBe(false); // cached — the same request never flips
+    expect(isRepeatForgotRequest(req({ ...body, clientId: 'other' }))).toBe(false);
+    now += 2;
+    expect(isRepeatForgotRequest(req(body))).toBe(false);
+  });
+
+  it('malformed keys are never marked or repeats', () => {
+    const bad = req({ email: 'junk', clientId: 'kwality' });
+    markForgotRequestCounted(bad);
+    expect(forgotRepeatMarker.seen.size).toBe(0);
+    expect(isRepeatForgotRequest(req({ email: 'junk', clientId: 'kwality' }))).toBe(false);
+  });
+
+  it('memory is bounded: past the cap the least-recently-counted keys are dropped', () => {
+    for (let i = 0; i < FORGOT_REPEAT_MAX_KEYS + 5; i += 1) {
+      markForgotRequestCounted(req({ clientId: 'c', email: `u${i}@k.in` }));
+    }
+    expect(forgotRepeatMarker.seen.size).toBe(FORGOT_REPEAT_MAX_KEYS);
+    expect(forgotRepeatMarker.seen.has('forgot:c|u0@k.in')).toBe(false);
+    expect(forgotRepeatMarker.seen.has(`forgot:c|u${FORGOT_REPEAT_MAX_KEYS + 4}@k.in`)).toBe(true);
+  });
+
+  it('the forgot route skips the `default` throttler and is limited by the named forgotEmail throttler (5 / 15 min)', () => {
+    const opts = buildThrottlerOptions(THROTTLE_LIMITS, new BoundedThrottlerStorage());
+    const list = (opts as unknown as { throttlers: { name?: string; limit: unknown; ttl: unknown }[] }).throttlers;
+    const t = list.find((x) => x.name === FORGOT_EMAIL_KEY)!;
+    expect(t).toMatchObject({ limit: FORGOT_PASSWORD_EMAIL_LIMIT, ttl: FORGOT_PASSWORD_EMAIL_TTL_MS });
+    expect(Reflect.getMetadata('THROTTLER:SKIPdefault', AuthController.prototype.forgotPassword)).toBe(true);
   });
 });

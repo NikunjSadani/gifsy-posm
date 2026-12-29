@@ -4,6 +4,8 @@ import { useEffect } from 'react';
 import toast from 'react-hot-toast';
 import { refreshSession, type RefreshSessionResult } from '@/lib/auth-actions';
 import { unavailableMessage } from '@/lib/api-client';
+import { updateStoredUser } from '@/lib/auth-client';
+import { FORCED_CHANGE_PASSWORD_URL, PASSWORD_CHANGE_REQUIRED_CODE } from '@/lib/password-rules';
 
 /**
  * Pure decision: should an API response trigger a re-login redirect?
@@ -11,7 +13,8 @@ import { unavailableMessage } from '@/lib/api-client';
  * Deliberate scope:
  *  - ONLY 401 (authentication failed → token missing/expired/invalid). 403 (Forbidden
  *    = authenticated but not permitted) is intentionally NOT handled, so RBAC errors
- *    still surface in-page instead of bouncing the user out.
+ *    still surface in-page instead of bouncing the user out. (The one 403 that DOES navigate —
+ *    `PASSWORD_CHANGE_REQUIRED` — is handled by {@link mayNeedPasswordChange}, never as a logout.)
  *  - ONLY same-origin `/api/*` calls, EXCLUDING `/api/auth/*` (the login flow itself
  *    legitimately returns 4xx on a bad OTP / expired OTP).
  *  - Never when already on an `/auth/*` page (avoids a redirect loop).
@@ -41,6 +44,69 @@ export function shouldNotifyForbidden(status: number, url: string): boolean {
   if (!url.includes('/api/')) return false;
   if (url.includes('/api/auth/')) return false;
   return true;
+}
+
+/**
+ * Pure decision: could this response be the API's "change your password first" refusal (403
+ * `PASSWORD_CHANGE_REQUIRED`, docs/plans/FORGOT-PASSWORD-PLAN.md)? Only a same-origin /api/* 403, and
+ * never while already on an `/auth/*` page — the change-password screen itself (and login / reset) must
+ * not bounce, so this can never loop. The body's `code` is checked separately
+ * ({@link isPasswordChangeRequired}); every other 403 keeps its normal in-page handling.
+ */
+export function mayNeedPasswordChange(
+  status: number,
+  url: string,
+  pathname: string,
+  origin: string = typeof window !== 'undefined' ? window.location.origin : '',
+): boolean {
+  if (status !== 403) return false;
+  if (!isSameOriginApi(url, origin)) return false;
+  if (pathname.startsWith('/auth/')) return false;
+  return true;
+}
+
+/**
+ * Is `url` a call to THIS app's `/api/*` (resolved against the page origin)? A third-party URL that merely
+ * contains "/api/" (e.g. `https://other.example/api/x`) must never trigger the forced-change navigation.
+ */
+export function isSameOriginApi(url: string, origin: string): boolean {
+  if (!origin) return false;
+  try {
+    const u = new URL(url, origin);
+    return u.origin === origin && u.pathname.startsWith('/api/');
+  } catch {
+    return false;
+  }
+}
+
+/** Does this 403 carry `code: PASSWORD_CHANGE_REQUIRED`? Reads a CLONE, so the caller's body is untouched. */
+export async function isPasswordChangeRequired(res: Response): Promise<boolean> {
+  try {
+    const body = (await res.clone().json()) as { code?: unknown } | null;
+    return body?.code === PASSWORD_CHANGE_REQUIRED_CODE;
+  } catch {
+    return false; // not JSON (or unreadable) → an ordinary 403
+  }
+}
+
+/**
+ * Build the "go change your password" redirect — fires AT MOST ONCE per page however many calls 403 at
+ * once. Not a logout: the session and cookies stay; the stored user is only flagged so the
+ * change-password screen opens in forced mode.
+ */
+export function createPasswordChangeRedirect(navigate: () => void): () => void {
+  let redirecting = false;
+  return () => {
+    if (redirecting) return;
+    redirecting = true;
+    navigate();
+  };
+}
+
+function goToForcedPasswordChange(): void {
+  updateStoredUser({ mustChangePassword: true });
+  // Intentional hard navigation: drops the refused page's in-memory state and its in-flight calls.
+  window.location.assign(FORCED_CHANGE_PASSWORD_URL);
 }
 
 function extractUrl(input: RequestInfo | URL): string {
@@ -242,8 +308,11 @@ let installed = false;
  * then surfaces a friendly notice WITHOUT logging out ("too many requests" for a 429, else a neutral
  * busy-or-unreachable message), and starts a 10–60 s page-level cooldown during which further 401s
  * return as-is without another refresh. Only a rejected
- * refresh whose retry still 401s bounces the user to /auth/login. Mounted once, app-wide, in
- * the root layout. See createSessionRecovery / createUnauthorizedHandler.
+ * refresh whose retry still 401s bounces the user to /auth/login. A 403 whose body says
+ * `code: PASSWORD_CHANGE_REQUIRED` (an admin-set password not yet changed) sends the user to
+ * `/auth/change-password?required=1` instead — once per page, no logout, never from an /auth/* page.
+ * Mounted once, app-wide, in the root layout. See createSessionRecovery / createUnauthorizedHandler /
+ * mayNeedPasswordChange.
  */
 export default function SessionExpiryGuard() {
   useEffect(() => {
@@ -256,9 +325,20 @@ export default function SessionExpiryGuard() {
       redirectToLogin,
       notifyBusy,
     });
+    const redirectToPasswordChange = createPasswordChangeRedirect(goToForcedPasswordChange);
     const patched: typeof window.fetch = async (input, init) => {
       const res = await originalFetch(input, init);
       try {
+        // Forced password change: the API refuses every call with 403 PASSWORD_CHANGE_REQUIRED until the
+        // user picks their own password → send them to the change-password screen (once per page; no
+        // logout). The response is still returned unchanged to the caller.
+        if (
+          mayNeedPasswordChange(res.status, extractUrl(input), window.location.pathname) &&
+          (await isPasswordChangeRequired(res))
+        ) {
+          redirectToPasswordChange();
+          return res;
+        }
         // RBAC Option-X P6: a forbidden (403) /api call surfaces a clear "no permission"
         // toast instead of a raw error. Fire-and-forget event; the listener (staff-scoped)
         // decides whether to show it. Never blocks or alters the response.

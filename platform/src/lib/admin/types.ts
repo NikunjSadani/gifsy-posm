@@ -86,6 +86,10 @@ export interface AdminUser {
   /** External ASM identifier (report "ASM Id" column) — optional, non-unique passthrough. */
   asmIdCode: string | null;
   isActive: boolean;
+  /** Read-only: an admin-set password the user has not replaced yet (they must change it at sign-in). */
+  mustChangePassword?: boolean;
+  /** Read-only: false = this login never gets a forgot-password email (admin issued it with no change required). */
+  emailResetAllowed?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -162,6 +166,11 @@ export interface BulkUploadResult {
    */
   rebalanceFailed?: boolean;
   rebalanceMessage?: string;
+  /**
+   * Users bulk upload: rows for EXISTING users that carried a password — ignored (owner decision: an
+   * upload sets passwords for NEW users only; existing users keep theirs). Shown when > 0.
+   */
+  passwordsIgnoredForExisting?: number;
 }
 
 /** The bulk-upload template columns (first row of the .xlsx). Mirrors api SITE_UPLOAD_HEADERS. */
@@ -194,6 +203,8 @@ export const USER_UPLOAD_HEADERS = [
   'promoter_code',
   'asm_id',
   'password',
+  // Optional yes/no (blank/absent = yes) — NEW users with a password only.
+  'require_password_change',
 ] as const;
 export const USER_UPLOAD_REQUIRED_HEADERS = ['email', 'name', 'role'] as const;
 

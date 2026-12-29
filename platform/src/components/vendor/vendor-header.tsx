@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { LayoutDashboard, FileSpreadsheet, HelpCircle, LogOut, type LucideIcon } from 'lucide-react';
 import { logout } from '@/lib/auth-client';
+import { ChangePasswordLink, HEADER_PILL_TARGET } from '@/components/auth/change-password-link';
 import { cn } from '@/lib/utils';
 
 /** The VENDOR-HO console destinations. `exact` pins the dashboard so the report route isn't
@@ -36,13 +37,13 @@ export function VendorHeader() {
             <p className="text-white font-black text-base tracking-wide leading-tight truncate">
               Field Execution
             </p>
-            <p className="text-[var(--brand-accent)] text-[10px] font-semibold tracking-widest uppercase">
+            <p className="text-[var(--brand-accent)] text-[10px] font-semibold tracking-widest uppercase truncate">
               Vendor Console
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           <nav className="flex items-center gap-1.5">
             {NAV.map((item) => {
               const active = isActive(item.href, item.exact);
@@ -52,12 +53,15 @@ export function VendorHeader() {
                   key={item.href}
                   href={item.href}
                   aria-current={active ? 'page' : undefined}
+                  // The label is hidden below `sm` → keep an accessible name for the icon-only pill.
+                  aria-label={item.label}
                   className={cn(
-                    'inline-flex items-center gap-1.5 rounded-xl px-2.5 py-2 text-xs font-medium active:scale-95 transition-all',
+                    'inline-flex items-center gap-1.5 rounded-xl px-2.5 py-2 text-xs font-medium whitespace-nowrap active:scale-95 transition-all',
+                    HEADER_PILL_TARGET,
                     active ? 'bg-white text-[var(--brand-primary)] shadow-sm' : 'text-white/90 hover:text-white bg-white/10 hover:bg-white/20',
                   )}
                 >
-                  <Icon className="h-4 w-4" />
+                  <Icon className="h-4 w-4" aria-hidden="true" />
                   <span className="hidden sm:inline">{item.label}</span>
                 </Link>
               );
@@ -66,15 +70,22 @@ export function VendorHeader() {
           <Link
             href="/help"
             aria-label="Help & guides"
-            className="shrink-0 flex items-center gap-1.5 text-white/90 hover:text-white text-xs font-medium bg-white/10 hover:bg-white/20 rounded-xl px-2.5 py-2 active:scale-95 transition-all"
+            className={cn(
+              'shrink-0 flex items-center gap-1.5 text-white/90 hover:text-white text-xs font-medium bg-white/10 hover:bg-white/20 rounded-xl px-2.5 py-2 active:scale-95 transition-all',
+              HEADER_PILL_TARGET,
+            )}
           >
             <HelpCircle className="h-4 w-4" />
             <span className="hidden md:inline">Help</span>
           </Link>
+          <ChangePasswordLink labelClassName="hidden lg:inline" />
           <button
             onClick={() => logout()}
             aria-label="Log out"
-            className="shrink-0 flex items-center gap-1.5 text-white/90 hover:text-white text-xs font-medium bg-white/10 hover:bg-white/20 rounded-xl px-2.5 py-2 active:scale-95 transition-all"
+            className={cn(
+              'shrink-0 flex items-center gap-1.5 text-white/90 hover:text-white text-xs font-medium bg-white/10 hover:bg-white/20 rounded-xl px-2.5 py-2 active:scale-95 transition-all',
+              HEADER_PILL_TARGET,
+            )}
           >
             <LogOut className="h-4 w-4" />
             <span className="hidden md:inline">Log out</span>

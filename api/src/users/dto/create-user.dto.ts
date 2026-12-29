@@ -5,6 +5,7 @@ import {
   IsIn,
   IsOptional,
   IsEmail,
+  IsBoolean,
   MinLength,
   MaxLength,
 } from 'class-validator';
@@ -41,6 +42,16 @@ export class CreateUserDto {
   @MinLength(MIN_PASSWORD_LENGTH, { message: `Password must be at least ${MIN_PASSWORD_LENGTH} characters` })
   @MaxLength(200)
   password?: string;
+
+  /**
+   * Owner decision 7 (FORGOT-PASSWORD-PLAN, 2026-12-29): whether the new user must change the
+   * admin-set `password` at first sign-in. Default `true` (absent = true). Only meaningful when a
+   * `password` is supplied — `false` leaves `mustChangePassword = false` (e.g. field-exec logins whose
+   * passwords the admin hands out). Ignored when no password is set (nothing to change yet).
+   */
+  @IsOptional()
+  @IsBoolean({ message: 'requirePasswordChange must be true or false' })
+  requirePasswordChange?: boolean;
 
   /** Optional contact number (no longer the login id). */
   @IsOptional()

@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { LayoutDashboard, ClipboardCheck, HelpCircle, LogOut } from 'lucide-react';
 import { logout } from '@/lib/auth-client';
+import { ChangePasswordLink, HEADER_PILL_TARGET } from '@/components/auth/change-password-link';
 import { cn } from '@/lib/utils';
 
 /**
@@ -35,7 +36,7 @@ export function ReviewHeader() {
             <p className="text-white font-black text-base tracking-wide leading-tight truncate">
               Field Execution
             </p>
-            <p className="text-[var(--brand-accent)] text-[10px] font-semibold tracking-widest uppercase">
+            <p className="text-[var(--brand-accent)] text-[10px] font-semibold tracking-widest uppercase truncate">
               ASM Approval Console
             </p>
           </div>
@@ -63,15 +64,16 @@ export function ReviewHeader() {
           <Link
             href="/help"
             aria-label="Help & guides"
-            className="flex items-center gap-1.5 text-white/90 hover:text-white text-xs font-medium bg-white/10 hover:bg-white/20 rounded-xl px-2.5 py-2 active:scale-95 transition-all"
+            className={`flex items-center gap-1.5 text-white/90 hover:text-white text-xs font-medium bg-white/10 hover:bg-white/20 rounded-xl px-2.5 py-2 active:scale-95 transition-all ${HEADER_PILL_TARGET}`}
           >
             <HelpCircle className="h-4 w-4" />
             <span className="hidden md:inline">Help</span>
           </Link>
+          <ChangePasswordLink labelClassName="hidden lg:inline" />
           <button
             onClick={() => logout()}
             aria-label="Log out"
-            className="flex items-center gap-1.5 text-white/90 hover:text-white text-xs font-medium bg-white/10 hover:bg-white/20 rounded-xl px-2.5 py-2 active:scale-95 transition-all"
+            className={`flex items-center gap-1.5 text-white/90 hover:text-white text-xs font-medium bg-white/10 hover:bg-white/20 rounded-xl px-2.5 py-2 active:scale-95 transition-all ${HEADER_PILL_TARGET}`}
           >
             <LogOut className="h-4 w-4" />
             <span className="hidden md:inline">Log out</span>

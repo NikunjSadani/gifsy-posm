@@ -224,6 +224,25 @@ if the API is made IAM-only, the frontend SA has `roles/run.invoker` on it.
 
 ## Status log (serving SHAs — keep current on every deploy/cutover)
 
+- **2026-12-30 (staging)** — develop pushed with **forgot password + forced change-password**
+  (`docs/plans/FORGOT-PASSWORD-PLAN.md`) and the vendor code/name trim fix (staging only; prod stays
+  `ef05b65`). New migration `20261229062011_forgot_password_must_change` (User.mustChangePassword,
+  User.emailResetAllowed, password_reset_tokens). New API env `APP_PUBLIC_URL` (staging =
+  `https://posm-frontend-staging-vebsp775za-el.a.run.app`, set on `posm-api-staging`; prod =
+  `https://kwalityvisibility.gifsy.in`, must be set before/at the prod release). Gates: api tsc 0, jest
+  1914 passed (29 skipped), nest build 0; FE tsc 0, eslint 0, vitest 1436, next build 0. Runtime-verified on
+  local posm_demo (forced change all 6 roles, reset link reload-safe + single-use, issued login not forced +
+  no email, admin self-edit refused, admin reset forces change, browser `/api/auth/change-password` 404).
+
+- **2026-12-22 (cutover)** — **prod cut over to `ef05b65`** (`main == prod == staging`). Vendor sort puts
+  vendor-less outlets last + walk-in attach fills blank outlet details. Backups `opshub-db` ids
+  `1797916028105` ("pre-deploy ef05b65 vendor sort + walk-in attach fill") and a later "pre-deploy ef05b65
+  retry". First dispatch (run `50981277994`) never started — GitHub Actions billing/spending limit; owner
+  fixed billing and dispatched run `51090227463` (gates + build/migrate/deploy all green). Verified:
+  `posm-api-prod` `00018-6vf` + `posm-frontend-prod` `00017-c44` serve `ef05b65`@100%, migrate
+  `posm-migrate-prod-rkd4b` succeeded (no new migration), api `/health` ok,
+  `kwalityvisibility.gifsy.in/version` = `ef05b65`, no ERROR logs on the new API revision.
+
 - **2026-12-21 (staging)** — develop pushed with the vendor-sort + walk-in-attach batch (staging only;
   prod stays `b2b8fb1`). Outlet report vendor sort A→Z and Z→A puts vendor-less outlets last (screen +
   xlsx); HO attaching a walk-in (MANUAL) recce to an existing outlet fills only that outlet's BLANK

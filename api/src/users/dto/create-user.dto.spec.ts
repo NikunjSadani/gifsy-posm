@@ -23,6 +23,22 @@ describe('Managed roles — AUDITOR_ADMIN', () => {
     expect(await roleErrors(CreateUserDto, { ...base, role: 'WIZARD' })).toHaveLength(1);
   });
 
+  it('requirePasswordChange (decision 7): optional boolean on both DTOs; a non-boolean is refused', async () => {
+    const errs = async (cls: new () => object, o: object) =>
+      (await validate(plainToInstance(cls, o))).filter((e) => e.property === 'requirePasswordChange');
+    const create = { ...base, role: 'ASM' };
+    for (const v of [true, false, undefined]) {
+      expect(await errs(CreateUserDto, { ...create, requirePasswordChange: v })).toHaveLength(0);
+      expect(await errs(UpdateUserDto, { requirePasswordChange: v })).toHaveLength(0);
+    }
+    for (const v of ['no', 'false', 0, 1, null]) {
+      // null is treated as "absent" by @IsOptional; strings / numbers are refused.
+      const expected = v === null ? 0 : 1;
+      expect(await errs(CreateUserDto, { ...create, requirePasswordChange: v })).toHaveLength(expected);
+      expect(await errs(UpdateUserDto, { requirePasswordChange: v })).toHaveLength(expected);
+    }
+  });
+
   it('UpdateUserDto accepts a role change to AUDITOR_ADMIN', async () => {
     expect(await roleErrors(UpdateUserDto, { role: 'AUDITOR_ADMIN' })).toHaveLength(0);
     expect(await roleErrors(UpdateUserDto, { role: 'GIFSY_ADMIN' })).toHaveLength(1);

@@ -48,8 +48,95 @@ mismatch).
 - **Login = email + password** (`POST /v1/auth/login`). Bcrypt verify (cost 10), minimum-8 passwords,
   **account lockout** after repeated failures (`MAX_LOGIN_ATTEMPTS`, `lockedUntil`), **uniform 401** for
   unknown-user / no-password / wrong-password (no account enumeration; a dummy-hash compare equalises
-  timing). Passwords are **admin-managed** — there is no self-service reset; a user with a null
-  `passwordHash` cannot sign in. See `api/src/auth/auth.service.ts`, `api/src/common/password.ts`.
+  timing). A user with a null `passwordHash` cannot sign in. See `api/src/auth/auth.service.ts`,
+  `api/src/common/password.ts`.
+- **Forgot password / change password** (owner-approved 2026-12-29, `docs/plans/FORGOT-PASSWORD-PLAN.md`;
+  code in `api/src/auth/password.service.ts`):
+  - `POST /v1/auth/forgot-password {email, clientId}` (public) always answers `200 {ok:true}` — the same
+    for unknown, inactive, no-password emails and users who already have a fresh link — at a **CONSTANT
+    5 s** (`FORGOT_PASSWORD_MIN_RESPONSE_MS`, security audit 2026-12-29). How: the floor timer starts on
+    arrival; the DB work runs (similar in both branches — an opportunistic purge of token rows expired
+    > 7 days, the user lookup, and for an eligible user a locked transaction); the email send is then
+    raced against the floor (`Promise.race([send, floor])`) and the response returns at the floor. A send
+    still running at the floor finishes in the BACKGROUND with its own `.catch` that logs at ERROR (never
+    an unhandled rejection; on Cloud Run, CPU is throttled after the response, so such a slow send may
+    stall — the floor sits well above a normal SMTP send). Only DB work slower than 5 s can stretch a
+    response (logged as a warning). **Late / lost email** (final audit 2026-12-29): the send is capped at the
+    5 s floor — the user always gets the answer at 5 s; a send slower than that keeps going in the
+    background and, if it then fails, logs `forgot-password: the reset email could NOT be sent …` at ERROR
+    (a WARN at the floor says it is still running). Nothing is retried and the user is not told; they
+    can ask again after 5 minutes. Only an **active user with a password** whose `emailResetAllowed` is
+    true (owner decision 8 — a login an admin issued with "Ask them to change password" unticked never
+    gets one; same silent generic answer, timing and throttling as any other no-link case) — and, for
+    `VENDOR_FIELD` / `VENDOR_HO`, only while their vendor is active (the login rule,
+    `AuthService.vendorLoginBlock`) — gets an email (MSG91 SMTP, the email-report sender) with a link `<APP_PUBLIC_URL>/auth/reset-password#token=…` (token in the URL
+    fragment, never sent to a server). The link origin comes ONLY from the `APP_PUBLIC_URL` env var, never
+    the request Host; if it is missing (or plain http on production) no link is issued and an ERROR is
+    logged. On **production without `MSG91_SMTP_PASS`** no link is issued either, and an ERROR is logged
+    (boot is unchanged). The token is 32 random bytes; only its SHA-256 is stored (`PasswordResetToken`),
+    with `sentToEmail` = the address it was mailed to. Links last **24 h** and work once. **Only one live
+    link per user**: the issuing transaction locks the user row (`SELECT … FOR UPDATE`), and if an unused,
+    unexpired link was issued in the last **5 minutes** no new link is created and no email is sent (stops
+    inbox flooding and link churn mid-recovery); otherwise every older unused link is killed and one new
+    link issued. A failed send is an ERROR log; the answer is still the generic one. Locally (not
+    production) with no SMTP the link is printed as a WARN.
+  - `POST /v1/auth/reset-password {token, password}` (public) → `200 {ok:true}`. A missing / used /
+    expired link, an inactive user, a vendor login whose vendor is inactive, a user whose
+    `emailResetAllowed` is false (checked up front and again in the guarded write), or a link whose `sentToEmail`
+    is no longer the user's email gets one message: "This reset link is invalid or has expired. Request a
+    new one." (`code:"RESET_LINK_INVALID"`). In one transaction it first locks the USER row
+    (`SELECT … FOR UPDATE` — the same lock order as admin update / deactivate / forgot, so they can't
+    deadlock), takes its kill-switch stamp after that lock, then claims the link (a guarded
+    `usedAt IS NULL` update, so two concurrent confirms can't both win), sets the hash (guarded on active + the same email), clears the lockout and
+    `mustChangePassword`, kills other unused links, and revokes **every** session (the logout-all kill
+    switch); a post-commit sweep then revokes any session a concurrent refresh minted during the
+    transaction — bounded by the commit instant, so a FRESH login made after the reset is never swept. It
+    does not sign in — the app sends the user to the login page.
+  - **Admin corrective actions kill outstanding links** (security audit 2026-12-29): an admin edit that
+    changes the password, email, active state, role or vendor, and every deactivation (single or bulk),
+    stamps `usedAt` on all of that user's unused links INSIDE the same transaction as the change (and the
+    session eviction now runs inside that transaction too).
+  - `POST /v1/auth/change-password {currentPassword, newPassword}` (any signed-in role) →
+    `200 {ok:true, accessToken, refreshToken, user:{id,name,role,email,mustChangePassword:false}}` — the
+    login shape plus `ok`; the FE writes the tokens as cookies. A wrong current password is a **400** "Your
+    current password is incorrect." (never 401) and counts toward the lockout; new = current is a 400. The
+    hash is replaced only if it is still the one just verified (`updateMany where {id, passwordHash}`); if
+    an admin reset / another tab changed it in between → **409** "Your password was just changed
+    elsewhere. Sign in again." (the other change is never undone). On success: new hash,
+    `mustChangePassword` and lockout cleared, `sessionsInvalidBefore` moved FORWARD only (never backwards;
+    the stamp is taken after the guarded write has locked the row), **every** session revoked — the
+    caller's too — and a **fresh session re-issued** to the caller: minted from the verified user id
+    INSIDE the change transaction (createdAt = stamp + 1 ms), so a refresh of the old session racing the
+    change can't make it fail, a copied session cookie dies, and an admin eviction that was waiting on the
+    row lock revokes the new session too (final audit 2026-12-29). A post-commit sweep (bounded by the
+    commit instant, sparing the new session) catches a session a concurrent refresh minted meanwhile.
+    An assumed GIFSY session is re-issued in the same tenant context.
+  - **Login racing a reset / change** (final audit 2026-12-29): after a login mints its session it
+    re-reads `passwordHash`; if the hash changed since it was verified, the new session is revoked and the
+    caller gets the normal 401 "Invalid email or password." (no information leak).
+  - **Forced change** — `User.mustChangePassword` is set to true whenever an ADMIN sets a password for
+    SOMEONE ELSE (single create with a password, admin edit/reset, bulk upload of a NEW login with a
+    password) and cleared when the user sets their own (change-password or the reset link). An admin
+    can NOT set **their own** password via Edit User: `PATCH /users/:id` with `password` where `id` is
+    the caller is a 400 "Use Change password to change your own password." with no other effect (final
+    audit 2026-12-29 — Edit User has no current-password check); the Edit User dialog hides the password
+    field on your own account. Bulk upload never touches an EXISTING login's password (see Users below). Existing users were not back-filled. **Per-user opt-out** (owner
+    decision 7, 2026-12-29): the admin may switch the forced change off — `requirePasswordChange: false`
+    on `POST /users` / on `PATCH /users/:id` together with `password`, or bulk column
+    `require_password_change = no` for a NEW login; default on. A reset with it off still revokes every
+    session and kills reset links, and writes `mustChangePassword = false`.
+    The login response `user` and `GET /auth/me` carry `mustChangePassword`. **Server-enforced** by
+    `PasswordChangeGuard` (`common/guards/password-change.guard.ts`, APP_GUARD right after JwtAuth):
+    `JwtStrategy` copies the LIVE DB flag (from the row it already reads) onto `req.user`, and while it is
+    true every authenticated route answers `403 {success:false, error:"Please change your password to
+    continue.", code:"PASSWORD_CHANGE_REQUIRED"}` except `GET /auth/me`, `POST /auth/change-password`,
+    `POST /auth/logout-all` (`@AllowPendingPasswordChange`); login / refresh / logout / forgot / reset are
+    `@Public` and never gated. The flag is read from the DB on every request, so a change or an admin
+    reset takes effect at once. The error envelope carries `code` only when an exception sets one.
+  - Activity log: a reset via the link and a change-password each write a USER `UPDATE` audit row
+    (actor = the user, `metadata.event` `password_reset_via_email` / `password_changed_by_user`) shown in
+    Admin → Users → Activity as `PASSWORD_CHANGED_BY_USER`. Issuing a link writes a `SECURITY_EVENT`
+    row (`password_reset_requested`, not in the feed). No "password changed" emails.
 - **`clientId` scopes the login** — the frontend sends `NEXT_PUBLIC_CLIENT_ID`, which must equal the
   seeded `Client.id`.
 - **Rolling 7-day session** — a short-lived access token (httpOnly `token` cookie, `JWT_EXPIRES_IN=60m`)
@@ -59,15 +146,23 @@ mismatch).
   never readable by JavaScript; only a non-sensitive `user` object sits in `localStorage` for client
   routing.
 - **Kill switch** — `POST /v1/auth/logout-all` stamps `User.sessionsInvalidBefore`; any token issued
-  earlier is rejected. Deactivating a user, changing their role/vendor, or resetting their password all
-  evict live sessions.
+  earlier is rejected. Deactivating a user, changing their role/vendor, resetting their password (admin
+  or the email link) all evict live sessions; a self-service change-password evicts all and re-issues
+  one fresh session to the caller (inside its transaction). **Every** stamper writes it monotonically —
+  `invalidateAllSessions` (logout-all, admin update / deactivate / bulk deactivate, reset-password),
+  change-password and refresh-token reuse detection all go through
+  `AuthService.stampSessionsInvalidBefore` (set only if null or earlier — GREATEST semantics), so a
+  slower writer can never move it backwards and resurrect sessions; the revoke of live rows happens
+  regardless. Admin update / deactivate and reset-password lock the user row (`SELECT … FOR UPDATE`)
+  INSIDE their transaction and only then take the stamp, so it is later than any transaction they
+  waited for (final audit 2026-12-29).
 - **Assume-tenant** — `POST /v1/auth/assume-tenant` lets a `GIFSY_ADMIN` operate inside one tenant's
   context. The assumed scope is **not persisted on the session**, so it reverts on the next refresh
   (~hourly).
 
 ### Guard chain
-Wired as `APP_GUARD`s in `api/src/app.module.ts`, in order: **Throttler → JwtAuth → Roles → Tenant →
-Permission**. `@Public()` opts a route out of JWT. Notes:
+Wired as `APP_GUARD`s in `api/src/app.module.ts`, in order: **Throttler → JwtAuth → PasswordChange →
+Roles → Tenant → Permission**. `@Public()` opts a route out of JWT. Notes:
 - `TenantGuard` 403s if the token carries no `clientId`.
 - **`@Roles(...)` is the authorization gate on every route** (the role floor on each controller; 56
   usages). A finer-grained RBAC layer exists — `PermissionGuard` + `@RequirePermission(p)`, which is
@@ -94,6 +189,12 @@ Permission**. `@Public()` opts a route out of JWT. Notes:
   | `POST /auth/refresh` backstop | client IP (all tokens) | 3,000 | `AUTH_REFRESH_IP_LIMIT` |
   | `POST /auth/logout` | SHA-256 of the refresh token (own per-route bucket) | 30 | — |
   | `POST /auth/logout` backstop | client IP (all tokens) | 3,000 | `AUTH_REFRESH_IP_LIMIT` |
+  | `POST /auth/forgot-password` | tenant + normalised email `forgot:<clientId>\|<email>` (repeats not counted) | 5 per 15 min | — |
+  | `POST /auth/forgot-password` daily | tenant + normalised email (repeats not counted) | 10 per 24 h | — |
+  | `POST /auth/forgot-password` per IP (forgot only) | client IP (all emails) | 20 | `AUTH_FORGOT_IP_LIMIT` |
+  | `POST /auth/reset-password` | SHA-256 of the reset token `prt:<hash>` | 10 | — |
+  | `POST /auth/forgot-password` + `/reset-password` backstop | client IP (each route) | 300 | `AUTH_PASSWORD_RESET_IP_LIMIT` |
+  | `POST /auth/change-password` | user | 10 (+ the account lockout) | — |
   | Anonymous (no / invalid token) | client IP | 600 | `THROTTLE_ANON_IP_LIMIT` |
   | `POST /reports/send-now` | user | 3 | — |
 
@@ -127,10 +228,27 @@ Permission**. `@Public()` opts a route out of JWT. Notes:
     monotonic clock (`performance.now()`), so wall-clock jumps can't extend or end a block. Parity with
     stock is per key; with many keys under one throttler name it is MORE correct than stock (stock's
     `resetBlockdRequest` clears every timer of that throttler name). One process-wide instance
-    (`sharedThrottlerStorage()`). Per instance only.
+    (`sharedThrottlerStorage()`). **Per instance only**: every bucket lives in the memory of ONE Cloud
+    Run instance, so with N instances the effective ceiling is up to N× each limit (incl. forgot-password's
+    5/15 min, 10/24 h and 20/min), and a restart / scale-in forgets them. The forgot-password "one live
+    link, none re-sent within 5 min" rule is in the DB, so it holds across instances.
+  - **Forgot-password per email — recovery can't be blocked by spam** (final audit 2026-12-29): the two
+    per-email buckets are the named throttlers `forgotEmail` (5 / 15 min) and `forgotEmailDay`
+    (10 / 24 h) — the forgot route skips `default` — keyed on **tenant + normalised email**. A request for
+    a key that had a COUNTED request less than 5 minutes ago is a **repeat**: it can never issue a link
+    (same window as the DB "one link per 5 min" rule), so it skips both buckets and the handler does no
+    link work (`isRepeatForgotRequest` / `markForgotRequestCounted`; marker in memory per instance, capped
+    at 100,000 keys). Only a request that passed every limit is recorded as counted (a 429 is not), and
+    the marker is set for known and unknown emails alike — throttling is identical for both (no
+    enumeration). A 429 still carries the usual throttler body; the forgot page must not phrase it as
+    "a minute" (the per-email windows are 15 min / 24 h).
+  - **Forgot-password per IP** (20/min, forgot only) is tighter than the shared forgot/reset backstop
+    (300/min, unchanged). ⚠️ On prod the client IP is a Cloudflare egress address until the shared-proxy
+    header lands, so many reps asking for links from one egress IP within a minute share those 20.
   - **Anonymous routes** (the only `@Public` API routes): `GET /` (hello), `GET /health`,
     `GET /health/ready`, `POST /v1/auth/login`, `POST /v1/auth/refresh`, `POST /v1/auth/logout`
-    (authenticated by the refresh token in the body). Every other route requires a
+    (authenticated by the refresh token in the body), `POST /v1/auth/forgot-password`,
+    `POST /v1/auth/reset-password`. Every other route requires a
     token; an expired/invalid-token call is counted on the anonymous backstop and then 401s.
   - The 429 body is the friendly
     "Too many requests — please wait a minute and try again." (the platform api-client also maps any
@@ -169,10 +287,21 @@ columns stay camelCase.
   live inside `settings`.
 - **User** — every human login. `email?`, `passwordHash?` (null ⇒ login disabled), `failedLoginAttempts`,
   `lockedUntil?`, `phone?` (optional contact, **not** a login id), `role`, `vendorId?` (set for vendor
-  roles), `promoterCode?`, `isActive`, `sessionsInvalidBefore?`. **Uniques (all per-tenant, NULLs
+  roles), `promoterCode?`, `isActive`, `sessionsInvalidBefore?`, `mustChangePassword` (true after an
+  admin sets the password, unless the admin chose "no change required"; the API then allows only the
+  change-password screen; exposed read-only on the admin users list/detail), `emailResetAllowed`
+  (default true; set = `requirePasswordChange` on every admin-set password for someone else, so a login
+  issued with "no change required" never gets a forgot-password email; never changed by the user's own
+  password change; read-only on the users list/detail — "No email reset" pill). **Uniques (all per-tenant, NULLs
   distinct):** `@@unique([clientId, email])`, `@@unique([clientId, phone])`, `@@unique([clientId, promoterCode])`.
 - **UserSession** — rolling session. `refreshTokenHash @unique`, `rotatedFromId`, `expiresAt`,
   `revokedAt`, `lastSeenAt`.
+- **PasswordResetToken** (`password_reset_tokens`) — a forgot-password link. `userId`, `tokenHash @unique`
+  (SHA-256 of the emailed token — the token itself is never stored), `sentToEmail` (the address it was
+  mailed to; a confirm is refused once it differs from the user's email), `expiresAt` (24 h), `usedAt?`
+  (set when used, or when a newer link / a password change / an admin corrective action / deactivation
+  kills it). FK to `users` is `ON DELETE CASCADE`; rows expired > 7 days are purged on each
+  forgot-password request.
 - **AuditLog** — immutable append-only trail (`action`, `entityType`/`entityId`, `oldValues`/`newValues`/
   `metadata`, ip/userAgent).
 - *(OTP removed 2026-10-01 — the former `OtpCode` model and `OtpPurpose`/`OtpChannel` enums are gone.)*
@@ -399,8 +528,11 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
 | `POST /auth/login` | public (throttled 10/min per email; 1,000/min per-IP flood backstop) | email+password → tokens; uniform 401; lockout |
 | `POST /auth/refresh` | public (throttled 30/min per token; 3,000/min per-IP flood backstop) | single-use rotation + reuse-detection + kill-switch |
 | `POST /auth/logout` | public — authenticated by the refresh token in the body, works with an expired access token (throttled 30/min per token; 3,000/min per-IP flood backstop) | revokes ONLY that session (other devices stay signed in); always 204 — idempotent, never reveals whether the token existed |
-| `GET /auth/me` | authenticated | minimal identity |
-| `POST /auth/logout-all` | authenticated | revoke all sessions |
+| `GET /auth/me` | authenticated (allowed while a password change is pending) | minimal identity (`id, name, role, email, clientId, vendorId, assumed`) + `mustChangePassword` |
+| `POST /auth/logout-all` | authenticated (allowed while a change is pending) | revoke all sessions |
+| `POST /auth/forgot-password` | public (5 per 15 min + 10 per 24 h per tenant + email, repeats within 5 min not counted; 20/min per IP; 300/min per-IP backstop) | `{email, clientId}` → always `200 {ok:true}` at a constant 5 s; emails a 24 h single-use link to an active user with a password and `emailResetAllowed` (vendor logins: only while the vendor is active; none if one was issued < 5 min ago) |
+| `POST /auth/reset-password` | public (10/min per token; 300/min per-IP backstop) | `{token, password}` → `200 {ok:true}`; invalid/used/expired/email-changed/vendor-inactive → 400 generic; revokes all sessions; no sign-in |
+| `POST /auth/change-password` | any role (allowed while a change is pending; 10/min per user + lockout) | `{currentPassword, newPassword}` → `200 {ok:true, accessToken, refreshToken, user}`; wrong current → 400; changed concurrently → 409; revokes every session and re-issues a fresh one |
 | `POST /auth/assume-tenant` | GIFSY_ADMIN | operator context switch (not persisted) |
 
 ### `sites` — Outlet master (fail-closed `scopedWhere`)
@@ -429,7 +561,31 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
   bulk-deactivate(+template). Invariants: vendor-linkage (vendor role ⇒ active vendorId; non-vendor ⇒
   none); last-active-admin + self-lockout guards; deactivate / role-or-vendor change / password reset
   **evict all sessions**; **bulk upsert keys on `(clientId, email)`** and an existing login updates only
-  name/phone/promoter/password (never role/vendor/isActive); GIFSY_ADMIN emails reserved from upload.
+  name/phone/promoter_code/asm_id — never role/vendor/isActive and never the password (a password cell on
+  an existing login is ignored and counted in `passwordsIgnoredForExisting`); GIFSY_ADMIN emails reserved
+  from upload.
+  **Every password an admin sets for SOMEONE ELSE** (create with a password, edit with a password,
+  bulk-upload of a NEW login with a password) also sets `mustChangePassword = true` — the user must choose
+  their own at next sign-in (§2 Auth model) — **unless the admin opts out per user** (owner decision 7):
+  `CreateUserDto.requirePasswordChange` / `UpdateUserDto.requirePasswordChange` (optional boolean,
+  default `true`; on update it is applied ONLY with `password` in the same request — on its own it is
+  ignored and never toggles the flag), and the optional bulk column `require_password_change`
+  (`yes/no/true/false/1/0/y/n`, case-insensitive, trimmed; blank/absent = yes; anything else rejects the
+  row "require_password_change must be yes or no"; it is in the template + rejection report and only
+  affects NEW logins with a password). The same choice sets `emailResetAllowed` (owner decision 8: "no
+  change required" ⇒ no forgot-password email for that login; an admin reset that sets it false kills the
+  outstanding links in the same tx). List / detail payloads carry `mustChangePassword` and
+  `emailResetAllowed` (read-only; never the hash/lockout fields). Activity: the CREATE/UPDATE row's
+  `metadata.passwordChangeRequired` + `metadata.emailResetAllowed` (admin set/reset of someone else only)
+  → summary "… with a password (no change required, no email reset)" / "reset the password of X (no
+  change required, no email reset)" (older rows without `emailResetAllowed`: "(no change required)"). An admin can't edit their OWN password here: `password` on
+  `PATCH /users/:id` for the caller's own id is a 400 "Use Change password to change your own password."
+  (nothing else happens); the dialog hides the field on your own account. **Bulk upload passwords apply to NEW logins only** (owner decision 2026-12-29):
+  a row whose email already exists never changes that user's password (no hash change, no
+  `mustChangePassword`, no session eviction, no reset-link kill) — name / phone / promoter_code / asm_id
+  still update — and the upload result reports `passwordsIgnoredForExisting` (how many existing users
+  kept their password; reset one with Edit user). Admin edits that change password / email / active /
+  role / vendor and every deactivation kill the user's outstanding reset links in the same transaction.
   **User activity log** (plan §6b, 2026-12-05): `GET /users/activity?page&limit&action&targetUserId&
   actorId&from&to` (admin; tenant-scoped via `AuditLog.metadata.clientId`, legacy logout-all rows by
   tenant user ids; un-assumed GIFSY platform-wide) → `{ items: [{ id, at, action, actions[], actorId,
@@ -437,17 +593,19 @@ All routes are under `/v1`. "Floor" = the `@Roles` on the controller; `GIFSY_ADM
   sensitive, source }], total, page, limit, truncated }`, newest first, derived in
   `users/user-activity.ts` from USER CREATE / UPDATE / DELETE / IMPORT rows + SESSION
   `logout_all_sessions`. Actions: USER_CREATED, ROLE_CHANGED, VENDOR_CHANGED, PASSWORD_RESET,
-  USER_ACTIVATED, USER_DEACTIVATED, DETAILS_CHANGED, BULK_UPLOAD, BULK_DEACTIVATE, SESSIONS_LOGGED_OUT.
+  USER_ACTIVATED, USER_DEACTIVATED, DETAILS_CHANGED, BULK_UPLOAD, BULK_DEACTIVATE, SESSIONS_LOGGED_OUT,
+  PASSWORD_CHANGED_BY_USER (the user set their own password — via the emailed link, or change-password;
+  a link reset of an AUDITOR / AUDITOR_ADMIN / CLIENT_ADMIN / GIFSY_ADMIN account is `sensitive`).
   `sensitive` = role change into/out of AUDITOR, AUDITOR_ADMIN or CLIENT_ADMIN (or created in one), or a
   password reset of an AUDITOR / AUDITOR_ADMIN / CLIENT_ADMIN / GIFSY_ADMIN account (owner D-B). Legacy rows read honestly: a create
   without the flag → "password status not recorded"; an unflagged no-change update → "no recorded change
   (older entry)". The bulk upload writes its per-user rows INSIDE its transaction, and an UPDATE row only
-  when a field (or the password) actually changed. `from`/`to` =
+  when a field actually changed (it never changes an existing user's password). `from`/`to` =
   `YYYY-MM-DD` IST days (inclusive). The action filter + paging run over the derived items of at most
   the 20,000 newest matching rows (`truncated`). Every user write records non-secret flags in
   `metadata` — `passwordSet` / `passwordReset` / `sessionsRevoked` / `source: 'BULK_UPLOAD'` — never a
-  password or hash; the bulk upload writes one row per created / password-reset user besides its batch
-  row. Password resets before 2026-12-05 were not flagged, so they don't appear.
+  password or hash; the bulk upload writes one row per created / changed user besides its batch
+  row (bulk uploads before 2026-12-29 could also reset existing users' passwords — flagged `passwordReset`). Password resets before 2026-12-05 were not flagged, so they don't appear.
 
 ### Pipeline
 - **`recce`** (floor VENDOR_FIELD): `POST /recce` (APP), `POST /recce/manual`, `GET /recce`,
@@ -704,7 +862,9 @@ bulk-deactivate. Rules that matter:
 - **Blank-preserve updates** — a blank cell on an update row never clears an existing value.
 - **New outlet requires `rs_code` + `beat`**; `gsb_allowed` parses Yes/No (blank ⇒ false).
 - **User upsert keys on `(clientId, email)`**, email required; an existing login updates only
-  name/phone/promoter/password. (An older plan described a phone-keyed upload — that is superseded.)
+  name/phone/promoter_code/asm_id — its password cell is ignored (never changes the password) and
+  counted in the result's `passwordsIgnoredForExisting`; passwords apply to NEW logins only. (An older
+  plan described a phone-keyed upload — that is superseded.)
 - Users: 5 MB / 5000-row caps, synchronous. Every import writes an `IMPORT` audit row.
 - **Outlets: a background job** ([plans/OUTLET-UPLOAD-BACKGROUND-JOB-PLAN.md](plans/OUTLET-UPLOAD-BACKGROUND-JOB-PLAN.md);
   module `api/src/bulk-jobs/`). `POST /sites/bulk-upload|bulk-deactivate` validates (`.xlsx`, ≤ 8 MB,
@@ -925,6 +1085,17 @@ Full topology, the "how to tell what's serving" commands, and a serving-SHA log:
 - **E2E:** `cd platform && npm run e2e` (Playwright; real-login-per-role; runs against a local stack or
   staging — see [platform/e2e/README.md](../platform/e2e/README.md)).
 - The deploy pipeline runs the same gates (`.github/workflows/test.yml`); a red suite blocks the deploy.
+- **Password DB integration test** (real Postgres; skipped in the normal gate):
+  `api/src/auth/password-reset.db-it.spec.ts` proves the forgot-password user-row lock (requests wait
+  while the row is held, then exactly one live link), concurrent confirms (one wins), session
+  revocation, change-password's in-transaction re-issue (an admin eviction queued behind it revokes the
+  new session), the monotonic stamp and the token FK cascade. LOCAL dev DB only (needs the `kwality`
+  tenant — e.g. `posm_dev` on the bundled Postgres, `npm run db:start`, migrated + `prisma generate`d).
+  From `api/`, with `DATABASE_URL` set (api/.env, or `$env:DATABASE_URL='postgresql://postgres@localhost:5433/posm_dev'`):
+  `npx jest --no-coverage --maxWorkers=1 src/auth/password-reset.db-it.spec.ts --globals '{"PASSWORD_DB_IT":true}'`
+  (or set `PASSWORD_DB_IT=1` instead of `--globals`). The HTTP-level gate test
+  `api/src/auth/password-change-gate.http.spec.ts` (real JwtStrategy + guard chain over HTTP, mocked
+  Prisma) runs in the normal suite.
 - Money/auth/identity/destructive paths get a dual adversarial audit; user-facing changes get a UI/UX
   review lane (working agreement #5).
 

@@ -130,6 +130,12 @@ export function BulkActionPanel({
     ? result.rebalanceMessage?.trim() ||
       'The users were saved, but auditor work could not be re-shared. Check the Auditor team page.'
     : null;
+  // Users upload: passwords in rows for EXISTING users are ignored (new users only) — say so, never silently.
+  const ignoredPasswords = result?.passwordsIgnoredForExisting;
+  const passwordsKeptNotice =
+    typeof ignoredPasswords === 'number' && Number.isFinite(ignoredPasswords) && ignoredPasswords > 0
+      ? `${ignoredPasswords} existing ${ignoredPasswords === 1 ? 'user' : 'users'} kept their current password — use Edit on the Users screen to reset one.`
+      : null;
 
   return (
     <div className="flex flex-col gap-3">
@@ -177,6 +183,16 @@ export function BulkActionPanel({
         >
           <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" aria-hidden="true" />
           <span>{rebalanceWarning}</span>
+        </div>
+      )}
+
+      {passwordsKeptNotice && (
+        <div
+          role="status"
+          className="flex items-start gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2.5 text-sm text-sky-900"
+        >
+          <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" aria-hidden="true" />
+          <span>{passwordsKeptNotice}</span>
         </div>
       )}
 

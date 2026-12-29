@@ -50,14 +50,20 @@ function makePrisma(seed: UserRow[], opts: { activeAdmins?: number } = {}) {
     const u = seed.find((x) => x.id === where.id);
     return Promise.resolve(u ? withClient(u) : null);
   });
+  const resetTokenUpdateMany = jest.fn().mockResolvedValue({ count: 0 });
   const prisma: Record<string, unknown> = {
     user: { findMany, findFirst, update, count },
     auditLog: { create: auditCreate },
+    passwordResetToken: { updateMany: resetTokenUpdateMany },
+    $queryRaw: jest.fn().mockResolvedValue([]), // the user-row lock inside each deactivation
   };
   // Each deactivation runs in an interactive transaction (user flip + audit + auditor re-share).
   prisma.$transaction = jest.fn((cb: (tx: unknown) => unknown) => cb(prisma));
-  const auth = { invalidateAllSessions: jest.fn().mockResolvedValue(1) } as unknown as AuthService;
-  return { prisma: prisma as unknown as PrismaService, auth, findMany, update, count, auditCreate };
+  const auth = {
+    invalidateAllSessions: jest.fn().mockResolvedValue(1),
+    sweepSessionsAfterCommit: jest.fn().mockResolvedValue(0),
+  } as unknown as AuthService;
+  return { prisma: prisma as unknown as PrismaService, auth, findMany, update, count, auditCreate, resetTokenUpdateMany };
 }
 
 /** Multi-auditor split engine mock — each deactivated AUDITOR's pending work is re-shared. */
@@ -99,7 +105,7 @@ describe('UsersService.bulkDeactivate — multi-auditor (MULTI-AUDITOR-PLAN §4.
 
 describe('UsersService.bulkDeactivate', () => {
   it('found + active → deactivated via the shared path (isActive=false + sessions evicted)', async () => {
-    const { prisma, auth, update } = makePrisma([
+    const { prisma, auth, update, resetTokenUpdateMany } = makePrisma([
       { id: 'u1', email: 'f1@kw.in', name: 'Field One', role: 'ASM', isActive: true },
     ]);
     const svc = new UsersService(prisma, auth, assignment as never);
@@ -107,9 +113,11 @@ describe('UsersService.bulkDeactivate', () => {
 
     expect(res.successCount).toBe(1);
     expect(res.errorCount).toBe(0);
-    // Same effect the single-deactivate spec asserts: isActive=false + immediate session eviction.
+    // Same effect the single-deactivate spec asserts: isActive=false + immediate session eviction (in the tx).
     expect(update.mock.calls[0][0]).toMatchObject({ where: { id: 'u1' }, data: { isActive: false } });
-    expect(auth.invalidateAllSessions as unknown as jest.Mock).toHaveBeenCalledWith('u1');
+    expect(auth.invalidateAllSessions as unknown as jest.Mock).toHaveBeenCalledWith('u1', prisma, expect.any(Date));
+    // …and every outstanding forgot-password link for that user dies with it.
+    expect(resetTokenUpdateMany).toHaveBeenCalledWith({ where: { userId: 'u1', usedAt: null }, data: { usedAt: expect.any(Date) } });
 
     const rows = readSheet(res.successFileBase64 as string);
     expect(rows[0]).toEqual(['email', 'name', 'action']);
@@ -167,10 +175,18 @@ describe('UsersService.bulkDeactivate', () => {
     const findFirst = jest.fn().mockImplementation(({ where }: any) =>
       Promise.resolve(withClient(seed.find((x) => x.id === where.id)!)),
     );
-    const prismaObj: Record<string, unknown> = { user: { findMany, findFirst, update, count }, auditLog: { create: jest.fn().mockResolvedValue({}) } };
+    const prismaObj: Record<string, unknown> = {
+      user: { findMany, findFirst, update, count },
+      auditLog: { create: jest.fn().mockResolvedValue({}) },
+      passwordResetToken: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+      $queryRaw: jest.fn().mockResolvedValue([]),
+    };
     prismaObj.$transaction = jest.fn((cb: (tx: unknown) => unknown) => cb(prismaObj));
     const prisma = prismaObj as unknown as PrismaService;
-    const auth = { invalidateAllSessions: jest.fn().mockResolvedValue(1) } as unknown as AuthService;
+    const auth = {
+      invalidateAllSessions: jest.fn().mockResolvedValue(1),
+      sweepSessionsAfterCommit: jest.fn().mockResolvedValue(0),
+    } as unknown as AuthService;
 
     const svc = new UsersService(prisma, auth, assignment as never);
     const res = await svc.bulkDeactivate(admin, { originalname: 'x.xlsx', buffer: buildXlsxBuffer(['ca2@kw.in', 'ca3@kw.in']) } as Express.Multer.File);

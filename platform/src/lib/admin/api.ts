@@ -86,6 +86,11 @@ export interface UserCreate {
   email: string;
   /** Optional at create — when omitted the login can't sign in until an admin sets one. */
   password?: string;
+  /**
+   * Only meaningful with `password`. true (API default) = the user must choose a new password on first
+   * sign-in; false = they keep the one the admin set (e.g. field logins whose password we hand out).
+   */
+  requirePasswordChange?: boolean;
   /** Optional contact number (no longer the login id). */
   phone?: string;
   role: ManagedRole;
@@ -102,6 +107,11 @@ export interface UserUpdate {
   email?: string;
   /** Admin password reset; undefined leaves it unchanged. */
   password?: string;
+  /**
+   * Only applied when `password` is in the same request (API default true). Never sent for the admin's
+   * own account — self-edit is never forced.
+   */
+  requirePasswordChange?: boolean;
   phone?: string;
   role?: ManagedRole;
   /** A vendor id, or null to clear the link; undefined leaves it unchanged. */

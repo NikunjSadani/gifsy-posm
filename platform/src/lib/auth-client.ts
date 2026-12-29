@@ -12,8 +12,11 @@
 ─────────────────────────────────────────────────────────────────────────────── */
 
 import { logoutAction } from './auth-actions';
+import { isInRoleArea } from './role-routes';
+import { safeNextPath } from './safe-next';
 
 const USER_KEY = 'user';
+const CHANGE_PASSWORD_PATH = '/auth/change-password';
 
 /**
  * @deprecated The access token is an httpOnly cookie and is intentionally NOT readable from
@@ -29,18 +32,46 @@ export interface StoredUser {
   name: string;
   role: string;
   phone: string;
+  /** The sign-in email (login response). Used as the hidden username for password managers. */
+  email?: string;
   /** A Gifsy operator working inside a tenant (assume-tenant). Absent = platform view for GIFSY_ADMIN. */
   assumed?: boolean;
+  /**
+   * An admin set this user's password → they must choose their own before using the app. Display/routing
+   * hint only: the API enforces it (403 `PASSWORD_CHANGE_REQUIRED` on every other route).
+   */
+  mustChangePassword?: boolean;
 }
 
 export function getStoredUser(): StoredUser | null {
   if (typeof window === 'undefined') return null;
-  const raw = localStorage.getItem(USER_KEY);
+  let raw: string | null;
+  try {
+    raw = localStorage.getItem(USER_KEY);
+  } catch {
+    return null; // storage blocked
+  }
   if (!raw) return null;
   try {
     return JSON.parse(raw) as StoredUser;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Merge `patch` into the stored (non-sensitive) user. No stored user → nothing is created (the login page
+ * owns creating it). Storage blocked → silently a no-op: the stored user is only a routing hint, the
+ * httpOnly cookie + API stay the source of truth.
+ */
+export function updateStoredUser(patch: Partial<StoredUser>): void {
+  if (typeof window === 'undefined') return;
+  const current = getStoredUser();
+  if (!current) return;
+  try {
+    localStorage.setItem(USER_KEY, JSON.stringify({ ...current, ...patch }));
+  } catch {
+    /* storage blocked — routing hint only */
   }
 }
 
@@ -79,6 +110,22 @@ export function getRoleHome(role?: string | null): string {
   if (PORTAL_ROLES.vendor.includes(role)) return '/vendor';
   if (PORTAL_ROLES.field.includes(role)) return '/field';
   return '/auth/login';
+}
+
+/**
+ * Where to go right after sign-in, given the login page's `?next=`. `next` is honoured only when it is a
+ * safe same-origin path (lib/safe-next.ts) AND either the change-password screen (any role — its "Sign in
+ * again" returns there) or inside one of the signed-in role's OWN portal areas (lib/role-routes.ts, the
+ * same map the proxy gates with). Anything else — another role's portal, a path outside every portal —
+ * goes to the role home, so a crafted link can't land a user on a page the proxy would bounce.
+ */
+export function postLoginPath(next: string | null | undefined, role?: string | null): string {
+  const home = getRoleHome(role);
+  const safe = safeNextPath(next);
+  if (!safe) return home;
+  const pathname = new URL(safe, 'https://same-origin.invalid').pathname;
+  if (pathname === CHANGE_PASSWORD_PATH) return safe;
+  return isInRoleArea(pathname, role) ? safe : home;
 }
 
 /** Clear the session (httpOnly cookies server-side + local display state) and return to login. */

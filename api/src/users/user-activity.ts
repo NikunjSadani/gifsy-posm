@@ -10,7 +10,12 @@
  *   USER  DELETE  — deactivated (single or via bulk deactivate)
  *   USER  IMPORT  — the bulk upload / bulk deactivate batch row (metadata.event + counts + fileName)
  *   SESSION LOGOUT metadata.event 'logout_all_sessions' — a user logged out of all devices
- * Passwords: only the FACT of a set/reset is ever recorded (a boolean) — never a value or hash.
+ *   USER  UPDATE  metadata.event 'password_reset_via_email' / 'password_changed_by_user' — the user set
+ *                 their own password (auth/password.service.ts) → PASSWORD_CHANGED_BY_USER
+ * Passwords: only the FACT of a set/reset is ever recorded (a boolean) — never a value or hash. An admin
+ *   set/reset of someone else also records `passwordChangeRequired` (owner decision 7, 2026-12-29); when
+ *   false the summary says "(no change required)". Rows from owner decision 8 also carry
+ *   `emailResetAllowed`; when that is false too the note is "(no change required, no email reset)".
  * Note: password resets made before 2026-12-05 were not flagged in the log, so they don't appear.
  */
 
@@ -25,6 +30,7 @@ export const USER_ACTIVITY_ACTIONS = [
   'BULK_UPLOAD',
   'BULK_DEACTIVATE',
   'SESSIONS_LOGGED_OUT',
+  'PASSWORD_CHANGED_BY_USER',
 ] as const;
 export type UserActivityAction = (typeof USER_ACTIVITY_ACTIONS)[number];
 
@@ -99,6 +105,13 @@ const FIELD_LABELS: Record<string, string> = {
 };
 const DETAIL_FIELDS = ['name', 'email', 'phone', 'promoterCode', 'asmIdCode'];
 
+/**
+ * The note for a password set WITHOUT a forced change: "(no change required, no email reset)" when the row
+ * says reset emails are off for that login (owner decision 8), else "(no change required)" (older rows).
+ */
+const passwordNote = (meta: Obj): string =>
+  meta.emailResetAllowed === false ? '(no change required, no email reset)' : '(no change required)';
+
 const PRIORITY: UserActivityAction[] = [
   'USER_CREATED',
   'USER_DEACTIVATED',
@@ -110,6 +123,7 @@ const PRIORITY: UserActivityAction[] = [
   'BULK_UPLOAD',
   'BULK_DEACTIVATE',
   'SESSIONS_LOGGED_OUT',
+  'PASSWORD_CHANGED_BY_USER',
 ];
 
 const who = (p: { name: string | null; role: string | null } | null | undefined, fallback: string): string =>
@@ -169,11 +183,19 @@ export function toActivityItem(
         for (const k of ['name', 'email', 'role', 'vendorId', 'phone', 'promoterCode']) {
           if (has(k) && str(newV[k]) !== null) changes.push({ field: k, label: FIELD_LABELS[k], from: null, to: show(k, newV[k]) });
         }
-        if (meta.passwordSet === true) changes.push({ field: 'password', label: 'Password', from: null, to: 'set' });
+        // Owner decision 7: `passwordChangeRequired: false` = the admin switched off the forced
+        // first-sign-in change. Absent (older rows / no password) or true = the default, said nothing extra.
+        const noChange = meta.passwordSet === true && meta.passwordChangeRequired === false;
+        const note = passwordNote(meta);
+        if (meta.passwordSet === true) {
+          changes.push({ field: 'password', label: 'Password', from: null, to: noChange ? `set ${note}` : 'set' });
+        }
         // Rows written before 2026-12-05 carry no `passwordSet` at all — say so instead of guessing.
         const pw =
           meta.passwordSet === true
-            ? ' with a password'
+            ? noChange
+              ? ` with a password ${note}`
+              : ' with a password'
             : meta.passwordSet === false
               ? ' (no password yet — cannot sign in)'
               : ' (password status not recorded)';
@@ -182,6 +204,24 @@ export function toActivityItem(
         actions.push('USER_DEACTIVATED');
         changes.push({ field: 'isActive', label: FIELD_LABELS.isActive, from: 'Active', to: 'Inactive' });
         summary = `${a} deactivated ${t} (signed out of all devices)`;
+      } else if (
+        row.action === 'UPDATE' &&
+        (meta.event === 'password_reset_via_email' || meta.event === 'password_changed_by_user')
+      ) {
+        // Self-service (auth/password.service.ts): the user set their OWN password — via the emailed
+        // reset link, or Change password while signed in (forced after an admin-set one, or voluntary).
+        actions.push('PASSWORD_CHANGED_BY_USER');
+        const viaEmail = meta.event === 'password_reset_via_email';
+        const role = targetRole;
+        // An account-recovery reset of a privileged account is worth a second look (like an admin reset).
+        if (viaEmail && role && SENSITIVE_RESET_ROLES.includes(role)) sensitive = true;
+        changes.push({ field: 'password', label: 'Password', from: null, to: viaEmail ? 'reset via email link' : 'changed' });
+        const how = viaEmail
+          ? 'reset their password using the emailed link'
+          : meta.forced === true
+            ? 'changed the password their administrator set (first sign-in)'
+            : 'changed their password';
+        summary = `${who({ name: targetName, role: targetRole }, 'A user')} ${how} — signed out of all other devices`;
       } else if (row.action === 'UPDATE') {
         const parts: string[] = [];
         if (changed('isActive')) {
@@ -209,8 +249,11 @@ export function toActivityItem(
           actions.push('PASSWORD_RESET');
           const resetRole = str(newV.role) ?? str(oldV.role) ?? targetRole;
           if (resetRole && SENSITIVE_RESET_ROLES.includes(resetRole)) sensitive = true;
-          parts.push(`reset the password of ${t}`);
-          changes.push({ field: 'password', label: 'Password', from: null, to: 'reset' });
+          // Owner decision 7: the admin may have switched off the forced change at next sign-in.
+          const noChange = meta.passwordChangeRequired === false;
+          const note = passwordNote(meta);
+          parts.push(`reset the password of ${t}${noChange ? ` ${note}` : ''}`);
+          changes.push({ field: 'password', label: 'Password', from: null, to: noChange ? `reset ${note}` : 'reset' });
         }
         const detailKeys = DETAIL_FIELDS.filter((k) => changed(k));
         if (detailKeys.length > 0) {

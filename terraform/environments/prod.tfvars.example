@@ -55,6 +55,8 @@ frontend_min_instances = 0
 msg91_smtp_host    = "REPLACE_ME_MSG91_SMTP_HOST"
 msg91_smtp_port    = "587"
 reports_from_email = "REPLACE_ME@REPLACE_ME_DOMAIN"
+# Public https origin of the app — the forgot-password email links to <this>/auth/reset-password.
+app_public_url = "https://REPLACE_ME_PUBLIC_HOST"
 
 # ---- Prod protections (keep these) ----
 bucket_force_destroy    = false

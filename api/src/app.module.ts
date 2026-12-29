@@ -11,6 +11,7 @@ import { AppController }  from './app.controller';
 import { AppService }     from './app.service';
 import { JwtAuthGuard }   from './common/guards/jwt-auth.guard';
 import { RolesGuard }     from './common/guards/roles.guard';
+import { PasswordChangeGuard } from './common/guards/password-change.guard';
 import { TenantGuard }    from './common/guards/tenant.guard';
 import { PermissionGuard } from './common/guards/permission.guard';
 import { TransformInterceptor } from './common/interceptors/transform.interceptor';
@@ -61,7 +62,7 @@ import { AuditAssignmentModule } from './audit-assignment/audit-assignment.modul
 /**
  * Chassis (Wave 0) + domain masters (Wave 1) + the field pipeline (Wave 2: recce → ASM
  * approval → installation → auditor review, capture integrity, media view). The global APP_GUARD chain
- * (Throttler → JwtAuth → Roles → Tenant → Permission), the response envelope interceptor,
+ * (Throttler → JwtAuth → PasswordChange → Roles → Tenant → Permission), the response envelope interceptor,
  * and the exception filter are wired here.
  */
 @Module({
@@ -132,6 +133,9 @@ import { AuditAssignmentModule } from './audit-assignment/audit-assignment.modul
     { provide: APP_GUARD, useClass: ThrottlerGuard },
     // JWT auth globally — use @Public() to opt out.
     { provide: APP_GUARD, useClass: JwtAuthGuard },
+    // Forced change-password gate (after JWT, before Roles): while User.mustChangePassword is true every
+    // authenticated route 403s PASSWORD_CHANGE_REQUIRED except @AllowPendingPasswordChange ones.
+    { provide: APP_GUARD, useClass: PasswordChangeGuard },
     { provide: APP_GUARD, useClass: RolesGuard },
     // Tenant chokepoint (after JWT): asserts a tenant is resolved + stamps req.tenantId.
     { provide: APP_GUARD, useClass: TenantGuard },

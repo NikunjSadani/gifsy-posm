@@ -103,6 +103,17 @@ describe('Users — what happens to an auditor’s waiting work', () => {
     expect(await within(dialog).findByText('Their 6 waiting installations will be shared out between the other auditors.')).toBeInTheDocument();
   });
 
+  it('Bulk upload help says passwords apply to NEW users only (existing users keep theirs)', async () => {
+    render(<UsersPage />);
+    await screen.findByText('Asha');
+    fireEvent.click(screen.getByRole('button', { name: /New user/ }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('tab', { name: /Bulk upload/ }));
+    expect(
+      await within(dialog).findByText(/A password in the file is set for NEW users only — existing users keep their current password/),
+    ).toBeInTheDocument();
+  });
+
   it('Bulk deactivate explains what happens to any auditor in the file', async () => {
     render(<UsersPage />);
     await screen.findByText('Asha');

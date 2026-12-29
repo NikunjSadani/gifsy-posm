@@ -2,10 +2,10 @@ import { type Page, type APIRequestContext, expect } from '@playwright/test';
 
 /** Shared seed login password. Local/staging only — never a real prod secret. */
 export const PASSWORD = process.env.E2E_PASSWORD || 'Password123';
-const DOMAIN = process.env.E2E_EMAIL_DOMAIN || 'kwality.in';
-const CLIENT_ID = process.env.E2E_CLIENT_ID || 'cmtcriffz0000fcihcsz6qzp8';
+export const DOMAIN = process.env.E2E_EMAIL_DOMAIN || 'kwality.in';
+export const CLIENT_ID = process.env.E2E_CLIENT_ID || 'cmtcriffz0000fcihcsz6qzp8';
 // Remote (deployed) targets need a longer post-login nav wait than localhost (network + cold starts).
-const NAV_TIMEOUT = /localhost|127\.0\.0\.1/.test(process.env.E2E_BASE_URL || 'localhost') ? 20_000 : 45_000;
+export const NAV_TIMEOUT = /localhost|127\.0\.0\.1/.test(process.env.E2E_BASE_URL || 'localhost') ? 20_000 : 45_000;
 
 export interface Role {
   key: string;

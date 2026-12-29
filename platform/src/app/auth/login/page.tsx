@@ -5,19 +5,34 @@
  * mobile-first (red sticky header, white logo pill, rounded-2xl card, active:scale-95).
  *
  * Flow: email + password → `loginAction` server action (POST /api/auth/login; it sets the
- * httpOnly session cookies) → store the non-sensitive user for client routing → role home.
+ * httpOnly session cookies) → store the non-sensitive user for client routing → role home, or the
+ * forced `/auth/change-password?required=1` when an admin set the password (`user.mustChangePassword`).
+ * "Forgot password?" → `/auth/forgot-password`; `?reset=1` (after a reset via the emailed link) shows
+ * "Password changed. Sign in with your new password." (announced: its live region is filled after mount).
+ * `?next=` after sign-in is honoured only for change-password or the role's own portal (`postLoginPath`).
  */
 
 import { useState, useEffect, useRef, Suspense } from 'react';
 import Image from 'next/image';
+import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import toast from 'react-hot-toast';
-import { getRoleHome } from '@/lib/auth-client';
+import { postLoginPath } from '@/lib/auth-client';
 import { unavailableMessage } from '@/lib/api-client';
 import { safeNextPath } from '@/lib/safe-next';
 import { loginAction } from '@/lib/field/login-action';
 import { CLIENT_ID } from '@/lib/field/config';
+import {
+  FORCED_CHANGE_PASSWORD_URL,
+  FORGOT_EMAIL_STORAGE_KEY,
+  PASSWORD_RESET_DONE_MESSAGE,
+  sessionRemove,
+  sessionSet,
+} from '@/lib/password-rules';
 import { InstallButton } from '@/components/pwa/install-button';
+
+/** Delay before the `?reset=1` notice text is put into its (already rendered) live region. */
+const RESET_NOTICE_DELAY_MS = 100;
 
 function LoginInner() {
   const router = useRouter();
@@ -36,21 +51,40 @@ function LoginInner() {
     searchParams.get('busy') ? safeNextPath(searchParams.get('next')) : null,
   );
 
+  // After sign-in, `next` (e.g. change-password's "Sign in again" sends `?next=/auth/change-password`) is
+  // honoured only for change-password or a page inside the signed-in role's own portal (postLoginPath).
+  // Captured ONCE at mount, so it survives the param-stripping replace below.
+  const [afterLoginNext] = useState<string | null>(() => searchParams.get('next'));
+
+  // ?reset=1 = the user just set a new password via the emailed link (reset-password page). Captured ONCE
+  // at mount (an inline notice, not a fleeting toast) so it survives the param-stripping replace below.
+  const [resetDone] = useState(() => searchParams.get('reset') === '1');
+  // The notice's live region is rendered EMPTY first and filled a moment after mount, so screen readers
+  // announce it (text present at insertion is usually not announced). Focus stays in the email field.
+  const [resetNotice, setResetNotice] = useState('');
+  useEffect(() => {
+    if (!resetDone) return;
+    const t = setTimeout(() => setResetNotice(PASSWORD_RESET_DONE_MESSAGE), RESET_NOTICE_DELAY_MS);
+    return () => clearTimeout(t);
+  }, [resetDone]);
+
   // Surface a proxy bounce: ?expired=1 = the refresh was REJECTED (session over); ?busy=429 / ?busy=1 =
   // the refresh was only temporarily unavailable (rate limited / 5xx-network) — the session cookies are
   // intact, so the user can simply go back shortly rather than having been logged out. Only a 429 says
   // "too many requests"; anything else gets the neutral busy-or-unreachable copy (or the offline line
   // when the browser has no network). Then strip the params so a reload doesn't repeat the notice.
+  // ?reset=1 has no toast (the inline `resetDone` notice carries it) — its param is only stripped.
   useEffect(() => {
     const busy = searchParams.get('busy');
     const expired = searchParams.get('expired');
-    if (!busy && !expired) return;
+    const reset = searchParams.get('reset');
+    if (!busy && !expired && !reset) return;
     if (busy) {
       toast(unavailableMessage(busy === '429' ? 429 : null), {
         id: 'session-busy',
         duration: 6000,
       });
-    } else {
+    } else if (expired) {
       toast('Your session expired. Please sign in again.', { icon: '🔒' });
     }
     router.replace('/auth/login');
@@ -83,7 +117,13 @@ function LoginInner() {
         /* private-mode / storage-blocked: the guard still relies on the cookie + backend */
       }
       toast.success('Signed in!', { duration: 1000 });
-      router.replace(getRoleHome(result.user.role));
+      // An admin set this password → the user must choose their own before anything else (the API
+      // refuses every other call with 403 PASSWORD_CHANGE_REQUIRED until they do).
+      router.replace(
+        result.user.mustChangePassword === true
+          ? FORCED_CHANGE_PASSWORD_URL
+          : postLoginPath(afterLoginNext, result.user.role),
+      );
     } finally {
       // On success we navigate away; on failure this re-enables submit for another try.
       setLoading(false);
@@ -117,6 +157,16 @@ function LoginInner() {
           <h1 className="text-2xl font-bold text-gray-900">Welcome</h1>
           <p className="text-gray-500 mt-1 text-sm">Sign in to continue</p>
         </div>
+
+        {resetDone && (
+          <div role="status" aria-live="polite">
+            {resetNotice && (
+              <p className="mb-4 rounded-xl border border-green-200 bg-green-50 px-4 py-3 text-sm text-green-900">
+                {resetNotice}
+              </p>
+            )}
+          </div>
+        )}
 
         {tryAgainHref && (
           // The session is still alive (the refresh was only busy) — offer the page they were opening.
@@ -162,10 +212,13 @@ function LoginInner() {
             <button
               type="button"
               onClick={() => setShowPassword((s) => !s)}
-              className="px-3 text-sm font-medium text-gray-500 hover:text-gray-700 bg-gray-50 border-l border-gray-200"
-              aria-label={showPassword ? 'Hide password' : 'Show password'}
+              className="min-w-11 px-3 text-sm font-medium text-gray-500 hover:text-gray-700 bg-gray-50 border-l border-gray-200"
+              // Toggle-button pattern: constant name + pressed state (as in PasswordField).
+              aria-label="Show password"
+              aria-pressed={showPassword}
+              aria-controls="password"
             >
-              {showPassword ? 'Hide' : 'Show'}
+              <span aria-hidden="true">{showPassword ? 'Hide' : 'Show'}</span>
             </button>
           </div>
 
@@ -181,8 +234,19 @@ function LoginInner() {
               hidden when already installed or unsupported. */}
           <InstallButton />
 
-          <p className="text-center text-xs text-gray-400 mt-4">
-            Forgot your password? Contact your administrator.
+          <p className="text-center text-sm mt-4">
+            <Link
+              href="/auth/forgot-password"
+              // Hand the typed email to the forgot screen via sessionStorage (never a query param).
+              onClick={() => {
+                const typed = email.trim();
+                if (typed) sessionSet(FORGOT_EMAIL_STORAGE_KEY, typed);
+                else sessionRemove(FORGOT_EMAIL_STORAGE_KEY);
+              }}
+              className="inline-flex min-h-11 items-center px-2 font-medium text-[var(--brand-primary)] hover:underline"
+            >
+              Forgot password?
+            </Link>
           </p>
         </div>
 

@@ -1,17 +1,23 @@
 import {
-  Controller, Post, Body, HttpCode, HttpStatus, Get, UseGuards,
+  Controller, Post, Body, HttpCode, HttpStatus, Get, UseGuards, Req,
 } from '@nestjs/common';
-import { Throttle } from '@nestjs/throttler';
+import { SkipThrottle, Throttle } from '@nestjs/throttler';
 import { AuthService } from './auth.service';
-import { LoginDto, RefreshTokenDto, AssumeTenantDto } from './dto/auth.dto';
+import { PasswordService } from './password.service';
+import {
+  LoginDto, RefreshTokenDto, AssumeTenantDto, ForgotPasswordDto, ResetPasswordDto, ChangePasswordDto,
+} from './dto/auth.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
-import { Public, Roles } from '../common/decorators/roles.decorator';
+import { AllowPendingPasswordChange, Public, Roles } from '../common/decorators/roles.decorator';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import type { JwtPayload } from '../common/decorators/current-user.decorator';
 
 import {
   LOGIN_THROTTLE_LIMIT, LoginRoute, loginTracker, THROTTLE_TTL_MS,
   REFRESH_THROTTLE_LIMIT, RefreshRoute, refreshTracker,
+  isRepeatForgotRequest, markForgotRequestCounted,
+  RESET_PASSWORD_TOKEN_LIMIT, resetPasswordTracker, CHANGE_PASSWORD_USER_LIMIT, PasswordResetRoute,
+  ForgotPasswordRoute,
 } from '../common/throttle/throttle-identity';
 
 // Login rate-limit — keyed PER PERSON on the normalised submitted email (no IP in the key), STRICT
@@ -21,7 +27,10 @@ import {
 
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(
+    private readonly authService: AuthService,
+    private readonly passwordService: PasswordService,
+  ) {}
 
   /**
    * Email + password login → rolling-session tokens (replaced phone + OTP, 2026-10-01).
@@ -71,8 +80,60 @@ export class AuthController {
     await this.authService.logoutSession(dto.refreshToken);
   }
 
-  /** Verify token is valid and return current user info */
+  /**
+   * POST /v1/auth/forgot-password — email a single-use 24 h reset link. Public. ALWAYS 200 with the same
+   * body (known / unknown / inactive / no-password email alike) at a CONSTANT response time (5 s), so it
+   * can't be used to find accounts. Rate limited per tenant + normalised email (5 per 15 min AND 10 per
+   * 24 h — the `forgotEmail` / `forgotEmailDay` throttlers; the `default` throttler is skipped here), per
+   * client IP (20/min, forgot only) + the shared forgot/reset per-IP flood backstop. A REPEAT (a counted
+   * request for the same tenant + email < 5 min ago) is not counted and does no link work — it can never
+   * issue a link (see throttle-identity.ts `isRepeatForgotRequest`). A 429 has the usual throttler body.
+   */
+  @Public()
+  @PasswordResetRoute()
+  @ForgotPasswordRoute()
+  @SkipThrottle({ default: true })
+  @Post('forgot-password')
+  @HttpCode(HttpStatus.OK)
+  forgotPassword(@Body() dto: ForgotPasswordDto, @Req() req: Record<string, any>) {
+    const repeat = isRepeatForgotRequest(req);
+    if (!repeat) markForgotRequestCounted(req);
+    return this.passwordService.requestReset(dto.clientId, dto.email, { repeat });
+  }
+
+  /**
+   * POST /v1/auth/reset-password — set a new password from the emailed link. Public. 200 `{ ok: true }`;
+   * a missing / used / expired link (or inactive user) → 400 with one generic message. Revokes every
+   * session; does not sign in (the FE sends the user to the login page). Rate limited per token + per IP.
+   */
+  @Public()
+  @PasswordResetRoute()
+  @Throttle({ default: { limit: RESET_PASSWORD_TOKEN_LIMIT, ttl: THROTTLE_TTL_MS, getTracker: resetPasswordTracker } })
+  @Post('reset-password')
+  @HttpCode(HttpStatus.OK)
+  resetPassword(@Body() dto: ResetPasswordDto) {
+    return this.passwordService.resetPassword(dto.token, dto.password);
+  }
+
+  /**
+   * POST /v1/auth/change-password — signed-in change (current + new), any role →
+   * `{ ok: true, accessToken, refreshToken, user }` (the login shape + `ok`). Allowed while a change is
+   * pending (this IS the forced screen's call). EVERY session — including the caller's — is revoked and a
+   * FRESH session is issued to the caller (the FE writes the returned tokens as cookies), so a copied
+   * session cookie dies with the change. Wrong current password → 400 (never 401); the password changed
+   * concurrently elsewhere → 409. Per user 10/min + lockout.
+   */
+  @AllowPendingPasswordChange()
+  @Throttle({ default: { limit: CHANGE_PASSWORD_USER_LIMIT, ttl: THROTTLE_TTL_MS } })
+  @Post('change-password')
+  @HttpCode(HttpStatus.OK)
+  changePassword(@CurrentUser() user: JwtPayload, @Body() dto: ChangePasswordDto) {
+    return this.passwordService.changePassword(user, dto.currentPassword, dto.newPassword);
+  }
+
+  /** Verify token is valid and return current user info (incl. `mustChangePassword`). */
   @UseGuards(JwtAuthGuard)
+  @AllowPendingPasswordChange()
   @Get('me')
   me(@CurrentUser() user: JwtPayload) {
     return this.authService.getMe(user);
@@ -83,6 +144,7 @@ export class AuthController {
    * Revokes every non-revoked session for the authenticated user.
    */
   @UseGuards(JwtAuthGuard)
+  @AllowPendingPasswordChange()
   @Post('logout-all')
   @HttpCode(HttpStatus.OK)
   logoutAll(@CurrentUser() user: JwtPayload) {

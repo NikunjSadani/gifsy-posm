@@ -6,7 +6,7 @@ import {
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service';
-import { User } from '@prisma/client';
+import { Prisma, User } from '@prisma/client';
 import { JwtPayload } from '../common/decorators/current-user.decorator';
 import {
   comparePassword,
@@ -38,19 +38,26 @@ export class AuthService {
 
   // ── Current user ──────────────────────────────────────────────────────────────
 
-  /** GET /v1/auth/me — the POSM-minimal identity ({id,name,role,clientId,vendorId?}). */
+  /**
+   * GET /v1/auth/me — the POSM-minimal identity ({id,name,role,email,clientId,vendorId?,mustChangePassword}).
+   * Allowed while a password change is pending (the FE reads `mustChangePassword` to route the user to
+   * the forced change-password screen).
+   */
   async getMe(user: JwtPayload) {
     const dbUser = await this.prisma.user.findUnique({
       where: { id: user.sub },
-      select: { name: true, role: true, clientId: true, vendorId: true },
+      select: { name: true, role: true, clientId: true, vendorId: true, mustChangePassword: true, email: true },
     });
     return {
       id: user.sub,
       name: dbUser?.name ?? user.name,
       role: dbUser?.role ?? user.role,
+      // The login email (live DB value) — e.g. shown on the change-password screen.
+      email: dbUser?.email ?? user.email ?? null,
       clientId: user.clientId,
       vendorId: dbUser?.vendorId ?? user.vendorId ?? null,
       assumed: user.assumed ?? false,
+      mustChangePassword: dbUser?.mustChangePassword === true,
     };
   }
 
@@ -127,12 +134,35 @@ export class AuthService {
       });
     }
 
-    const tokens = await this.generateTokens(user);
+    const { accessToken, refreshToken, sid } = await this.mintSession(user);
+    const tokens = { accessToken, refreshToken };
+
+    // Login racing a reset / change / admin reset (final audit 2026-12-29): the password we verified may
+    // have been replaced while we were minting, and that transaction's revoke could have run before our
+    // session row existed. Re-read the hash: if it changed since it was verified, kill the session we just
+    // made and answer the SAME 401 as a wrong password (no information leak).
+    const after = await this.prisma.user.findUnique({
+      where: { id: user.id },
+      select: { passwordHash: true, sessionsInvalidBefore: true },
+    });
+    if (!after || after.passwordHash !== user.passwordHash) {
+      await this.prisma.userSession.updateMany({
+        where: { id: sid, revokedAt: null },
+        data:  { revokedAt: new Date() },
+      });
+      this.logger.warn(`User ${user.id}: password changed during login — the new session was revoked`);
+      throw invalid;
+    }
     this.logger.log(`User ${user.id} (${user.role}) logged in — client: ${clientId}`);
 
     return {
       ...tokens,
-      user: { id: user.id, name: user.name, role: user.role, email: user.email },
+      // mustChangePassword: an admin set this password → the FE routes straight to the forced
+      // change-password screen (the API also refuses every other route until it is changed).
+      user: {
+        id: user.id, name: user.name, role: user.role, email: user.email,
+        mustChangePassword: user.mustChangePassword === true,
+      },
     };
   }
 
@@ -150,6 +180,23 @@ export class AuthService {
     user: User,
     opts?: { clientIdOverride?: string; assumed?: boolean; expiresIn?: string; rotatedFromId?: string },
   ): Promise<{ accessToken: string; refreshToken: string }> {
+    const { accessToken, refreshToken } = await this.mintSession(user, opts);
+    return { accessToken, refreshToken };
+  }
+
+  /**
+   * {@link generateTokens} plus the new session's id (`sid`) — for callers that must exclude the fresh
+   * session from a sweep (change-password re-issue). `createdAt` (optional) pins the row's createdAt to an
+   * APP-clock instant (e.g. kill-switch stamp + 1 ms) so the stamp comparison never depends on DB↔app skew.
+   */
+  async mintSession(
+    user: User,
+    opts?: {
+      clientIdOverride?: string; assumed?: boolean; expiresIn?: string; rotatedFromId?: string; createdAt?: Date;
+      /** Create the session row inside the caller's transaction (change-password re-issue). */
+      tx?: Prisma.TransactionClient;
+    },
+  ): Promise<{ accessToken: string; refreshToken: string; sid: string }> {
     const clientId = opts?.clientIdOverride ?? user.clientId;
     // Pre-generate the session id so it can be embedded in the JWT (`sid`) AND used as the
     // UserSession PK — jwt.strategy binds the bearer token to THIS session.
@@ -178,17 +225,18 @@ export class AuthService {
     const ttlMs = SESSION_TTL_DAYS * 24 * 60 * 60 * 1000; // 7 days
     const expiresAt = new Date(Date.now() + ttlMs);
 
-    await this.prisma.userSession.create({
+    await (opts?.tx ?? this.prisma).userSession.create({
       data: {
         id:               sid,
         userId:           user.id,
         refreshTokenHash,
         expiresAt,
         ...(opts?.rotatedFromId ? { rotatedFromId: opts.rotatedFromId } : {}),
+        ...(opts?.createdAt ? { createdAt: opts.createdAt } : {}),
       },
     });
 
-    return { accessToken, refreshToken };
+    return { accessToken, refreshToken, sid };
   }
 
   /**
@@ -377,10 +425,7 @@ export class AuthService {
           // (stamp-before-revoke, finding 4) — the same authority logout-all uses, so any
           // in-flight refresh's post-mint re-read observes the stamp and drops its successor
           // rather than surviving the lineage kill. Best-effort; never masks the 401.
-          await this.prisma.user.update({
-            where: { id: session.userId },
-            data:  { sessionsInvalidBefore: now },
-          });
+          await this.stampSessionsInvalidBefore(session.userId, now); // monotonic, like every stamper
           await this.prisma.userSession.updateMany({
             where: { userId: session.userId, revokedAt: null },
             data:  { revokedAt: now },
@@ -502,25 +547,70 @@ export class AuthService {
   }
 
   /**
-   * Reusable session kill-switch (finding 4) — STAMP `sessionsInvalidBefore = now` FIRST
-   * (the authority), THEN revoke every live session. Stamp-before-revoke guarantees that a
+   * Reusable session kill-switch (finding 4) — STAMP `sessionsInvalidBefore` FIRST (the authority;
+   * monotonic — moved forward to `now` only, never back, see {@link stampSessionsInvalidBefore}), THEN
+   * revoke every live session. Stamp-before-revoke guarantees that a
    * concurrent refresh's post-mint re-read observes the stamp and drops its just-minted
    * successor, so nothing can outlive the kill. Call this from logout-all AND from user
    * deactivation (flip isActive=false, then invalidateAllSessions(userId)) so a deactivated
    * user is evicted from the refresh path immediately, not merely within the access-token TTL.
    * Returns the number of live sessions revoked.
+   *
+   * `tx` (optional) runs both writes inside the caller's transaction (password reset / change — the
+   * new hash and the eviction commit together); `now` (optional) is the stamp to write.
    */
-  async invalidateAllSessions(userId: string): Promise<number> {
-    const now = new Date();
-    await this.prisma.user.update({
-      where: { id: userId },
-      data:  { sessionsInvalidBefore: now },
-    });
-    const result = await this.prisma.userSession.updateMany({
+  async invalidateAllSessions(
+    userId: string,
+    tx?: Prisma.TransactionClient,
+    now: Date = new Date(),
+  ): Promise<number> {
+    const db = tx ?? this.prisma;
+    // MONOTONIC (final audit 2026-12-29): never move the stamp backwards — a slower writer with an
+    // earlier instant (another instance's clock, a long transaction) must not resurrect sessions a later
+    // stamp killed. The revoke below still kills every live row regardless of the stamp.
+    await this.stampSessionsInvalidBefore(userId, now, tx);
+    const result = await db.userSession.updateMany({
       where: { userId, revokedAt: null },
       data:  { revokedAt: now },
     });
     return result.count;
+  }
+
+  /**
+   * MONOTONIC kill-switch stamp: set `sessionsInvalidBefore = stamp` only if it is null or EARLIER, so a
+   * slower writer can never move it backwards (which would resurrect sessions a later stamp killed).
+   */
+  async stampSessionsInvalidBefore(userId: string, stamp: Date, tx?: Prisma.TransactionClient): Promise<void> {
+    const db = tx ?? this.prisma;
+    await db.user.updateMany({
+      where: { id: userId, OR: [{ sessionsInvalidBefore: null }, { sessionsInvalidBefore: { lt: stamp } }] },
+      data:  { sessionsInvalidBefore: stamp },
+    });
+  }
+
+  /**
+   * Post-commit sweep after a password / user transaction: revoke live sessions a concurrent refresh
+   * minted while the transaction was open (it could not see the uncommitted stamp). Bounded:
+   *  - `createdAtOrBefore` (the commit instant) — a session from a FRESH login after the commit survives;
+   *  - `keepSids` (e.g. the session re-issued to the caller by change-password) are never touched.
+   * (The admin "edit your own password" path that kept the caller's refresh chain is gone — final audit
+   * 2026-12-29: an admin must use Change password for their own password.)
+   */
+  async sweepSessionsAfterCommit(
+    userId: string,
+    opts: { createdAtOrBefore: Date; keepSids?: string[] },
+  ): Promise<number> {
+    const keep = [...(opts.keepSids ?? [])];
+    const res = await this.prisma.userSession.updateMany({
+      where: {
+        userId,
+        revokedAt: null,
+        createdAt: { lte: opts.createdAtOrBefore },
+        ...(keep.length > 0 ? { id: { notIn: keep } } : {}),
+      },
+      data: { revokedAt: new Date() },
+    });
+    return res.count;
   }
 
   // ── Private helpers ──────────────────────────────────────────────────────────
@@ -538,16 +628,31 @@ export class AuthService {
     role: string;
     vendorId: string | null;
   }): Promise<void> {
-    if (user.role !== 'VENDOR_FIELD' && user.role !== 'VENDOR_HO') return;
-    if (!user.vendorId) {
+    const blocked = await this.vendorLoginBlock(user);
+    if (blocked === 'unlinked') {
       throw new ForbiddenException('This vendor login is not linked to a vendor. Contact support.');
     }
-    const vendor = await this.prisma.vendor.findUnique({
+    if (blocked === 'inactive') {
+      throw new ForbiddenException('This vendor account is inactive. Please contact support.');
+    }
+  }
+
+  /**
+   * The vendor login rule as a value (no throw) — shared by login / refresh ({@link assertVendorLoginAllowed})
+   * and the forgot / reset password flows (which must answer generically instead of throwing a 403):
+   * a VENDOR_FIELD / VENDOR_HO user with no vendorId → 'unlinked'; whose Vendor is missing or inactive →
+   * 'inactive'; anyone else → null (allowed).
+   */
+  async vendorLoginBlock(
+    user: { role: string; vendorId: string | null },
+    tx?: Prisma.TransactionClient,
+  ): Promise<'unlinked' | 'inactive' | null> {
+    if (user.role !== 'VENDOR_FIELD' && user.role !== 'VENDOR_HO') return null;
+    if (!user.vendorId) return 'unlinked';
+    const vendor = await (tx ?? this.prisma).vendor.findUnique({
       where: { id: user.vendorId },
       select: { isActive: true },
     });
-    if (!vendor || !vendor.isActive) {
-      throw new ForbiddenException('This vendor account is inactive. Please contact support.');
-    }
+    return !vendor || !vendor.isActive ? 'inactive' : null;
   }
 }

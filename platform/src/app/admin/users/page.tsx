@@ -39,10 +39,13 @@ import {
 } from '@/lib/admin/types';
 import { validateUser, isValid, type FieldErrors } from '@/lib/admin/validation';
 import { displayPhone } from '@/lib/admin/format';
+import { getStoredUser } from '@/lib/auth-client';
 
 type Editing = { mode: 'create' } | { mode: 'edit'; user: AdminUser } | null;
 
-const emptyForm = { name: '', email: '', password: '', phone: '', role: '' as '' | ManagedRole, vendorId: '', promoterCode: '', asmIdCode: '' };
+// requirePasswordChange: an admin-set password forces a change at first sign-in unless unticked (owner
+// decision 2026-12-29 — e.g. field logins whose easy password we hand out ourselves).
+const emptyForm = { name: '', email: '', password: '', requirePasswordChange: true, phone: '', role: '' as '' | ManagedRole, vendorId: '', promoterCode: '', asmIdCode: '' };
 
 export default function UsersPage() {
   const [users, setUsers] = useState<AdminUser[]>([]);
@@ -67,6 +70,7 @@ export default function UsersPage() {
   const [createTab, setCreateTab] = useState<'single' | 'bulk'>('single');
 
   const phoneId = useId();
+  const requireChangeHintId = useId();
 
   // Fetch only — state is set in the `.then` callback (asynchronously). The initial load relies
   // on `loading` starting true; event-driven reloads go through load() below.
@@ -133,7 +137,7 @@ export default function UsersPage() {
     // Stored phone is +91XXXXXXXXXX — show the bare 10 digits for editing (may be absent now).
     const bare = u.phone ? (/^\+91(\d{10})$/.exec(u.phone)?.[1] ?? u.phone) : '';
     // Password is never shown; a blank field on edit leaves the current password unchanged.
-    setForm({ name: u.name, email: u.email ?? '', password: '', phone: bare, role: u.role, vendorId: u.vendorId ?? '', promoterCode: u.promoterCode ?? '', asmIdCode: u.asmIdCode ?? '' });
+    setForm({ name: u.name, email: u.email ?? '', password: '', requirePasswordChange: true, phone: bare, role: u.role, vendorId: u.vendorId ?? '', promoterCode: u.promoterCode ?? '', asmIdCode: u.asmIdCode ?? '' });
     setFieldErrors({});
     setFormError(null);
   };
@@ -149,6 +153,14 @@ export default function UsersPage() {
     }));
   };
 
+  // Editing your OWN account: your own password is changed only through "Change password" (current
+  // password required) — the API refuses a password here (400), so the field and its tick box are not
+  // shown. Only evaluated once a dialog is open (client-side, after mount) — `editing` is null on the
+  // server render.
+  const isSelfEdit = editing?.mode === 'edit' && editing.user.id === getStoredUser()?.id;
+  // The option only means something once a password is typed (blank = no password / keep current).
+  const showRequireChange = form.password.trim() !== '' && !isSelfEdit;
+
   const submit = async () => {
     const isEdit = editing?.mode === 'edit';
     const errs = validateUser({
@@ -160,7 +172,10 @@ export default function UsersPage() {
 
     const role = form.role as ManagedRole;
     const vendorLinked = isVendorRole(role);
-    const pw = form.password.trim();
+    // Never a password on self-edit (the field is hidden; the API would refuse it).
+    const pw = isSelfEdit ? '' : form.password.trim();
+    // Sent only alongside a password.
+    const requireChange = pw ? { requirePasswordChange: form.requirePasswordChange } : {};
     setSaving(true);
     setFormError(null);
 
@@ -179,7 +194,7 @@ export default function UsersPage() {
         // ASM Id is an informational label (any role) — "" clears it.
         asmIdCode: form.asmIdCode.trim(),
         // Only send a password when the admin typed a new one (blank = keep current).
-        ...(pw ? { password: pw } : {}),
+        ...(pw ? { password: pw, ...requireChange } : {}),
       };
       res = await usersApi.update(editing!.user.id, body);
     } else {
@@ -188,7 +203,7 @@ export default function UsersPage() {
         email: form.email.trim(),
         role,
         ...(form.phone.trim() ? { phone: form.phone.trim() } : {}),
-        ...(pw ? { password: pw } : {}),
+        ...(pw ? { password: pw, ...requireChange } : {}),
         ...(vendorLinked ? { vendorId: form.vendorId } : {}),
         ...(vendorLinked && form.promoterCode.trim() ? { promoterCode: form.promoterCode.trim() } : {}),
         ...(form.asmIdCode.trim() ? { asmIdCode: form.asmIdCode.trim() } : {}),
@@ -248,7 +263,34 @@ export default function UsersPage() {
       header: 'Promoter code',
       render: (u) => <span className="font-mono text-gray-600">{u.promoterCode || '—'}</span>,
     },
-    { key: 'status', header: 'Status', render: (u) => <StatusBadge active={u.isActive} /> },
+    {
+      key: 'status',
+      header: 'Status',
+      render: (u) => (
+        <div className="flex flex-wrap items-center gap-1">
+          <StatusBadge active={u.isActive} />
+          {u.mustChangePassword && (
+            // Visible text is the accessible name (aria-label on a plain span isn't reliably announced);
+            // the sr-only tail gives screen readers the "when" that the tooltip gives mouse users.
+            <Badge
+              variant="warning"
+              title="An admin set this password — they must choose a new one when they next sign in."
+            >
+              Must change password<span className="sr-only"> at next sign-in</span>
+            </Badge>
+          )}
+          {u.emailResetAllowed === false && (
+            // Owner decision 8: an admin-issued login (no change required) never gets a reset email.
+            <Badge
+              variant="default"
+              title="This login can't reset its password by email — an admin issued it. Reset it with Edit."
+            >
+              No email reset<span className="sr-only"> — forgot-password emails are off for this login</span>
+            </Badge>
+          )}
+        </div>
+      ),
+    },
     {
       key: 'actions',
       header: '',
@@ -296,16 +338,37 @@ export default function UsersPage() {
         error={fieldErrors.email}
         maxLength={254}
       />
-      <Input
-        label={editing?.mode === 'edit' ? 'Password (leave blank to keep current)' : 'Password (optional — can be set later)'}
-        type="password"
-        placeholder={editing?.mode === 'edit' ? 'Set a new password' : 'Min 8 characters'}
-        value={form.password}
-        onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))}
-        error={fieldErrors.password}
-        maxLength={200}
-        autoComplete="new-password"
-      />
+      {isSelfEdit ? (
+        <p className="text-sm text-gray-600">To change your own password, use Change password in the header.</p>
+      ) : (
+        <Input
+          label={editing?.mode === 'edit' ? 'Password (leave blank to keep current)' : 'Password (optional — can be set later)'}
+          type="password"
+          placeholder={editing?.mode === 'edit' ? 'Set a new password' : 'Min 8 characters'}
+          value={form.password}
+          onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))}
+          error={fieldErrors.password}
+          maxLength={200}
+          autoComplete="new-password"
+        />
+      )}
+      {showRequireChange && (
+        <label className="flex items-start gap-2.5 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={form.requirePasswordChange}
+            onChange={(e) => setForm((f) => ({ ...f, requirePasswordChange: e.target.checked }))}
+            className="mt-0.5 h-5 w-5 shrink-0 accent-[var(--brand-primary)]"
+            aria-describedby={requireChangeHintId}
+          />
+          <span>
+            <span className="block text-sm font-medium text-gray-700">Ask them to choose a new password when they first sign in</span>
+            <span id={requireChangeHintId} className="block text-xs text-gray-500 mt-0.5">
+              Untick if you&apos;ll share this password with them and they should keep it.
+            </span>
+          </span>
+        </label>
+      )}
       <div className="flex flex-col gap-1.5">
         <label htmlFor={phoneId} className="text-sm font-medium text-gray-700">Phone (optional)</label>
         <div className="flex items-stretch rounded-lg border border-gray-300 focus-within:border-[var(--brand-primary)] overflow-hidden">
@@ -478,7 +541,7 @@ export default function UsersPage() {
             </form>
           ) : (
             <BulkActionPanel
-              instructions="A new phone creates a login; an existing phone updates only its name & promoter code (role/vendor never change — use Edit). role is CLIENT_ADMIN / ASM / AUDITOR / AUDITOR_ADMIN / VENDOR_HO / VENDOR_FIELD; vendor_code is required for VENDOR_* roles."
+              instructions="A new email creates a login; an existing email updates only its name, phone, promoter code & ASM Id (its role, vendor and password stay as they are). A password in the file is set for NEW users only — existing users keep their current password (use Edit to reset one). Optional require_password_change column (yes/no, blank = yes): yes asks a new user to choose their own password at first sign-in; no lets them keep the one in the file. role is CLIENT_ADMIN / ASM / AUDITOR / AUDITOR_ADMIN / VENDOR_HO / VENDOR_FIELD; vendor_code is required for VENDOR_* roles."
               templateUrl="/api/users/bulk-upload/template"
               templateFileName="user-upload-template.xlsx"
               reportBaseName="user-upload"

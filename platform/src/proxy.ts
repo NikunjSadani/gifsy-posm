@@ -55,6 +55,7 @@ import {
   proxySharedSecret,
   stripProxyIdentityHeaders,
 } from '@/lib/client-ip'
+import { ROLE_ROUTES, roleMayOpen } from '@/lib/role-routes'
 
 // Refuse to run in production without a real JWT_SECRET — never fall back to a weak default.
 if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) {
@@ -80,6 +81,15 @@ const PUBLIC_PATHS = [
   // single-session logout — authenticated by the REFRESH token in the body (server action → API
   // directly; also reachable here with an expired access token). Never gets a Bearer injected.
   '/api/auth/logout',
+  // Self-service password reset (docs/plans/FORGOT-PASSWORD-PLAN.md): the request-a-link page + call and
+  // the page the emailed link opens + its confirm call. Signed-out by definition; the API rate-limits
+  // both calls. NOT `/auth/change-password` — it needs a session (any role: it is under no ROLE_ROUTES
+  // prefix, so every authenticated role passes the gate; signed out → login with `?next=`). Its API call
+  // `/api/auth/change-password` is never reachable from the browser (BROWSER_BLOCKED_API_PATHS → 404).
+  '/auth/forgot-password',
+  '/api/auth/forgot-password',
+  '/auth/reset-password',
+  '/api/auth/reset-password',
   '/version', // build-id probe for the online-only UpdateNudge — exposes only an opaque token
   '/_next',
   '/favicon.ico',
@@ -162,17 +172,30 @@ function busyLoginUrl(status: number | null, request: NextRequest): URL {
 // (a leftover from a chassis that had tokenized public views) made every in-app photo 401.
 
 /**
- * PAGE-route → allowed roles. POSM role set: GIFSY_ADMIN, CLIENT_ADMIN, ASM, AUDITOR,
- * AUDITOR_ADMIN, VENDOR_HO, VENDOR_FIELD. Prefixes match WHOLE path segments (see `inArea`). These are the portal prefixes the later waves build out; the
- * map only gates PAGE navigation (API-route role enforcement is the backend's job).
+ * PAGE-route → allowed roles (`ROLE_ROUTES`) + the whole-segment matcher live in lib/role-routes.ts, so
+ * the login page's post-login `next` check uses the very same map. Re-exported here for existing callers.
  */
-export const ROLE_ROUTES: Record<string, string[]> = {
-  '/admin':  ['GIFSY_ADMIN', 'CLIENT_ADMIN'], // masters, config, dashboards
-  '/review': ['ASM', 'CLIENT_ADMIN', 'GIFSY_ADMIN'], // ASM recce-approval console
-  '/audit':  ['AUDITOR', 'CLIENT_ADMIN', 'GIFSY_ADMIN'], // auditor console
-  '/auditor-admin': ['AUDITOR_ADMIN'], // auditing-agency lead: team snapshot, read-only queues, rates, payments, reports
-  '/vendor': ['VENDOR_HO'], // vendor head-office console
-  '/field':  ['VENDOR_FIELD'], // vendor field recce/install app
+export { ROLE_ROUTES }
+
+/**
+ * Paths that must never be called from the browser. `/api/auth/change-password` answers with a fresh
+ * access + refresh token pair in its JSON BODY (docs/plans/FORGOT-PASSWORD-PLAN.md); only the
+ * `changePasswordAction` server action may call it, and it calls the API URL directly (never through
+ * this `/api` rewrite) so it can turn those tokens into httpOnly cookies. A direct browser call would put
+ * the tokens within reach of page JavaScript → 404 here, before any auth injection.
+ */
+const BROWSER_BLOCKED_API_PATHS = ['/api/auth/change-password']
+
+/** Signed-out visits to these pages go to login with `?next=<path>` so sign-in comes straight back. */
+const LOGIN_RETURNS_TO = ['/auth/change-password']
+
+/** The login page for a signed-out page visit (`extra` e.g. `expired=1`), with `next` when the page wants it. */
+function loginUrlFor(request: NextRequest, extra?: Record<string, string>): URL {
+  const url = new URL('/auth/login', request.url)
+  for (const [k, v] of Object.entries(extra ?? {})) url.searchParams.set(k, v)
+  // Pathname only (no query): `?required=1` is re-derived from the server after sign-in anyway.
+  if (LOGIN_RETURNS_TO.includes(request.nextUrl.pathname)) url.searchParams.set('next', request.nextUrl.pathname)
+  return url
 }
 
 function tenantSlugFromHost(hostname: string): string {
@@ -203,6 +226,11 @@ export async function proxy(request: NextRequest) {
   // ── Step 1: minimal tenant tag ─────────────────────────────────────────────
   const slug = tenantSlugFromHost(request.nextUrl.hostname)
   headers.set('x-tenant-slug', slug)
+
+  // Token-returning endpoints are server-action-only (see BROWSER_BLOCKED_API_PATHS) → 404, never forwarded.
+  if (BROWSER_BLOCKED_API_PATHS.some((p) => pathname === p || pathname.startsWith(`${p}/`))) {
+    return NextResponse.json({ success: false, error: 'Not found' }, { status: 404 })
+  }
 
   if (isPublicPath(pathname)) {
     return NextResponse.next({ request: { headers } })
@@ -316,11 +344,12 @@ export async function proxy(request: NextRequest) {
     // tabs reloading together), and the browser may already hold the winner's fresh cookies. That
     // case is not detectable here (this request only carries its own snapshot of the cookies), so
     // bounce to login with ?expired=1; a re-navigation with the fresh cookies works.
-    return NextResponse.redirect(new URL('/auth/login?expired=1', request.url))
+    return NextResponse.redirect(loginUrlFor(request, { expired: '1' }))
   }
 
-  // No refresh token → never established a session (or fully logged out) → plain login.
-  return NextResponse.redirect(new URL('/auth/login', request.url))
+  // No refresh token → never established a session (or fully logged out) → plain login (with `next`
+  // for the pages in LOGIN_RETURNS_TO).
+  return NextResponse.redirect(loginUrlFor(request))
 }
 
 /**
@@ -368,23 +397,6 @@ function forwardServerAction(
     return forwardAuthed(request, headers, token, payload)
   }
   return NextResponse.next({ request: { headers } })
-}
-
-/**
- * Is `pathname` inside the `prefix` area? WHOLE path segments only (`/audit` matches `/audit` and
- * `/audit/x`, never `/auditor-admin`) — a bare `startsWith` would let the `/audit` rule bounce the
- * Auditor Admin out of `/auditor-admin` (and wave an AUDITOR through the wrong rule).
- */
-function inArea(pathname: string, prefix: string): boolean {
-  return pathname === prefix || pathname.startsWith(`${prefix}/`)
-}
-
-/** Does `role` pass the {@link ROLE_ROUTES} page gate for `pathname`? */
-function roleMayOpen(pathname: string, role: string): boolean {
-  for (const [prefix, allowedRoles] of Object.entries(ROLE_ROUTES)) {
-    if (inArea(pathname, prefix) && !allowedRoles.includes(role)) return false
-  }
-  return true
 }
 
 /** The payload of a token that FAILED ONLY on `exp` (jose ERR_JWT_EXPIRED, signature already OK). */

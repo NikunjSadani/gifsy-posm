@@ -16,6 +16,9 @@ const del = async (label, fn) => {
 };
 
 async function main() {
+  // Reset tokens first: the FK is ON DELETE CASCADE, but deleting them explicitly keeps this script
+  // working against a DB whose FK predates that (RESTRICT) as well.
+  await del('passwordResetTokens', () => prisma.passwordResetToken.deleteMany({ where: { user: { clientId: cid, email: { notIn: KEEP } } } }));
   await del('sessions', () => prisma.userSession.deleteMany({ where: { user: { clientId: cid, email: { notIn: KEEP } } } }));
   await del('bulkJobs', () => prisma.bulkJob.deleteMany({ where: { clientId: cid } })); // outlet upload/deactivate jobs
   // Payment lines RESTRICT the install_posms the site cascade below removes, and rates RESTRICT

@@ -38,7 +38,7 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
 
     const session = await this.prisma.userSession.findFirst({
       where:   { id: payload.sid, revokedAt: null, expiresAt: { gt: new Date() } },
-      include: { user: { select: { isActive: true, sessionsInvalidBefore: true } } },
+      include: { user: { select: { isActive: true, sessionsInvalidBefore: true, mustChangePassword: true } } },
     });
 
     if (!session) {
@@ -79,6 +79,14 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
         .catch(() => {});
     }
 
-    return payload; // Becomes req.user
+    // Forced change-password (docs/plans/FORGOT-PASSWORD-PLAN.md): carry the LIVE DB flag (from the row
+    // read above — no extra query) onto req.user so PasswordChangeGuard can refuse every route except
+    // the allowed few. Only set when true, so a normal identity is exactly the token payload.
+    // Any `mustChangePassword` inside the token itself is ignored (never signed by us; DB state only).
+    const { mustChangePassword: _ignoredClaim, ...identity } = payload;
+    if (session.user.mustChangePassword === true) {
+      return { ...identity, mustChangePassword: true }; // Becomes req.user
+    }
+    return identity; // Becomes req.user
   }
 }
