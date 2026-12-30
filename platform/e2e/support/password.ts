@@ -155,10 +155,12 @@ export async function signOutLocally(page: Page): Promise<void> {
 /** The change-password form's controls (current + new + confirm + submit). */
 export function changePasswordForm(page: Page): { current: Locator; next: Locator; confirm: Locator; submit: Locator } {
   const form = page.locator('form');
+  // Exact label text: each field's show/hide toggle is named "Show <label>" (e.g. "Show current
+  // password"), so a loose /current password/i would match the input AND its toggle.
   return {
-    current: form.getByLabel(/current password/i),
-    next: form.getByLabel(/^new password/i),
-    confirm: form.getByLabel(/confirm/i),
+    current: form.getByLabel('Current password', { exact: true }),
+    next: form.getByLabel('New password', { exact: true }),
+    confirm: form.getByLabel('Confirm new password', { exact: true }),
     submit: form.getByRole('button', { name: /(change|update|save|set) (my )?password/i }),
   };
 }
@@ -175,8 +177,8 @@ export async function fillChangePassword(page: Page, current: string, next: stri
 export function resetPasswordForm(page: Page): { next: Locator; confirm: Locator; submit: Locator } {
   const form = page.locator('form');
   return {
-    next: form.getByLabel(/^new password/i),
-    confirm: form.getByLabel(/confirm/i),
+    next: form.getByLabel('New password', { exact: true }),
+    confirm: form.getByLabel('Confirm new password', { exact: true }),
     submit: form.getByRole('button', { name: /(reset|change|update|save|set)( my| new)? password/i }),
   };
 }
